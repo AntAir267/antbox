@@ -111,6 +111,11 @@ static inline void write_out(float (*o)[4], float c[NV2A_VSH_CONSTANTS][4],
     if (NV2A_VSH_ORB(w)) {
         if (addr < NV2A_VSH_O_COUNT)
             write_masked(o[addr], res, mask);
+        /* Any masked write to oFog puts the result's x in oFog.x, which
+         * the fog unit reads [verified: hw_goldens Fog_coord_vec4; xemu
+         * glsl/vsh-prog.c fog_mask_str]; d3d8_vsh_glsl.c the same. */
+        if (addr == NV2A_VSH_O_FOG && mask)
+            o[addr][0] = res->v[0];
     } else if (const_write && addr < NV2A_VSH_CONSTANTS) {
         write_masked(c[addr], res, mask);
     }
@@ -119,6 +124,14 @@ static inline void write_out(float (*o)[4], float c[NV2A_VSH_CONSTANTS][4],
 void nv2a_vsh_run(const uint32_t prog[NV2A_VSH_SLOTS][4], uint32_t start,
                   float c[NV2A_VSH_CONSTANTS][4], int const_write,
                   const float v[NV2A_VSH_INPUTS][4], Nv2aVshOut *out)
+{
+    nv2a_vsh_run_fog(prog, start, c, const_write, v, NULL, out);
+}
+
+void nv2a_vsh_run_fog(const uint32_t prog[NV2A_VSH_SLOTS][4], uint32_t start,
+                      float c[NV2A_VSH_CONSTANTS][4], int const_write,
+                      const float v[NV2A_VSH_INPUTS][4], const float fog_in[4],
+                      Nv2aVshOut *out)
 {
     /* R0..R11, then R12, which is o[0] (oPos): the temps live right before
      * the outputs so a temp index of 12 lands on oPos. */
@@ -132,6 +145,9 @@ void nv2a_vsh_run(const uint32_t prog[NV2A_VSH_SLOTS][4], uint32_t start,
         o[i][0] = o[i][1] = o[i][2] = 0.0f;
         o[i][3] = 1.0f;
     }
+    /* oFog as the previous program left it (nv2a_vsh_cpu.h) */
+    if (fog_in)
+        memcpy(o[NV2A_VSH_O_FOG], fog_in, sizeof o[NV2A_VSH_O_FOG]);
     out->ok = 0;
 
     for (pc = start; pc < NV2A_VSH_SLOTS; pc++) {
@@ -465,13 +481,21 @@ static uint32_t cm_src(uint32_t cm, int shift)
 /* The lighting of xemu's pgraph/glsl/vsh-ff.c, into R4 (oD0) and R5 (oD1).
  * In: R6 the eye-space position, R7 the eye-space normal. Scratch: R0, R2,
  * R3, R8..R11 (texgen runs after and makes its own). Constant rows from
- * lrow as nv2a_vsh_ff_light_rows lays them out. */
-static void ffp_lighting(Ffp *f, const Nv2aFfpConfig *cfg)
+ * lrow as nv2a_vsh_ff_light_rows lays them out. back: the back side into
+ * oB0/oB1 (two-sided lighting, Nv2aFfpConfig): the normal negated, the back
+ * rows (nv2a_vsh_ff_back_row) and SET_COLOR_MATERIAL's back fields. Returns
+ * 0 when a light's back rows have no room. */
+static int ffp_lighting(Ffp *f, const Nv2aFfpConfig *cfg, int back)
 {
     enum { MASK_X = 8, MASK_Y = 4, MASK_Z = 2, MASK_W = 1, MASK_XYZ = 0xE };
-    const uint32_t K = cfg->lrow, SPEC = K + 1, SCENE = K + 2, EMI = K + 3;
+    const uint32_t K = cfg->lrow, BK = K + NV2A_FFP_LIGHT_ROWS;
+    const uint32_t SPEC = back ? BK : K + 1, SCENE = back ? BK + 1 : K + 2;
+    const uint32_t EMI = back ? BK + 2 : K + 3;
     const uint32_t EYEP = 0x38;                       /* NV_IGRAPH_XF_XFCTX_EYEP */
-    uint32_t cm = cfg->color_material;
+    const uint32_t OD0 = back ? NV2A_VSH_O_B0 : NV2A_VSH_O_D0;
+    const uint32_t OD1 = back ? NV2A_VSH_O_B1 : NV2A_VSH_O_D1;
+    const FfpSrc N = back ? fneg(fR(7, XYZW)) : fR(7, XYZW);
+    uint32_t cm = back ? cfg->color_material >> 8 : cfg->color_material;
     uint32_t emi = cm_src(cm, 0), amb = cm_src(cm, 2), dif = cm_src(cm, 4), spc = cm_src(cm, 6);
     int local_eye = (cfg->light_ctl >> 16) & 1, any_local = 0, i;
 
@@ -521,18 +545,26 @@ static void ffp_lighting(Ffp *f, const Nv2aFfpConfig *cfg)
         int local = type >= 2;
         if (!type)
             continue;
+        if (back) {
+            int r = nv2a_vsh_ff_back_row(cfg->lights, i);
+            if (r < 0)
+                return 0;
+            AMB = K + (uint32_t)r;
+            DIF = AMB + 1;
+            SPC = AMB + 2;
+        }
         /* R8.x n.VP, R8.y n.H (both before the clamp); R10.x the
          * attenuation (local lights only; infinite ones have 1) */
         if (!local) {
-            e_mac(f, MAC_DP3, 8, MASK_X, fR(7, XYZW), fC(DIR, XYZW), f0);
+            e_mac(f, MAC_DP3, 8, MASK_X, N, fC(DIR, XYZW), f0);
             if (local_eye) {                          /* H = normalize(dir + VPeye) */
                 e_mac(f, MAC_ADD, 9, MASK_XYZ, fC(DIR, XYZW), f0, fR(3, XYZW));
                 e_mac(f, MAC_DP3, 10, MASK_X, fR(9, XYZW), fR(9, XYZW), f0);
                 e_ilu(f, ILU_RSQ, 1, MASK_X, fR(10, S1(0)));
                 e_mac(f, MAC_MUL, 9, MASK_XYZ, fR(9, XYZW), fR(1, S1(0)), f0);
-                e_mac(f, MAC_DP3, 8, MASK_Y, fR(7, XYZW), fR(9, XYZW), f0);
+                e_mac(f, MAC_DP3, 8, MASK_Y, N, fR(9, XYZW), f0);
             } else {                                  /* the half vector D3D sent */
-                e_mac(f, MAC_DP3, 8, MASK_Y, fR(7, XYZW), fC(HALF, XYZW), f0);
+                e_mac(f, MAC_DP3, 8, MASK_Y, N, fC(HALF, XYZW), f0);
             }
         } else {
             /* R9: VP, normalised; R10.y d; attenuation 1 / (a0 + a1 d +
@@ -548,15 +580,15 @@ static void ffp_lighting(Ffp *f, const Nv2aFfpConfig *cfg)
             e_pair(f, MAC_SGE, 10, MASK_W, fC(ATT, S1(3)), fR(10, S1(1)),
                    ILU_RCP, MASK_X, fR(10, S1(2)));
             e_mac(f, MAC_MUL, 10, MASK_X, fR(1, S1(0)), fR(10, S1(3)), f0);
-            e_mac(f, MAC_DP3, 8, MASK_X, fR(7, XYZW), fR(9, XYZW), f0);
+            e_mac(f, MAC_DP3, 8, MASK_X, N, fR(9, XYZW), f0);
             if (local_eye) {                          /* H = normalize(VP + VPeye) */
                 e_mac(f, MAC_ADD, 11, MASK_XYZ, fR(9, XYZW), f0, fR(3, XYZW));
                 e_mac(f, MAC_DP3, 2, MASK_X, fR(11, XYZW), fR(11, XYZW), f0);
                 e_ilu(f, ILU_RSQ, 1, MASK_X, fR(2, S1(0)));
                 e_mac(f, MAC_MUL, 11, MASK_XYZ, fR(11, XYZW), fR(1, S1(0)), f0);
-                e_mac(f, MAC_DP3, 8, MASK_Y, fR(7, XYZW), fR(11, XYZW), f0);
+                e_mac(f, MAC_DP3, 8, MASK_Y, N, fR(11, XYZW), f0);
             } else {                                  /* xemu: normalize(VP + 0) */
-                e_mac(f, MAC_DP3, 8, MASK_Y, fR(7, XYZW), fR(9, XYZW), f0);
+                e_mac(f, MAC_DP3, 8, MASK_Y, N, fR(9, XYZW), f0);
             }
             if (type == 3) {
                 /* The spot factor (xemu, after US6417851B1): s = spot.xyz
@@ -629,11 +661,30 @@ static void ffp_lighting(Ffp *f, const Nv2aFfpConfig *cfg)
      * left without it. */
     if (cfg->specular_enable && !(cfg->light_ctl & 1u)) {
         e_mac(f, MAC_ADD, 4, MASK_XYZ, fR(4, XYZW), f0, fR(5, XYZW));
-        e_out(f, MAC_MOV, NV2A_VSH_O_D1, 0xF, fV(4, XYZW), f0, f0);
+        e_out(f, MAC_MOV, OD1, 0xF, fV(4, XYZW), f0, f0);
     } else {
-        e_out(f, MAC_MOV, NV2A_VSH_O_D1, 0xF, fR(5, XYZW), f0, f0);
+        e_out(f, MAC_MOV, OD1, 0xF, fR(5, XYZW), f0, f0);
     }
-    e_out(f, MAC_MOV, NV2A_VSH_O_D0, 0xF, fR(4, XYZW), f0, f0);
+    e_out(f, MAC_MOV, OD0, 0xF, fR(4, XYZW), f0, f0);
+    return 1;
+}
+
+uint32_t nv2a_vsh_passthrough_program(uint32_t prog[][4], uint32_t max_slots)
+{
+    static const uint32_t regs[] = { NV2A_VSH_O_POS, NV2A_VSH_O_D0, NV2A_VSH_O_D1,
+                                     NV2A_VSH_O_FOG, NV2A_VSH_O_PTS, NV2A_VSH_O_B0,
+                                     NV2A_VSH_O_B1, NV2A_VSH_O_T0, NV2A_VSH_O_T0 + 1,
+                                     NV2A_VSH_O_T0 + 2, NV2A_VSH_O_T0 + 3 };
+    Ffp f;
+    uint32_t i;
+
+    f.p = prog; f.n = 0; f.max = max_slots; f.over = 0; f.bad = 0;
+    for (i = 0; i < sizeof regs / sizeof regs[0]; i++)
+        e_out(&f, MAC_MOV, regs[i], 0xF, fV(regs[i], XYZW), f0, f0);
+    if (f.over || f.bad || !f.n)
+        return 0;
+    ffp_put(prog[f.n - 1], 3, 0, 1, 1);                           /* final */
+    return f.n;
 }
 
 uint32_t nv2a_vsh_ff_program_cfg(uint32_t prog[][4], uint32_t max_slots,
@@ -659,6 +710,8 @@ uint32_t nv2a_vsh_ff_program_cfg(uint32_t prog[][4], uint32_t max_slots,
     f.p = prog; f.n = 0; f.max = max_slots; f.over = 0; f.bad = 0;
     if (lit) {
         if (cfg->lrow + NV2A_FFP_LIGHT_ROWS > NV2A_VSH_CONSTANTS)
+            return 0;
+        if (cfg->two_side && cfg->lrow + NV2A_FFP_LIGHT_ROWS + 20u > NV2A_VSH_CONSTANTS)
             return 0;
         for (i = 0; i < 8; i++) {
             uint32_t t = (cfg->lights >> (2 * i)) & 3u;
@@ -687,6 +740,8 @@ uint32_t nv2a_vsh_ff_program_cfg(uint32_t prog[][4], uint32_t max_slots,
                 sph = 1;
         }
     if ((flags & NV2A_FFP_EYE_DIST) || count || local_pos)
+        eye = 1;
+    if (cfg->fog_enable && cfg->fog_gen >= 1 && cfg->fog_gen <= 3)
         eye = 1;
     if (any_light)
         nrm = 1;
@@ -758,20 +813,63 @@ uint32_t nv2a_vsh_ff_program_cfg(uint32_t prog[][4], uint32_t max_slots,
      * its letterbox's 64 pixels high. */
     e_out(&f, MAC_MAD, NV2A_VSH_O_POS, 0xC, fR(12, XYZW), fR(1, SWZ_X), fC(59, XYZW));
     e_out(&f, MAC_MUL, NV2A_VSH_O_POS, 0x2, fR(12, XYZW), fR(1, SWZ_X), f0);
-    /* mov oFog.x, R12.w: the clip w, the eye depth of a perspective
-     * projection [guess at what the fixed-function fog reads] */
-    e_out(&f, MAC_MOV, NV2A_VSH_O_FOG, 8, fR(12, SWZ_W), f0, f0);
+    /* oFog.x: the fog distance SET_FOG_GEN_MODE asks for [verified: xemu
+     * pgraph/glsl/vsh-ff.c, from NV_fog_distance; hw_goldens Fog_gen FF]:
+     * the specular input's alpha clamped to 0..1, the eye-space position's
+     * length (RADIAL), the fog plane (context row FOG, SET_FOG_PLANE 0x09D0)
+     * dotted with the eye-space position's xyz plus the plane's w (PLANAR
+     * and ABS_PLANAR alike: no absolute value is taken, unlike xemu's
+     * [verified: hw_goldens Fog_eye_space_W MVZeroW-abs_planar-*, eye w
+     * -1e-6 draws unfogged as PLANAR does; nxdk_pgraph_tests' ConstEyePos
+     * notes the same readback for both at eye z -10]), or the vertex's fog
+     * coordinate (FOG_X, v5.x). The eye-space position is divided by its w
+     * first, unlike
+     * xemu's [verified: hw_goldens Fog_eye_space_W: a model-view scaled by
+     * k, or a vertex w, changes nothing; w 1e-6 fogs fully, w 0 gives the
+     * infinite distance's factor, a projective w column bends the ramp]. With
+     * fog off, or a mode that names none of these, the clip w as before (no
+     * factor is taken of it then). */
+    if (cfg->fog_enable && cfg->fog_gen == 0) {
+        e_ilu(&f, ILU_EXP, 1, 1, fV(4, S1(3)));                   /* expp R1.w: 1 */
+        e_mac(&f, MAC_SLT, 8, 4, fR(1, SWZ_W), fR(1, SWZ_W), f0); /* slt R8.y: 0 */
+        e_mac(&f, MAC_MAX, 8, 8, fV(4, S1(3)), fR(8, S1(1)), f0);
+        e_out(&f, MAC_MIN, NV2A_VSH_O_FOG, 8, fR(8, SWZ_X), fR(1, SWZ_W), f0);
+    } else if (cfg->fog_enable && cfg->fog_gen >= 1 && cfg->fog_gen <= 3) {
+        /* R8.xyz: the eye-space position over its w (rcp: w 0 gives the
+         * infinities and NaN the goldens show) */
+        e_ilu(&f, ILU_RCP, 1, 8, fR(6, S1(3)));
+        e_mac(&f, MAC_MUL, 8, 0xE, fR(6, XYZW), fR(1, SWZ_X), f0);
+        if (cfg->fog_gen == 1) {
+            /* |p| as 1 / rsq(p.p): 0 at the eye, as length() */
+            e_mac(&f, MAC_DP3, 8, 1, fR(8, XYZW), fR(8, XYZW), f0);
+            e_ilu(&f, ILU_RSQ, 1, 8, fR(8, SWZ_W));
+            e_ilu(&f, ILU_RCP, 1, 4, fR(1, SWZ_X));
+            e_out(&f, MAC_MOV, NV2A_VSH_O_FOG, 8, fR(1, S1(1)), f0, f0);
+        } else {
+            e_out(&f, MAC_DPH, NV2A_VSH_O_FOG, 8, fR(8, XYZW), fC(0x39, XYZW), f0);
+        }
+    } else if (cfg->fog_enable && cfg->fog_gen == 6) {
+        e_out(&f, MAC_MOV, NV2A_VSH_O_FOG, 8, fV(5, SWZ_X), f0, f0);
+    } else {
+        e_out(&f, MAC_MOV, NV2A_VSH_O_FOG, 8, fR(12, SWZ_W), f0, f0);
+    }
 
-    /* Colours: lit, or the vertex's own; the back colours passed through
-     * either way (xemu has no two-sided lighting: "TODO"). */
+    /* Colours: lit, or the vertex's own; the back colours lit too under
+     * two-sided lighting, else the vertex's back colours passed through
+     * (xemu has no two-sided lighting: "TODO"). */
     if (lit)
-        ffp_lighting(&f, cfg);
+        (void)ffp_lighting(&f, cfg, 0);
     else {
         e_out(&f, MAC_MOV, NV2A_VSH_O_D0, 0xF, fV(3, XYZW), f0, f0);
         e_out(&f, MAC_MOV, NV2A_VSH_O_D1, 0xF, fV(4, XYZW), f0, f0);
     }
-    e_out(&f, MAC_MOV, NV2A_VSH_O_B0, 0xF, fV(7, XYZW), f0, f0);
-    e_out(&f, MAC_MOV, NV2A_VSH_O_B1, 0xF, fV(8, XYZW), f0, f0);
+    if (lit && cfg->two_side) {
+        if (!ffp_lighting(&f, cfg, 1))
+            return 0;
+    } else {
+        e_out(&f, MAC_MOV, NV2A_VSH_O_B0, 0xF, fV(7, XYZW), f0, f0);
+        e_out(&f, MAC_MOV, NV2A_VSH_O_B1, 0xF, fV(8, XYZW), f0, f0);
+    }
 
     /* Texture coordinates, stage by stage. R2: a stage's coordinate in the
      * making. The matrices' rows as for the composite: out.j = row j dotted
@@ -880,6 +978,9 @@ void nv2a_vsh_ff_lights_reset(Nv2aFfpLights *l)
     l->spec_params[0] = 0.0f;
     l->spec_params[1] = -0.494592f;
     l->spec_params[2] = 1.494592f;
+    l->bspec_params[0] = 0.0f;                 /* as the front [guess] */
+    l->bspec_params[1] = -0.494592f;
+    l->bspec_params[2] = 1.494592f;
 }
 
 static void row4(float *r, float x, float y, float z, float w)
@@ -910,5 +1011,40 @@ void nv2a_vsh_ff_light_rows(const Nv2aFfpLights *l, float rows[][4])
         row4(r[6], l->spc[i][0], l->spc[i][1], l->spc[i][2], 0.0f);
         row4(r[7], l->spot_dir[i][0], l->spot_dir[i][1], l->spot_dir[i][2], l->spot_dir[i][3]);
         row4(r[8], l->falloff[i][1], 1.0f, l->falloff[i][2], l->falloff[i][0]);
+    }
+}
+
+int nv2a_vsh_ff_back_row(uint32_t lights, int i)
+{
+    int k = 0, j, d = 0;
+    if (i < 0 || i > 7 || !((lights >> (2 * i)) & 3u))
+        return -1;
+    if (i < 5)
+        return NV2A_FFP_LIGHT_ROWS + NV2A_FFP_BACK_SHARED + 3 * i;
+    for (j = 5; j < i; j++)                    /* the spilled lights before i */
+        k += ((lights >> (2 * j)) & 3u) != 0;
+    for (j = 0; j < 8; j++) {                  /* the k / 3-th light left off */
+        if ((lights >> (2 * j)) & 3u)
+            continue;
+        if (d++ == k / 3)
+            return 4 + 9 * j + 3 * (k % 3);
+    }
+    return -1;
+}
+
+void nv2a_vsh_ff_back_rows(const Nv2aFfpLights *l, uint32_t lights, float rows[][4])
+{
+    const int B = NV2A_FFP_LIGHT_ROWS;
+    int i;
+    row4(rows[B], l->bspec_params[1], 1.0f, l->bspec_params[2], l->bspec_params[0]);
+    row4(rows[B + 1], l->bscene_amb[0], l->bscene_amb[1], l->bscene_amb[2], l->bmat_alpha);
+    row4(rows[B + 2], l->bemission[0], l->bemission[1], l->bemission[2], 0.0f);
+    for (i = 0; i < 8; i++) {
+        int r = nv2a_vsh_ff_back_row(lights, i);
+        if (r < 0)
+            continue;
+        row4(rows[r], l->bamb[i][0], l->bamb[i][1], l->bamb[i][2], 0.0f);
+        row4(rows[r + 1], l->bdif[i][0], l->bdif[i][1], l->bdif[i][2], 0.0f);
+        row4(rows[r + 2], l->bspc[i][0], l->bspc[i][1], l->bspc[i][2], 0.0f);
     }
 }

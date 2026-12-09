@@ -193,7 +193,7 @@ static void e2e_render(int voices)
             mono[i][0] = mono[i][1] = sinf(2.0f * 3.14159265f * 3.0f * (float)i / 32.0f);
         }
         if (apu_bus_audition_playing()) {
-            /* A clip loops: its voices in place of the live ones (apu_vp.c). */
+            /* A clip loops: its voices in place of the live ones (apu_voice.c). */
             apu_bus_audition_mix(rt, bins);
         } else {
         if (voices & V_MUSIC)  apu_bus_mix_voice(rt, 0, bins, (const float (*)[2])st, 2, b_music, g_music);

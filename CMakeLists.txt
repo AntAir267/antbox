@@ -192,6 +192,17 @@ add_subdirectory(src/install)
 add_library(xboxrecomp INTERFACE)
 # The print gate reaches the port's own sources and its generated code too.
 target_compile_options(xboxrecomp INTERFACE ${XR_LOG_FORCE_INCLUDE})
+# Generated code does x86 arithmetic in C: x86's signed arithmetic wraps and
+# C's overflows into undefined behaviour, which gcc and clang may fold away
+# (an imul's (int32_t)a * (int32_t)b, a neg's -(int32_t)INT_MIN), giving
+# plausible wrong numbers that a compiler upgrade can change. -fwrapv makes
+# it wrap, as the guest's CPU does, in every target that links xboxrecomp
+# (andeecollard/xboxrecomp 3807f946, MIT; the xemu parts already build with
+# it). MSVC has no such flag and does not fold on signed overflow this way;
+# clang-cl takes it as is.
+if(NOT MSVC OR CMAKE_C_COMPILER_ID STREQUAL "Clang")
+    target_compile_options(xboxrecomp INTERFACE -fwrapv)
+endif()
 target_link_libraries(xboxrecomp INTERFACE
     xbox_kernel
     xbox_d3d8

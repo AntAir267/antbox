@@ -157,7 +157,36 @@ static const struct { const char *name; int op, n; } k_simple[] = {
     { "EXPP", ILU_EXP, -1 }, { "LOGP", ILU_LOG, -1 }, { "LIT", ILU_LIT, -1 },
 };
 
+#define HW_ARL_MARKERS 64
 static uint32_t marker_bits(int i) { return 0x42C80000u + ((uint32_t)i << 16); }
+
+/* ARL just below an integer: AntBox's own cases, NOT measured on hardware
+ * (the records above have no input within 0.001 of an integer). The rule
+ * they hold, a0 = floor(x) with no bias, is the documented one for mov to
+ * a0, and it is what
+ * Midtown Madness 3 needs on a real Xbox: xemu issue #2362, where xemu's
+ * floor(x + 0.001) turns 58.999996 (0x426BFFFF, the game's
+ * (2048 * 0.0078125 + 1536) * 0.038015462458134) into 59 and corrupts the
+ * mesh, which the hardware does not. The bias came from xqemu PR #79 for a
+ * host GPU's MUL that gave 16.99... where the hardware's gives 17; the
+ * interpreter and the GLSL do the hardware's rounded MUL, so 17/255 * 255
+ * is exactly 17 there. [verified: XDK text, the MM3 report; hardware
+ * measurement of these inputs: none] */
+#define ARL_REC(name, bits, idx) \
+    { "arl_rule", "ARL", name, 0, {bits, bits, bits, bits}, {0, 0, 0, 0}, \
+      {0, 0, 0, 0}, 0, idx }
+static const HwRecord k_arl_rule[] = {
+    ARL_REC("0.9995", 0x3F7FDF3Bu, 0),
+    ARL_REC("1 - 2^-24", 0x3F7FFFFFu, 0),
+    ARL_REC("2.9995", 0x403FF7CFu, 2),
+    ARL_REC("7 - 2^-21", 0x40DFFFFFu, 6),
+    ARL_REC("7", 0x40E00000u, 7),
+    ARL_REC("16.9995", 0x4187FEFAu, 16),
+    ARL_REC("17", 0x41880000u, 17),
+    ARL_REC("MM3 58.999996", 0x426BFFFFu, 58),
+    ARL_REC("63.9995", 0x427FFF7Du, 63),
+};
+#undef ARL_REC
 
 /* Where a record's result is: c[idx] (const) or output register idx, and
  * the component. */
@@ -213,8 +242,8 @@ static int hw_build(const HwRecord *e, HwWhere *where)
     }
     if (!strcmp(op, "ARL")) {
         /* vsh_a0_relative.vsh: arl a0, v9; mov oD0, c[a0 + 0], with
-         * distinct markers in c[0..7] */
-        for (i = 0; i < 8; i++) {
+         * distinct markers in c[0..7] (here c[0..63], for k_arl_rule) */
+        for (i = 0; i < HW_ARL_MARKERS; i++) {
             uint32_t m[4] = { marker_bits((int)i), marker_bits((int)i),
                               marker_bits((int)i), marker_bits((int)i) };
             load(hw_cst[i], m);

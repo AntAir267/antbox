@@ -9,7 +9,7 @@ static float aud_noise(unsigned frame, unsigned i, unsigned ch)
 
 /* Frame f of the "game": music (stereo, speaker bins), an impact
  * (positioned), the engine (mixbin 17), into bins through the mixer; or,
- * while a clip loops, the clip's frame in their place, as apu_vp.c does. */
+ * while a clip loops, the clip's frame in their place, as apu_voice.c does. */
 static void aud_frame(unsigned f, float bins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
 {
     struct apu_bus_rt *rt = apu_bus_frame_begin(6, k_map);

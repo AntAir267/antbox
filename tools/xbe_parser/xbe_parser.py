@@ -1116,6 +1116,7 @@ def export_json(xbe: XBEFile, output_path: str, game_dir: Optional[str] = None):
         # ident.py: the XDK build of each library, engines and middleware
         "xdk": ident["xdk"],
         "middleware": ident["middleware"],
+        "renderware": ident.get("renderware"),
     }
     if "game_dir" in ident:
         data["game_dir"] = ident["game_dir"]

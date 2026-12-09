@@ -260,10 +260,10 @@ int main(void)
     { const float c[3] = { 0.5f, 0.0f, -1.0f };
       CHECK(nv2a_cube_face(c, &s, &t) == 5);
       CHECK(NEAR(s, 0.25f) && NEAR(t, 0.5f)); }
-    /* The zero vector does not divide by zero. */
+    /* The zero vector reads +X's texel (0, 0) (Texture_cubemap/CubemapZeroVector). */
     { const float c[3] = { 0, 0, 0 };
-      nv2a_cube_face(c, &s, &t);
-      CHECK(NEAR(s, 0.5f) && NEAR(t, 0.5f)); }
+      CHECK(nv2a_cube_face(c, &s, &t) == 0);
+      CHECK(s == 0.0f && t == 0.0f); }
 
     /* Face stride: every level of a face, 128-aligned. A8R8G8B8 (0x06,
      * swizzled) 4x4, three levels: (16 + 4 + 1) * 4 = 84 -> 128. 16x16 one

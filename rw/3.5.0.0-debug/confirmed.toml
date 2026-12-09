@@ -1,0 +1,8 @@
+# Names of this table found once, and only once, by their bytes in another title, with the RW
+# versions of those titles (python -m tools.rw confirm). tools/rw/catalogue.py raises them to high.
+# checked: RenderWare 3.7.0.2 release title 45410083: 0 names found once
+# checked: RenderWare 3.6.0.3 release title 4541005B: 0 names found once
+# checked: RenderWare 3.4.0.5 release title 41430019: 0 names found once
+# checked: RenderWare 3.2.0.0 release title 41430006: 0 names found once
+
+[confirmed]

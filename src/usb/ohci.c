@@ -16,6 +16,7 @@
 #include "../kernel/xbox_memory_layout.h"
 #include "../kernel/kernel.h"
 #include "usb_gamepad.h"
+#include "../input/xinput_xbox.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -48,6 +49,9 @@ extern recomp_func_t recomp_lookup(uint32_t xbox_va);
 extern int  xbox_worker_stack_alloc(void);
 extern void xbox_worker_stack_free(int slot);
 extern uint32_t xbox_GetConnectedInterrupt(uint32_t vector);
+/* The IRQL its routine runs at: 16, or under cpu=one the one the title
+ * initialized the interrupt with (kernel_bridge.c, rtaranu 626d08bb). */
+extern int xbox_InterruptIrql(uint32_t kint);
 
 /* Declared in the generated runtime; thread-local, so the values below are
  * this thread's and not the guest thread's. */
@@ -97,6 +101,8 @@ extern uint32_t xbox_AllocThreadTib(void);
 
 /* HcCommandStatus */
 #define CS_HCR                  0x00000001u   /* host controller reset       */
+#define CS_CLF                  0x00000002u   /* control list filled         */
+#define CS_BLF                  0x00000004u   /* bulk list filled            */
 
 /* HcInterruptStatus / Enable */
 #define INTR_SO                 0x00000001u   /* scheduling overrun          */
@@ -106,6 +112,18 @@ extern uint32_t xbox_AllocThreadTib(void);
 #define INTR_UE                 0x00000010u   /* unrecoverable error         */
 #define INTR_FNO                0x00000020u   /* frame number overflow       */
 #define INTR_RHSC               0x00000040u   /* root hub status change      */
+
+/* HcInterruptStatus is set by the controller thread (WDH, SF, FNO, RHSC) and
+ * cleared by the driver's write-1-to-clear on the title's thread, so both
+ * sides change it atomically. With plain |= and &= ~v a clear could put back
+ * a status sampled before a WDH the controller had just set: that done queue
+ * was never collected, the next pass waited on an acknowledgement that never
+ * came, and the pad froze on its last report (Amped 2; Nico-D-eu 5110e8fef6d4,
+ * bruce-smith 9ecfe9071821, MIT). */
+#define STATUS_SET(hc, bits) \
+    InterlockedOr((volatile LONG *)&(hc)->reg[HcInterruptStatus / 4], (LONG)(bits))
+#define STATUS_CLR(hc, bits) \
+    InterlockedAnd((volatile LONG *)&(hc)->reg[HcInterruptStatus / 4], (LONG)~(uint32_t)(bits))
 
 /* HccaFrameNumber is at +0x80 and the done head at +0x84. Declared up here
  * because the register write handler retires the done list on a WDH ack. */
@@ -171,6 +189,9 @@ typedef struct {
      * thread watches it to tell a source nobody is servicing from one that
      * is simply busy -- see the delivery loop. */
     volatile unsigned ack_seq;
+    /* The guest-clock ns at which the frame number was 0: set when the
+     * controller is first seen operational (ohci_frame_now). */
+    uint64_t fm_origin_ns;
 } OhciController;
 
 static OhciController s_hc[2];
@@ -186,6 +207,135 @@ static unsigned s_ndp = OHCI_PORTS;
 static int s_npads = 1;          /* RECOMP_USB_PADS */
 static int s_enabled;
 static int s_trace;
+
+/* Pads plugged in live, as a controller is connected on the host.
+ *
+ * The count of emulated pads was fixed at start (RECOMP_USB_PADS, default
+ * 1), so a second controller connected mid-game never reached player 2.
+ * Now, once a second, the highest host controller port in use (an SDL or
+ * XInput pad given that port; port 1 also has the keyboard) decides how
+ * many pads the bus has, up to the root hub's ports; a new one arrives on
+ * the next port as a device does on the console (bruce-smith f01c309e5706,
+ * MIT, there with its own port layout and menu; here AntBox's layout and
+ * xbox_InputIsConnected). Pads are never unplugged live: a port whose
+ * controller goes reports nothing pressed.
+ *
+ * Off where the pads must repeat or are set: RECOMP_USB_PADS given, a pad
+ * script, lockstep; RECOMP_DEBUG=usb_live_plug=0 turns it off. */
+static int s_live_plug;
+static int ohci_port_connected(int port)
+{
+    return xbox_InputIsConnected((DWORD)port) ? 1 : 0;
+}
+static int (*s_port_probe)(int port) = ohci_port_connected;
+
+void xbox_OhciSetPortProbe(int (*probe)(int port))
+{
+    s_port_probe = probe ? probe : ohci_port_connected;
+}
+
+/* Pads wanted: the highest controller port in use, at least 1, at most a
+ * pad per root port. */
+static int ohci_pads_wanted(void)
+{
+    int p, want = 1;
+    for (p = 0; p < USB_GAMEPAD_MAX; p++)
+        if (s_port_probe(p))
+            want = p + 1;
+    if (want > (int)s_ndp)
+        want = (int)s_ndp;
+    return want;
+}
+
+/* The controller thread's wake: a filled list or an acknowledged done queue.
+ *
+ * A real controller serves the control list within the frame the driver
+ * fills it and writes the done queue back at the end of that frame, so a
+ * transfer is done about a millisecond after it was queued, and a title
+ * running at console speed does little in a millisecond. This thread only
+ * looked every 4 ms, and after each done queue waited for another tick
+ * after the driver's acknowledgement, while recompiled code runs many times
+ * faster than the console. A title can then queue far more before the
+ * first completion than it ever could on hardware.
+ *
+ * Mercenaries calls XInputSetState on one XINPUT_FEEDBACK every time it
+ * polls the pad (0x0020F2B0), without waiting for the last one, and at
+ * times polls ten times in three milliseconds. Each call is a SET_REPORT
+ * on the control pipe (four of XPP's 46 control descriptors).
+ * With nothing completing, the descriptors ran out, XPP parked the request
+ * on its pending queue, and the next call queued the same request behind
+ * itself: its link pointed at itself and XPP's queue walk (0x002DBB17 ->
+ * 0x002DB779) looped at DISPATCH_LEVEL for good. One pad, the frames stop.
+ *
+ * So the driver's CLF/BLF writes and its WDH acknowledgement wake the
+ * thread, which moves the control and bulk lists at once. The frame clock,
+ * the plug and the periodic list stay on the 4 ms tick. */
+static HANDLE s_wake;
+
+static void ohci_wake(void)
+{
+    if (s_wake)
+        SetEvent(s_wake);
+}
+
+/* Sleep to the next 4 ms tick or the first wake. 1: a tick (the next one is
+ * a full period away, as when this slept a fixed 4 ms); 0: woken early. */
+static int ohci_wait_tick(uint64_t *next_ns)
+{
+    const uint64_t period = (uint64_t)OHCI_TICK_MS * 1000000u;
+    uint64_t now = xbox_HostNowNs();
+
+    if (!*next_ns)
+        *next_ns = now + period;
+    if (now < *next_ns) {
+        DWORD ms = (DWORD)((*next_ns - now + 999999u) / 1000000u);
+        if (s_wake)
+            WaitForSingleObject(s_wake, ms);
+        else
+            Sleep(ms);
+        now = xbox_HostNowNs();
+    }
+    if (now < *next_ns)
+        return 0;
+    *next_ns = now + period;
+    return 1;
+}
+
+/* The HCCA's address, or 0 while there is none to use.
+ *
+ * "None" is the controller not being operational, not the register reading
+ * zero: physical zero is a legitimate place for an HCCA, and Dave Mirra
+ * Freestyle BMX 2's XPP keeps its controller structures in physical page 0
+ * (DMFBMX2 2b42acf00944, MIT). A driver programs HcHCCA before it starts the
+ * controller, so the state is what to ask. Zero is sent to the contiguous
+ * window's base (an HCCA is contiguous memory; bus_resolve leaves 0 alone). */
+#define OHCI_CONTIG_BASE 0x80000000u
+static uint32_t hcca_of(const OhciController *hc)
+{
+    uint32_t addr = hc->reg[HcHCCA / 4];
+
+    if ((hc->reg[HcControl / 4] & 0xC0u) != 0x80u)  /* HCFS: operational */
+        return 0;
+    return addr ? addr : OHCI_CONTIG_BASE;
+}
+
+/* The frame number: one frame per millisecond of the guest's clock since
+ * the controller started (16 bits, as HcFmNumber and the HCCA hold it).
+ *
+ * It was OHCI_TICK_MS added per tick, which assumed the tick lasted exactly
+ * that: the wait rounds up to whole milliseconds and runs over, so the
+ * count ran slow. XDK DirectSound takes HccaFrameNumber as its millisecond
+ * reference and trims the APU's rate against it (ElKev118 08a2da5d5, MIT;
+ * there 4 ms slept ~5.1, 78 %). On the guest's clock, so a time warp's
+ * frames are the guest's as before. */
+static uint32_t ohci_frame_now(const OhciController *hc)
+{
+    uint64_t now = xbox_GuestNowNs();
+
+    if (!hc->fm_origin_ns || now < hc->fm_origin_ns)
+        return hc->reg[HcFmNumber / 4];
+    return (uint32_t)((now - hc->fm_origin_ns) / 1000000u) & 0xFFFFu;
+}
 
 static uint32_t *reg_of(OhciController *hc, uint32_t off)
 {
@@ -206,10 +356,12 @@ static uint64_t ohci_read(void *dev, uint32_t off, int size)
     /* HcFmRemaining and HcFmNumber advance on their own. A driver that waits
      * for the frame counter to move is waiting for the controller to be
      * running, and a counter that never changes is a controller that is not.
-     * Derived from the read count rather than a timer: it only has to be
-     * monotonic, and a timer here would need a thread to be worth having. */
+     * Once running, the frame number is the controller's (ohci_frame_now,
+     * the value written to HccaFrameNumber); before that, from the read
+     * count, which only has to be monotonic. */
     if (aligned == HcFmNumber)
-        v = (hc->reads >> 3) & 0xFFFFu;
+        v = hc->fm_origin_ns ? ohci_frame_now(hc)
+                             : ((hc->reads >> 3) & 0xFFFFu);
     else if (aligned == HcFmRemaining)
         v = (hc->reads * 977u) & 0x3FFFu;
 
@@ -258,6 +410,8 @@ static void ohci_write(void *dev, uint32_t off, uint64_t val, int size)
          * is the first thing a driver does, so it would be the only thing
          * anyone ever saw of this file. */
         *r |= v;
+        if (v & (CS_CLF | CS_BLF))
+            ohci_wake();                /* a filled list: see s_wake */
         if (*r & CS_HCR) {
             *r &= ~CS_HCR;
             hc->reg[HcControl / 4] &= ~0xC0u;    /* back to UsbReset state  */
@@ -277,13 +431,15 @@ static void ohci_write(void *dev, uint32_t off, uint64_t val, int size)
          * them a second time. That is a plausible way to enumerate a device
          * perfectly and then stop, which is what happened here. */
         if ((v & INTR_WDH) && (*r & INTR_WDH)) {
-            uint32_t hcca = hc->reg[HcHCCA / 4];
+            uint32_t hcca = hcca_of(hc);
             if (hcca)
                 wr32(hcca + HCCA_DONE_HEAD, 0);
             hc->reg[HcDoneHead / 4] = 0;
         }
-        *r &= ~v;                       /* write 1 to clear                 */
+        STATUS_CLR(hc, v);              /* write 1 to clear                 */
         hc->ack_seq++;
+        if (v & INTR_WDH)
+            ohci_wake();                /* the done queue is ours again     */
         return;
 
     case HcInterruptEnable:
@@ -353,7 +509,7 @@ static void ohci_write(void *dev, uint32_t off, uint64_t val, int size)
             if (*ps & PORT_CCS)
                 *ps |= PORT_PES;
             *ps |= PORT_PRSC;
-            hc->reg[HcInterruptStatus / 4] |= INTR_RHSC;
+            STATUS_SET(hc, INTR_RHSC);
         }
         return;
     }
@@ -458,9 +614,9 @@ static int ohci_pad_for(uint32_t ed0)
  * which is a crash the title itself would never have had. A device model
  * following a pointer a title left lying around has to check it first.
  */
-/* The contiguous (physical-mirror) window. Mapped separately from main RAM
- * and far above it, so a size check against the mapped RAM size rejects it. */
-#define OHCI_CONTIG_BASE 0x80000000u
+/* The contiguous (physical-mirror) window (OHCI_CONTIG_BASE, above). Mapped
+ * separately from main RAM and far above it, so a size check against the
+ * mapped RAM size rejects it. */
 #define OHCI_CONTIG_SIZE (64u * 1024u * 1024u)
 
 static int guest_ok(uint32_t va, uint32_t bytes)
@@ -782,6 +938,21 @@ static int ohci_walk_eds(OhciController *hc, uint32_t ed, uint32_t *done_head)
             uint32_t next = rd32(td + 8) & ED_PTR_MASK;
             uint32_t cc = ohci_do_td(hc, ed0, td);
 
+            /* Retired in the order the hardware does it (OHCI 1.0a 6.4.4):
+             * HeadP moves past the descriptor first, then the descriptor's
+             * NextTD becomes the done-queue link (bruce-smith a8849837ec00,
+             * MIT). xemu writes the ED after its TDs, but its controller
+             * never runs beside the CPU; this thread does run beside the
+             * driver, and XPP's DPC walks an ED from HeadP through NextTD
+             * to retire the rest of a transfer: between the two writes it
+             * could follow a done-queue link (Blinx 2 faulted on
+             * 0xFFFFFFFF there). And no write-back after the ED: it could
+             * put a stale HeadP over one the driver had just set. */
+            head = next | (head & ED_HEAD_TOGGLE);
+            if (cc != TD_CC_NOERROR)
+                head |= ED_HEAD_HALT;       /* a stall halts the endpoint */
+            wr32(ed + 8, head);
+
             /* Report the outcome where the driver reads it, then put the
              * descriptor on the done queue, newest first. */
             wr32(td, (rd32(td) & 0x0FFFFFFFu) | (cc << 28));
@@ -789,13 +960,9 @@ static int ohci_walk_eds(OhciController *hc, uint32_t ed, uint32_t *done_head)
             *done_head = td;
             completed++;
 
-            head = next | (head & ED_HEAD_TOGGLE);
-            if (cc != TD_CC_NOERROR) {
-                head |= ED_HEAD_HALT;       /* a stall halts the endpoint */
+            if (cc != TD_CC_NOERROR)
                 break;
-            }
         }
-        wr32(ed + 8, head);
         ed = rd32(ed + 12) & ED_PTR_MASK;
     }
 
@@ -805,12 +972,12 @@ static int ohci_walk_eds(OhciController *hc, uint32_t ed, uint32_t *done_head)
 /* Publish the done queue where the driver reads it and say so. */
 static void ohci_publish_done(OhciController *hc, uint32_t done_head)
 {
-    uint32_t hcca = hc->reg[HcHCCA / 4];
+    uint32_t hcca = hcca_of(hc);
 
     if (hcca)
         wr32(hcca + HCCA_DONE_HEAD, done_head);
     hc->reg[HcDoneHead / 4] = done_head;
-    hc->reg[HcInterruptStatus / 4] |= INTR_WDH;
+    STATUS_SET(hc, INTR_WDH);
 }
 
 /* Both runners add to the caller's done queue rather than publishing their
@@ -829,7 +996,7 @@ static int ohci_run_control_list(OhciController *hc, uint32_t *done_head)
  * frame counter does is what makes its transfers happen at all. */
 static int ohci_run_periodic_list(OhciController *hc, uint32_t *done_head)
 {
-    uint32_t hcca = hc->reg[HcHCCA / 4];
+    uint32_t hcca = hcca_of(hc);
     uint32_t slot, ed;
     int completed;
 
@@ -965,13 +1132,13 @@ static int ohci_isr_call(int index)
 
     if (xbox_ProfOn()) {
         void *prev = xbox_ProfBegin(XBOX_PROF_ISR_OHCI, routine);
-        int _irql = xbox_IrqlEnterInterrupt(16);
+        int _irql = xbox_IrqlEnterInterrupt(xbox_InterruptIrql(kinterrupt));
         long long t0 = xbox_ProfNowUs();
         fn();
         xbox_ProfEnd(prev, xbox_ProfNowUs() - t0);
         xbox_IrqlLeaveInterrupt(_irql);
     } else {
-        int _irql = xbox_IrqlEnterInterrupt(16); fn(); xbox_IrqlLeaveInterrupt(_irql);
+        int _irql = xbox_IrqlEnterInterrupt(xbox_InterruptIrql(kinterrupt)); fn(); xbox_IrqlLeaveInterrupt(_irql);
     }
     return (int)(g_eax & 1u);
 }
@@ -1021,7 +1188,15 @@ static void ohci_raise(OhciController *hc, uint32_t source)
     uint32_t enable = hc->reg[HcInterruptEnable / 4];
     int claimed;
 
-    hc->reg[HcInterruptStatus / 4] |= source;
+    /* Only what is still pending. The caller read the status before it
+     * took the gate, and the driver may have acknowledged a source since:
+     * this used to set the bits again, so an acknowledged WritebackDoneHead
+     * came back with no done queue behind it and the controller then waited
+     * for an acknowledgement that had already been given, moving nothing.
+     * The bits are set where the events happen, never here. */
+    source &= hc->reg[HcInterruptStatus / 4];
+    if (!source)
+        return;
 
     if (!(enable & INTR_MIE) || !(enable & source))
         return;
@@ -1123,6 +1298,8 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
     int      held_off_warned = 0, held_off_forced = 0, gated = 0;
     unsigned last_ack = 0;
     unsigned first_port = 0, settle = 0;
+    uint64_t next_tick_ns = 0;
+    int tick;
 
     (void)unused;
     {
@@ -1140,6 +1317,7 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
         OhciController *hc = &s_hc[s_device_hc];
         uint32_t control, enable, status;
         uint32_t pass_done = 0;     /* this pass's done queue, newest first */
+        int sof = 0;                /* a frame started this pass: SF after the walk */
 
         /* The bus's frames are the guest's time: in a run that does not
          * wait for the clock (host_time.h) a tick comes every 4 ms of the
@@ -1147,10 +1325,12 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
          * title's driver in that run as surely as in any other. (On the
          * host's clock the title played 8 or 40 frames between two reports,
          * and a press and the release after it could fall into one.) */
-        if (xbox_TimeWarpOn())
+        if (xbox_TimeWarpOn()) {
             xbox_GuestSleepNs((uint64_t)OHCI_TICK_MS * 1000000u);
-        else
-            Sleep(OHCI_TICK_MS);
+            tick = 1;
+        } else {
+            tick = ohci_wait_tick(&next_tick_ns);
+        }
         control = hc->reg[HcControl / 4];
         enable  = hc->reg[HcInterruptEnable / 4];
 
@@ -1161,14 +1341,28 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
              * limit, and giving up left the title with no pad (4 boots in 10
              * on MA2 upstream, when a 1500-tick limit meant 6 s, not the 30 s
              * it was written for). Say so once, at 30 s. */
-            if (++waited == 30000u / OHCI_TICK_MS) {
+            if (tick && ++waited == 30000u / OHCI_TICK_MS) {
                 fprintf(stderr, "  [OHCI0] not operational after 30 s; still waiting\n");
                 fflush(stderr);
             }
             continue;
         }
+        if (!hc->fm_origin_ns) {
+            /* The frame clock starts with the controller, from where the
+             * read-count rule left the register. */
+            hc->reg[HcFmNumber / 4] &= 0xFFFFu;
+            hc->fm_origin_ns = xbox_GuestNowNs()
+                - (uint64_t)hc->reg[HcFmNumber / 4] * 1000000u;
+            if (!hc->fm_origin_ns)
+                hc->fm_origin_ns = 1;
+        }
         if (!(enable & INTR_MIE))
             continue;
+
+        /* A wake (ohci_wake): the lists the driver filled, now. The frame,
+         * the plug and the periodic list keep to the tick. */
+        if (!tick)
+            goto lists;
 
         /* Plug the device in once, after the driver is running and listening.
          * Presenting it earlier does not work: the driver clears the connect
@@ -1187,13 +1381,29 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
             if (!pspec && recomp_fix_on(RFIX_XAPI_PORT_ORDER)) port = 2u;
             if (port >= s_ndp) port = s_ndp - 1u;
             hc->reg[(HcRhPortStatus1 + port * 4) / 4] |= PORT_CCS | PORT_CSC;
-            hc->reg[HcInterruptStatus / 4] |= INTR_RHSC;
+            STATUS_SET(hc, INTR_RHSC);
             plugged = 1;
             s_plugged_pads = 1;
             first_port = port;
             fprintf(stderr, "  [OHCI0] operational after %u ms; device "
                             "arriving on port %u\n", waited * OHCI_TICK_MS, port + 1);
             fflush(stderr);
+        }
+
+        /* A host controller connected since: its pad arrives (s_live_plug). */
+        if (plugged && s_live_plug && s_npads < (int)s_ndp) {
+            static uint64_t last_ns;
+            uint64_t now = xbox_HostNowNs();
+            if (!last_ns || now - last_ns >= 1000000000u) {
+                int want = ohci_pads_wanted();
+                last_ns = now;
+                if (want > s_npads) {
+                    fprintf(stderr, "  [OHCI0] controller port %d in use on "
+                            "the host: plugging in pad %d\n", want, want);
+                    fflush(stderr);
+                    s_npads = want;
+                }
+            }
         }
 
         /* More pads, one at a time: each arrives after the previous one is
@@ -1205,7 +1415,7 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
             if (++settle > 50) {                 /* ~1 s after the last */
                 unsigned port = (first_port + (unsigned)s_plugged_pads) % s_ndp;
                 hc->reg[(HcRhPortStatus1 + port * 4) / 4] |= PORT_CCS | PORT_CSC;
-                hc->reg[HcInterruptStatus / 4] |= INTR_RHSC;
+                STATUS_SET(hc, INTR_RHSC);
                 fprintf(stderr, "  [OHCI0] pad %d arriving on port %u%c",
                         s_plugged_pads + 1, port + 1, 10);
                 fflush(stderr);
@@ -1224,20 +1434,48 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
          * a frame ever starting, enumeration stops one transfer past
          * SET_ADDRESS with the driver waiting for time to pass.
          *
-         * Twenty frames a tick because a frame is 1 ms and this loop sleeps
-         * 20. The count is what drivers compare; the rate is what they feel,
-         * and both are closer to right this way than a counter that never
-         * moves. */
+         * The number is the clock's (ohci_frame_now): a frame per
+         * millisecond, however long this tick took. One SOF per tick stands
+         * for the frames in it. */
         {
-            uint32_t hcca = hc->reg[HcHCCA / 4];
+            uint32_t hcca = hcca_of(hc);
+            uint32_t old_fn = hc->reg[HcFmNumber / 4];
+            uint32_t new_fn = ohci_frame_now(hc);
 
-            hc->reg[HcFmNumber / 4] =
-                (hc->reg[HcFmNumber / 4] + OHCI_TICK_MS) & 0xFFFFu;
+            hc->reg[HcFmNumber / 4] = new_fn;
             /* HccaFrameNumber is 16 bits at +0x80 with a pad above it that the
              * controller zeroes, so a dword write is what hardware does. */
             if (hcca)
-                wr32(hcca + 0x80, hc->reg[HcFmNumber / 4]);
-            hc->reg[HcInterruptStatus / 4] |= INTR_SF;
+                wr32(hcca + 0x80, new_fn);
+
+            /* FrameNumberOverflow: set each time bit 15 of the frame number
+             * toggles, after HccaFrameNumber is written (OHCI 1.0a 7.1.4;
+             * xemu's OHCI defines it and never raises it either). Drivers
+             * keep the high bits of a 32-bit frame count themselves and
+             * advance them on it: XPP enables FNO (HcInterruptEnable
+             * 0x80000073) and its handler adds 0x8000 to its count per
+             * toggle (Blinx 2 0x0036D528; bruce-smith d3fd7f8018a6, MIT).
+             * Never raised, XPP's 32-bit frame count fell back by 65536
+             * every 65 s. */
+            if ((old_fn ^ new_fn) & 0x8000u) {
+                static unsigned n;
+                STATUS_SET(hc, INTR_FNO);
+                if (n++ < 4) {
+                    fprintf(stderr, "  [OHCI%d] frame number %04X -> %04X: "
+                            "FNO\n", hc->index, old_fn, new_fn);
+                    fflush(stderr);
+                }
+            }
+            /* StartOfFrame is raised after this tick's lists are walked
+             * (below), not here. A driver taking an endpoint out sets its
+             * skip bit and frees its descriptors after the next SOF,
+             * trusting the controller is done with them; raised before the
+             * walk, an SOF could follow a skip set during it, and a
+             * descriptor completed in that walk was freed under its done
+             * entry (Amped 2's DPC walked TD 0xFFFFFFFF; Nico-D-eu
+             * 44b580825b98, MIT). xemu's frame boundary also walks the
+             * lists first and raises SF last (hw/usb/hcd-ohci.c). */
+            sof = 1;
         }
 
         /* Be the bus master. ControlListEnable in HcControl says the driver
@@ -1256,12 +1494,20 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
          * host controller's pending list within a second or two of the
          * gamepad's reports starting. Leaving the descriptors on their
          * endpoints for another pass costs a few milliseconds of latency
-         * and is what the controller is specified to do. */
-        if (hc->reg[HcInterruptStatus / 4] & INTR_WDH)
+         * and is what the controller is specified to do. The driver's
+         * acknowledgement wakes this thread (ohci_wake), so "another pass"
+         * is the next moment rather than the next tick. */
+    lists:
+        if (hc->reg[HcInterruptStatus / 4] & INTR_WDH) {
+            if (sof)
+                STATUS_SET(hc, INTR_SF);    /* no list walked: the frame now */
             goto deliver;
+        }
 
-        /* PeriodicListEnable, bit 2 of HcControl. */
-        if (control & 0x04u) {
+        /* PeriodicListEnable, bit 2 of HcControl. On the tick only: an
+         * interrupt endpoint is polled at its interval, not whenever the
+         * driver touches the control list. */
+        if (tick && (control & 0x04u)) {
             if (!hc->ple_seen) {
                 hc->ple_seen = 1;
                 fprintf(stderr, "  [OHCI%d] periodic list enabled "
@@ -1301,6 +1547,8 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
          * retires in a frame and writes the queue back once; so does this. */
         if (pass_done)
             ohci_publish_done(hc, pass_done);
+        if (sof)
+            STATUS_SET(hc, INTR_SF);
 
         /* Level-triggered, which is what OHCI is: while an enabled source is
          * set, the line is asserted. The handler clears the status bit, so
@@ -1429,6 +1677,12 @@ void xbox_OhciInit(void)
         }
         if ((unsigned)s_npads > s_ndp)
             s_ndp = (unsigned)s_npads;      /* a port for every pad */
+        {
+            const char *lp = recomp_env(RENV_USB_LIVE_PLUG);
+            s_live_plug = !padspec && !recomp_env(RENV_PAD_SCRIPT)
+                       && xbox_LockstepMode() == 0
+                       && !(lp && atoi(lp) == 0);
+        }
     }
 #if !defined(OHCI_TRAP_WIN32) && !defined(OHCI_TRAP_POSIX_A64)
     /* No decoder for this host's instructions, so a trapped access could not
@@ -1483,7 +1737,9 @@ void xbox_OhciInit(void)
     fflush(stderr);
 
     {
-        HANDLE th = CreateThread(NULL, 0, ohci_thread, NULL, 0, NULL);
+        HANDLE th;
+        s_wake = CreateEventW(NULL, FALSE, FALSE, NULL);   /* auto-reset */
+        th = CreateThread(NULL, 0, ohci_thread, NULL, 0, NULL);
         if (th)
             CloseHandle(th);
     }

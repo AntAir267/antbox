@@ -380,7 +380,7 @@ static void gp_command_at_frame(MCPXAPUState *d)
 }
 
 /* pa, a voice buffer's physical address, in the block the GP model exports
- * (apu_vp.c: such a voice plays the model's output): 1 + the mixbin whose
+ * (apu_voice.c: such a voice plays the model's output): 1 + the mixbin whose
  * slot it starts in, 0 when it is not in the block. */
 int mcpx_apu_gp_export_buffer(MCPXAPUState *d, uint32_t pa)
 {
@@ -407,7 +407,7 @@ int mcpx_apu_gp_export_buffer(MCPXAPUState *d, uint32_t pa)
 
 #include "apu_bus.h"
 
-/* The mix study (RECOMP_MIX_TRACE, apu_vp.c). */
+/* The mix study (RECOMP_MIX_TRACE, apu_voice.c). */
 int mcpx_apu_mix_trace_on(void);
 void mcpx_apu_mix_trace_out(const float *acc, int nch, int n);
 

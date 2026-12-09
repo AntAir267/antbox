@@ -777,8 +777,13 @@ NV2AState *nv2a_init_standalone(uint8_t *vram_ptr, uint32_t vram_size,
     pci_set_long(d->parent_obj.config + PCI_CLASS_REVISION, 0x030000A1);
 
     /* Default PLL: 233 MHz core clock (Xbox default) */
-    d->pramdac.core_clock_coeff = 0x00011C01; /* n=0x1C, m=1, p=0 */
-    d->pramdac.core_clock_freq = NV2A_CRYSTAL_FREQ * 0x1C; /* ~233 MHz */
+    /* 0x00011C01 is n=0x1C, m=1, p=1: 16.67 MHz * 28 / 2 = 233 MHz, as the
+     * NVPLL_COEFF write path computes it. The p was left out here, so the
+     * reset clock read 466 MHz and PTIMER ran 2x until a title wrote the PLL
+     * (vvyushmanov e8fba1538, MIT). Not reached in AntBox: nothing calls
+     * nv2a_init_standalone; PTIMER is src/kernel/nv2a_ptimer.c. */
+    d->pramdac.core_clock_coeff = 0x00011C01;
+    d->pramdac.core_clock_freq = NV2A_CRYSTAL_FREQ * 0x1C / 2;
 
     /* Default timer divisors */
     d->ptimer.numerator = 1;

@@ -113,7 +113,7 @@ void mcpx_apu_set_custom_level(int mode);
 /* The speaker map in use (mcpx_apu_set_speaker_map, or the default). */
 void mcpx_apu_speaker_map_get(int8_t map[32]);
 
-/* RECOMP_MIX_TRACE (apu_vp.c, the mix study): the host asks this for who is
+/* RECOMP_MIX_TRACE (apu_voice.c, the mix study): the host asks this for who is
  * turning a voice on -- the title's return addresses on the calling guest
  * thread's stack, innermost first, at most max; returns how many. Not set,
  * or the trace off: never called. */

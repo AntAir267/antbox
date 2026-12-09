@@ -21,6 +21,12 @@ Engines and middleware
     an unverified one was never checked on a title that uses it, so its match
     is a lead to check by hand, and the report says so.
 
+RenderWare
+    When the title links RenderWare, its exact version (rwLIBRARYCURRENTVERSION)
+    and whether the RW libraries are debug or release: tools/rw/version.py,
+    the "renderware" key of --json. The RW catalogue (rw/, tools/rw) names the
+    functions; this report only says which version to look for.
+
 Disc files (--game-dir)
     Some engines are seen on the disc, not in the XBE: Unreal Engine 2
     packages (.u, .utx, .ukx, .usx, .uax, maps) start with the magic
@@ -189,6 +195,9 @@ def identify(xbe, game_dir: Optional[str] = None, table: Optional[List[dict]] = 
     """The report's XDK and middleware parts for a parsed XBE (XBEParser.parse())."""
     names = [s.name for s in xbe.sections]
     out = {"xdk": xdk_of(xbe), "middleware": middleware_in(xbe.raw_data, names, table)}
+    # RenderWare's exact version and library kind (tools/rw/version.py; the catalogue is rw/)
+    from tools.rw.version import detect_xbe
+    out["renderware"] = detect_xbe(xbe)
     if game_dir:
         out["game_dir"] = scan_game_dir(game_dir)
     return out
@@ -230,6 +239,13 @@ def format_report(r: dict) -> List[str]:
                                            "; ".join(_marker_text(h) for h in m["markers"])))
         if m["status"] == "unverified":
             lines.append("    unverified: these markers were never checked on a title that uses it")
+    rw = r.get("renderware")
+    if rw:
+        lines.append("  RenderWare %s, %s libraries [%s]%s" % (
+            rw["version"] or "version unknown", "debug" if rw["debug"] else "release", rw["status"],
+            "" if rw["id_agrees"] is not False else "; the $Id tags disagree"))
+        lines.append("    name its functions from the catalogue: python -m tools.rw scan XBE "
+                     "--json rw.json --tsv rw_names.tsv (tools/rw)")
     g = r.get("game_dir")
     if g:
         lines.append("  Game folder %s: %d files read%s" % (

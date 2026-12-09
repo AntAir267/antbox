@@ -4,16 +4,17 @@ a target XBE by byte-matching the statically-linked RenderWare library code.
 Unlike XDK libraries (own sections: D3D, DSOUND...), RenderWare is linked into
 .text mixed with game code, so we match within .text and keep only names that
 land on a detected function start in the target. Donor is the .exe because
-Xyanide's XBE is a different build from its MAP; the .exe matches the MAP and
+a title's XBE can be a different build from its MAP; the .exe matches the MAP and
 its .text bytes are what imagebld would copy into an XBE.
 
 IMPORTANT -- the donor and target must use the SAME RenderWare version.
 Microsoft's XDK libraries are byte-stable across versions, so map_names.py port
 works across XDK versions; RenderWare is NOT. Tried against Burnout 3 (RW36,
-release), Xyanide (an earlier RW) matched 1 of 908 -- the versions diverge too
+release), a debug build of an earlier RW matched 1 of 908 -- the versions diverge too
 far for a byte signature. Check the embedded "//RenderWare/RWxxActive/" tag in
 both binaries and only port between matching xx. Burnout 3 is RW36; we have no
-RW36 symbol-bearing donor, so this could not name it.
+RW36 symbol-bearing donor, so this could not name it. The RenderWare
+catalogue (tools/rw, rw/) keeps such tables per RW version and library kind.
 """
 import json
 import re

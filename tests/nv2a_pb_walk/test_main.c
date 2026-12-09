@@ -32,7 +32,9 @@
  *   limit     a walk past the walker's 0x100000-word limit, inside a run;
  *             the next walk's END draws the batch it stopped in
  *   imm       immediate-mode batches: every vertex form (VERTEX3F/4F,
- *             DATA2F/2S/4UB/4S/4F) and attribute, a header that completes a
+ *             DATA2F/2S/4UB/4S/4F) and attribute, the named attribute
+ *             methods (DIFFUSE_COLOR*, NORMAL3*, TEXCOORDn_*, FOG_COORD,
+ *             WEIGHTnF) with a header over a gap between them, a header that completes a
  *             vertex and goes on to the next attribute, headers that run
  *             out of the vertex ranges into other methods, a vertex split
  *             over two walks at every word, stream marks on a header and
@@ -345,6 +347,30 @@ static void imm_vertex(uint32_t k)
     hdr(D2F + 9u * 8u, 2, 0, 0);
     put(fbits(k * 0.125f));
     put(fbits(1.0f - k * 0.0625f));
+    /* The named attribute methods (0x1530..0x16CF): a header over
+     * DIFFUSE_COLOR3F and DIFFUSE_COLOR4UB; NORMAL3F run on over the gap
+     * at 0x153C into NORMAL3S; TEXCOORD0_4S into TEXCOORD1_2F; FOG_COORD
+     * and WEIGHT1F into WEIGHT2F. */
+    switch (k % 4) {
+    case 0:
+        hdr(0x1560u, 4, 0, 0);
+        put(fbits(k * 0.03f)); put(fbits(0.5f)); put(fbits(0.25f)); put(0x11223344u + k);
+        break;
+    case 1:
+        hdr(0x1530u, 5, 0, 0);
+        put(fbits(0.6f)); put(fbits(-0.8f)); put(fbits(k * 0.01f)); put(0xDEADu);
+        put(0x80007FFFu + k);
+        break;
+    case 2:
+        hdr(0x15B0u, 4, 0, 0);
+        put((k & 0xFFFFu) | 0x8001u << 16); put(3u | 0xFFFEu << 16);
+        put(fbits(0.5f)); put(fbits(k * 0.5f));
+        break;
+    default:
+        hdr(0x1698u, 4, 0, 0);
+        put(fbits(k * 2.0f)); put(fbits(0.75f)); put(fbits(0.125f)); put(fbits(0.375f));
+        break;
+    }
     switch (k % 7) {
     case 0: hdr(V4F, 4, 0, 0); put(fbits(x)); put(fbits(y)); put(fbits(z)); put(fbits(1.0f)); break;
     case 1: hdr(V3F, 3, 0, 0); put(fbits(x)); put(fbits(y)); put(fbits(z)); break;
@@ -651,6 +677,122 @@ static void build_xbe(uint8_t *xbe, size_t n)
 /* The stream `what` a word at a time (mode 0), with the index block path
  * (1, int029) or with both block paths (2); the draws' hashes, then a
  * trailer of counters, to `out`. Runs in a child. */
+/* NV044 SET_MONOCHROME_COLOR0 (0x0310) on subchannel 5, as XDK D3D ends a
+ * kick: the value latches into PGRAPH 0x400B10 whole, and DMA_GET moves to
+ * the address it carries when that is where the walk is; a value naming
+ * another address latches but leaves GET alone. Run in its own process. */
+static int marker_case(void)
+{
+    static uint8_t xbe[0x1000];
+    volatile uint32_t *regs;
+    uint32_t start, at, v, bad = 0;
+
+    build_xbe(xbe, sizeof xbe);
+    if (!xbox_MemoryLayoutInit(xbe, sizeof xbe))
+        return 2;
+    s_mem = (uint8_t *)xbox_GetMemoryOffset();
+    regs = (volatile uint32_t *)(s_mem + 0xFD000000u);
+    recomp_env_set(RENV_PB_EXEC, "1");
+    nv2a_pb_set_backend(&s_tb);
+    nv2a_pb_exec_method(0, 0x0100, 0);
+    s_wp = start = BASE;
+    m1(0x0100, 0);
+    at = s_wp & 0x0FFFFFFFu;                       /* the header's address */
+    v = ((at * 8u | 0x13u) << 2) | 1u;
+    hdr(0x0310, 1, 5, 0);
+    put(v);
+    m1(0x0100, 0);
+    regs[0x800044u / 4] = 0x1234u;
+    nv2a_pb_scan(start, s_wp);
+    if (regs[0x400B10u / 4] != v || regs[0x800044u / 4] != at) {
+        printf("  marker: 0x400B10 0x%08X (want 0x%08X), GET 0x%08X (want 0x%08X)\n",
+               regs[0x400B10u / 4], v, regs[0x800044u / 4], at);
+        bad++;
+    }
+    start = s_wp;
+    v = (((at + 0x1000u) * 8u | 0x14u) << 2);      /* names somewhere else */
+    hdr(0x0310, 1, 5, 0);
+    put(v);
+    regs[0x800044u / 4] = 0x1234u;
+    nv2a_pb_scan(start, s_wp);
+    if (regs[0x400B10u / 4] != v || regs[0x800044u / 4] != 0x1234u) {
+        printf("  marker elsewhere: 0x400B10 0x%08X (want 0x%08X), GET 0x%08X (want 0x1234)\n",
+               regs[0x400B10u / 4], v, regs[0x800044u / 4]);
+        bad++;
+    }
+    printf("%s marker: NV044 0x0310 latch and DMA_GET\n", bad ? "FAIL" : "ok  ");
+    return bad ? 1 : 0;
+}
+
+/* Draw merging (nv2a_pb_exec.c merge_end): three four-vertex fans with a
+ * NOP between, a state method, then two triangle batches. Merged: two
+ * draws, the fans as nv2a_prim_to_list's triangles (0,1,2 0,2,3 ...) and the
+ * six triangle indices; RECOMP_DEBUG=draw_merge=0: five draws as sent. */
+static struct { uint32_t prim, n; uint16_t idx[64]; } s_md[16];
+static int s_mdn;
+
+static void m_on_draw(const struct nv2a_pb_draw *d)
+{
+    if (s_mdn < 16) {
+        s_md[s_mdn].prim = d->prim;
+        s_md[s_mdn].n = d->idx_count;
+        memcpy(s_md[s_mdn].idx, d->idx, (d->idx_count < 64 ? d->idx_count : 64) * 2u);
+    }
+    s_mdn++;
+}
+
+static const struct nv2a_pb_backend s_mb = { .on_draw = m_on_draw };
+
+static int merge_case(int on)
+{
+    static uint8_t xbe[0x1000];
+    static const uint16_t fans[] = { 0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7, 8, 9, 10, 8, 10, 11 };
+    uint32_t start, f, bad = 0;
+
+    build_xbe(xbe, sizeof xbe);
+    if (!xbox_MemoryLayoutInit(xbe, sizeof xbe))
+        return 2;
+    s_mem = (uint8_t *)xbox_GetMemoryOffset();
+    recomp_env_set(RENV_PB_EXEC, "1");
+    if (!on)
+        recomp_env_set(RENV_DRAW_MERGE, "0");
+    nv2a_pb_set_backend(&s_mb);
+    nv2a_pb_exec_method(0, 0x0100, 0);
+    s_wp = start = BASE;
+    for (f = 0; f < 3; f++) {
+        m1(0x17FC, 7);                             /* TRIANGLE_FAN */
+        hdr(0x1800, 2, 0, 1);
+        put((4u * f) | (4u * f + 1u) << 16);
+        put((4u * f + 2u) | (4u * f + 3u) << 16);
+        m1(0x17FC, 0);
+        m1(0x0100, 0);
+    }
+    m1(0x0354, 0x203);                             /* DEPTH_FUNC: a state method */
+    for (f = 0; f < 2; f++) {
+        m1(0x17FC, 5);                             /* TRIANGLES */
+        hdr(0x1800, 3, 0, 1);
+        put(20u | 21u << 16);
+        put(22u | 23u << 16);
+        put(24u | 25u << 16);
+        m1(0x17FC, 0);
+    }
+    nv2a_pb_scan(start, s_wp);
+    if (on) {
+        bad += s_mdn != 2;
+        if (s_mdn >= 2) {
+            bad += s_md[0].prim != 5 || s_md[0].n != 18 || memcmp(s_md[0].idx, fans, sizeof fans);
+            bad += s_md[1].prim != 5 || s_md[1].n != 12;
+        }
+    } else {
+        bad += s_mdn != 5;
+        if (s_mdn >= 1)
+            bad += s_md[0].prim != 7 || s_md[0].n != 4;
+    }
+    printf("%s merge %s: %d draws, the first prim %u with %u indices\n", bad ? "FAIL" : "ok  ",
+           on ? "on" : "off", s_mdn, s_mdn ? s_md[0].prim : 0, s_mdn ? s_md[0].n : 0);
+    return bad ? 1 : 0;
+}
+
 static const char *const s_mode[3] = { "word at a time", "index block path", "all block paths" };
 
 static int pass(const char *what, int mode, const char *out, int reps)
@@ -818,6 +960,24 @@ int main(int argc, char **argv)
     }
     for (i = 0; i < (int)(sizeof synth / sizeof synth[0]); i++)
         fails += !compare(argv[0], synth[i]);
+    {
+        pid_t p = fork();
+        int st = 0;
+        if (p == 0) {
+            fflush(stdout);
+            _exit(marker_case());
+        }
+        fails += p < 0 || waitpid(p, &st, 0) != p || !WIFEXITED(st) || WEXITSTATUS(st) != 0;
+    }
+    for (i = 0; i < 2; i++) {
+        pid_t p = fork();
+        int st = 0;
+        if (p == 0) {
+            fflush(stdout);
+            _exit(merge_case(i));
+        }
+        fails += p < 0 || waitpid(p, &st, 0) != p || !WIFEXITED(st) || WEXITSTATUS(st) != 0;
+    }
     fails += !compare_pair(argv[0], "api_methods", "api_records");
     if (argc > 1)
         for (i = 1; i < argc; i++)

@@ -49,7 +49,8 @@ def replay(exe, cap, backend, out):
     env = dict(os.environ)
     env.setdefault('RECOMP_HEADLESS', '1')
     r = subprocess.run([exe, cap, '--backend', backend, '--out', out], env=env,
-                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=300)
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace',
+                       timeout=300)
     with open(os.path.join(out, 'replay.log'), 'w') as f:
         f.write(r.stdout)
     frames = sorted(n for n in os.listdir(out) if n.endswith('.bmp'))
@@ -87,7 +88,9 @@ def main(argv):
             d = os.path.join(work, backend, name)
             os.makedirs(d, exist_ok=True)
             cap = os.path.join(d, 'scene.nvrcap')
-            nvrcap.write_capture(cap, build())
+            scene = build()
+            pb, blobs = scene if isinstance(scene, tuple) else (scene, ())
+            nvrcap.write_capture(cap, pb, blobs)
             r, frame = replay(exe, cap, backend, d)
             if frame is None:
                 tail = (r.stdout.strip().splitlines() or [''])[-1]

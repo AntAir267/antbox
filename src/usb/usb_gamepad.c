@@ -16,6 +16,7 @@
 #include "latency_trace.h"
 #include "host_time.h"
 #include "../input/xinput_xbox.h"
+#include "../input/wheel_pad.h"      /* xbox_InputWheelXid */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -177,7 +178,7 @@ int usb_gamepad_control(int pad, const UsbSetup *setup, uint8_t *out, int max)
      * a clean enumeration and a title that still saw no gamepad.
      */
     if ((setup->bmRequestType & 0x60u) == 0x40u) {   /* vendor */
-        static const uint8_t xid_desc[16] = {
+        uint8_t xid_desc[16] = {
             0x10,           /* bLength                                  */
             0x42,           /* bDescriptorType: XID                     */
             0x00, 0x01,     /* bcdXid 1.00                              */
@@ -201,6 +202,12 @@ int usb_gamepad_control(int pad, const UsbSetup *setup, uint8_t *out, int max)
             0x00, 6, 0xFF, 0xFF, 0xFF, 0xFF
         };
 
+        /* RECOMP_WHEEL_XID: controller 1 is a racing wheel to the title:
+         * the subtype the XDK defines for a wheel (0x10). The report and its
+         * layout stay the gamepad's: steering on the left stick's X, the
+         * pedals on the triggers (wheel_pad.h). */
+        if ((pad & 3) == 0 && xbox_InputWheelXid())
+            xid_desc[5] = XBOX_XID_SUBTYPE_WHEEL;
         if (!is_in)
             return 0;                     /* accept, nothing to send back */
         if (setup->bRequest == REQ_GET_DESCRIPTOR

@@ -86,6 +86,12 @@
  *
  * With the argument "cube2d", only cube2d_case: a 2D texture on a CUBEMAP
  * stage, on the CPU path, the backend and (Vulkan) the native renderer.
+ * With "texshader", only dot_case: the texture shader's dot-product modes
+ * (DOT_STR_CUBE, DOT_RFLCT_SPEC(_CONST), DOT_RFLCT_DIFF, DOT_STR_3D,
+ * DOT_ZW) and a CUBEMAP zero direction, on the same three. With "signed",
+ * only signed_filter_case: signed channels filtered as signed, likewise;
+ * with "border", border_case: the border colour, raw ARGB; with "flat",
+ * flat_case: flat shading's provoking vertex per primitive kind.
  *
  * Backend under test: RECOMP_SMOKE_BACKEND, default "metal" ("vulkan" for
  * the Vulkan backend, the default where there is no Metal; fb_guard is
@@ -217,6 +223,11 @@ static void identity_composite(void)
 /* The swizzled checker (8x8-texel orange/blue squares, white top row, green
  * left column so orientation shows) and the YUY2 ramp after it: luma left
  * to right, Cr top to bottom. The same images as d3d11_backend_smoke. */
+/* Every swizzled texture here sets FORMAT's BORDER_SOURCE (bit 3) to the
+ * border colour, as D3D does for every texture it makes (XDK
+ * D3DFORMAT_BORDERSOURCE_COLOR): with it clear the image in memory is the
+ * bordered one twice the size (nv2a_inset_dim), which border_ext_case
+ * draws on purpose. */
 static void make_textures(void)
 {
     uint32_t n = 1u << TEX_LOG2, x, y;
@@ -333,7 +344,7 @@ static void stage0_checker(void)
 {
     M(0x1B00, TEX_GUEST);                  /* TEXTURE_OFFSET(0) */
     M(0x1B04, (0x06u << 8) | (TEX_LOG2 << 20) | (TEX_LOG2 << 24)
-              | (1u << 4) | (2u << 0));    /* A8R8G8B8, 2D, 64x64 */
+              | (1u << 4) | (1u << 3) | (2u << 0));    /* A8R8G8B8, 2D, 64x64 */
     M(0x1B08, 0x00000101u);                /* wrap u, wrap v */
     M(0x1B0C, 0x40000000u);                /* CONTROL0: enable */
 }
@@ -996,7 +1007,7 @@ static void dxt_stream(uint32_t fmt, uint32_t buf)
     surf(buf, W, H, 1, 0xFF603010u);
     M(0x1B00, TEX_DXT);                     /* TEXTURE_OFFSET(0) */
     M(0x1B04, (fmt << 8) | (6u << 20) | (6u << 24) | (7u << 16)
-              | (2u << 4) | (2u << 0));     /* 64x64, 7 levels, 2D */
+              | (2u << 4) | (1u << 3) | (2u << 0));     /* 64x64, 7 levels, 2D */
     M(0x1B08, 0x00000303u);                 /* clamp */
     M(0x1B0C, 0x40000000u | (0xFFFu << 6)); /* enabled, LOD max 15.99 */
     M(0x1760 + 4 * 9, 0x22u);               /* attr9: float2 */
@@ -1127,7 +1138,7 @@ static void vol_stage(uint32_t off, uint32_t fmt, uint32_t lw, uint32_t ld, uint
 {
     M(0x1B00, off);
     M(0x1B04, (ld << 28) | (lw << 24) | (lw << 20) | (levels << 16) | (fmt << 8)
-              | (3u << 4) | (2u << 0));    /* square, DIMENSIONALITY 3 */
+              | (3u << 4) | (1u << 3) | (2u << 0));    /* square, DIMENSIONALITY 3 */
     M(0x1B08, 0x00030303u);                /* clamp u, v and p */
     M(0x1B0C, 0x40000000u | (0xFFFu << 6));
     M(0x1B14, filter);
@@ -1282,7 +1293,7 @@ static int cube2d_case(const struct nv2a_pb_backend *b, const char *who)
         M(0x1760 + 4 * k, k == 0 ? 0x42u : k == 3 ? 0x40u : k == 9 ? 0x32u : 0x02u);
     M(0x1B00, TEX_CUBE2D);
     M(0x1B04, (2u << 24) | (2u << 20) | (1u << 16) | (0x06u << 8)
-              | (2u << 4) | (2u << 0));    /* A8R8G8B8 4x4, one level, 2D, no CUBEMAP_ENABLE */
+              | (2u << 4) | (1u << 3) | (2u << 0));    /* A8R8G8B8 4x4, one level, 2D, no CUBEMAP_ENABLE */
     M(0x1B08, 0x00000101u);                /* wrap u, wrap v */
     M(0x1B0C, 0x40000000u | (0xFFFu << 6));
     M(0x1B14, 0x01010000u);                /* nearest */
@@ -1329,6 +1340,711 @@ static int cube2d_case(const struct nv2a_pb_backend *b, const char *who)
     surf_clip(BUF0, 0, 0, W, H);
     fprintf(stderr, "[backend-smoke] cube2d %s: %u of 8 probes off %s\n", who, bad,
             bad ? "FAIL" : "PASS");
+    return bad != 0;
+}
+
+/* The texture shader's dot-product modes (d3d8_combiners_parse.h
+ * NV2ATextureMode), after nxdk_pgraph_tests' Texture_cubemap
+ * Dot*ZeroVector scenes: stage 0 a white 4x4 texture, so with
+ * SET_DOT_RGBMAPPING 0 each dot is its coordinate's x + y + z (only x is
+ * set); a 16x16 cube map whose texel (x, y) on face f is
+ * (x * 16 + 8, y * 16 + 8, f * 40 + 20); nearest, clamped. One quad per
+ * case, the same coordinates at every corner, probed at its centre for the
+ * texel worked out by hand. The cases marked [golden] are the hardware
+ * results of Texture_cubemap/DotSTRCubeZeroVector, DotReflectSpecZeroVector,
+ * DotReflectSpecConstZeroVector and CubemapZeroVector; `near` allows one
+ * texel where the coordinate lands on a texel edge (a face centre). Before,
+ * every path sampled these modes as 2D at stage 3's (s, t). */
+#define TEX_DOT_WHITE 0x02D00000u
+#define TEX_DOT_CUBE  0x02D10000u
+
+static uint32_t dot_texel(uint32_t f, uint32_t x, uint32_t y)
+{
+    return 0xFF000000u | ((x * 16u + 8u) << 16) | ((y * 16u + 8u) << 8) | (f * 40u + 20u);
+}
+
+static void dot_tex_stage(uint32_t n, uint32_t off, uint32_t lw, int cube)
+{
+    uint32_t b = 0x1B00u + 0x40u * n;
+    M(b + 0x00, off);
+    M(b + 0x04, (lw << 24) | (lw << 20) | (1u << 16) | (0x06u << 8) | (2u << 4)
+                | (1u << 3) | ((cube ? 1u : 0u) << 2) | 2u);   /* A8R8G8B8, one level */
+    M(b + 0x08, 0x00030303u);              /* clamp u, v, p */
+    M(b + 0x0C, 0x40000000u | (0xFFFu << 6));
+    M(b + 0x14, 0x01010000u);              /* nearest */
+}
+
+static void dot_vertex(float x, float y, const float t[4][4])
+{
+    int k, j;
+    M(0x1818, f2u(x));
+    M(0x1818, f2u(y));
+    M(0x1818, f2u(0.0f));
+    M(0x1818, f2u(1.0f));
+    M(0x1818, 0xFFFFFFFFu);
+    for (k = 0; k < 4; k++)
+        for (j = 0; j < 4; j++)
+            M(0x1818, f2u(t[k][j]));
+}
+
+static int dot_case(const struct nv2a_pb_backend *b, const char *who)
+{
+    enum { ST2D = 1, CUBEMAP = 3, DOTZW = 10, DIFF = 11, SPEC = 12, STR3D = 13, STRCUBE = 14,
+           DOTP = 17, SPECC = 18 };
+    static const struct {
+        const char *what;
+        uint32_t m2, m3;                   /* stage 2 and 3 modes (0 and 1: 2D, DOTPRODUCT) */
+        int cube_stage, cube;              /* the stage with the encoded texture; a cube map */
+        float n[3], e[3], eye[3];          /* the dots (T1..T3 x), T1..T3 w, SET_EYE_VECTOR */
+        uint32_t f, x, y;                  /* the texel; f 9: black */
+        int near;
+    } c[] = {
+        { "str_cube zero [golden]", DOTP, STRCUBE, 3, 1, {0, 0, 0}, {1, 1, 1}, {0}, 0, 0, 0, 0 },
+        { "str_cube +X", DOTP, STRCUBE, 3, 1, {1.0f, 0.3f, -0.55f}, {0}, {0}, 0, 12, 5, 0 },
+        { "str_cube -Y", DOTP, STRCUBE, 3, 1, {0.2f, -1.0f, 0.4f}, {0}, {0}, 3, 9, 4, 0 },
+        { "spec N=1,1,0 E=+Y [golden]", DOTP, SPEC, 3, 1, {1, 1, 0}, {0, 1, 0}, {0}, 0, 8, 8, 1 },
+        { "spec N=0 E=+X [golden]", DOTP, SPEC, 3, 1, {0, 0, 0}, {1, 0, 0}, {0}, 0, 0, 0, 0 },
+        { "spec +Z", DOTP, SPEC, 3, 1, {0, 0, 2}, {0.3f, 0.2f, 1.0f}, {0}, 4, 5, 9, 0 },
+        { "spec_const N=0 [golden]", DOTP, SPECC, 3, 1, {0, 0, 0}, {1, 1, 1}, {1, 0, 0}, 0, 0, 0, 0 },
+        { "spec_const +Z", DOTP, SPECC, 3, 1, {0, 0, 2}, {9, 9, 9}, {0.3f, 0.2f, 1.0f}, 4, 5, 9, 0 },
+        /* r = (0.3, 0.6, 1): rc_cube_2d's z face (0.3, 0.6), on face 0's texels */
+        { "spec 2D texture", DOTP, SPEC, 3, 0, {0, 0, 2}, {-0.3f, -0.6f, 1.0f}, {0}, 0, 4, 9, 0 },
+        { "diffuse -Z", DIFF, SPEC, 2, 1, {0.4f, 0.2f, -1.0f}, {0}, {0}, 5, 4, 6, 0 },
+        { "str_3d 2D texture", DOTP, STR3D, 3, 0, {0.3f, 0.6f, 0.9f}, {0}, {0}, 0, 4, 9, 0 },
+        { "cubemap zero [golden]", 0, CUBEMAP, 3, 1, {0, 0, 0}, {0}, {0}, 0, 0, 0, 0 },
+        { "dot_zw", DOTP, DOTZW, 3, 1, {0.5f, 0.5f, 0.5f}, {0}, {0}, 9, 0, 0, 0 },
+    };
+    const uint32_t nc = (uint32_t)(sizeof c / sizeof c[0]);
+    uint32_t *white = (uint32_t *)guest(TEX_DOT_WHITE), *cube = (uint32_t *)guest(TEX_DOT_CUBE);
+    const uint32_t *px = (const uint32_t *)guest(BUF0);
+    uint32_t stride = nv2a_tex_face_stride(0x06, 16, 16, 0, 1), x, y, f, k, bad = 0;
+
+    for (k = 0; k < 16; k++)
+        white[k] = 0xFFFFFFFFu;
+    for (f = 0; f < 6; f++)
+        for (y = 0; y < 16; y++)
+            for (x = 0; x < 16; x++)
+                cube[f * stride / 4u + swizzle_offset(x, y, 16, 16)] = dot_texel(f, x, y);
+    for (k = 0; k < W * H; k++)
+        ((uint32_t *)guest(BUF0))[k] = 0xFFFF00FFu;
+    nv2a_pb_set_backend(b);
+    surf(BUF0, W, H, 1, 0xFF603010u);
+    M(0x1E74, 0);                          /* SET_DOT_RGBMAPPING: 0..1 */
+    M(0x1E78, 0);                          /* every dot reads stage 0 */
+    for (k = 0; k < 16; k++)               /* position, colour, attr9-12 float4 */
+        M(0x1760 + 4 * k, k == 0 ? 0x42u : k == 3 ? 0x40u : k >= 9 && k <= 12 ? 0x42u : 0x02u);
+    /* mov oPos, v0; mov oD0, v3; mov oT0..oT3, v9..v12 (as cube2d_case) */
+    M(0x1E9C, 0);
+    for (k = 0; k < 6; k++) {
+        uint32_t o = k == 0 ? 0u : k == 1 ? 3u : 7u + k;
+        M(0x0B00 + 16 * k + 0, 0);
+        M(0x0B00 + 16 * k + 4, (1u << 21) | (o << 9) | 0x1Bu);
+        M(0x0B00 + 16 * k + 8, 2u << 26);
+        M(0x0B00 + 16 * k + 12, (0xFu << 12) | (1u << 11) | (o << 3) | (k == 5 ? 1u : 0u));
+    }
+    M(0x1EA0, 0);
+    M(0x1E94, 2);                          /* EXECUTION_MODE: program */
+    for (k = 0; k < nc; k++) {
+        uint32_t cs = (uint32_t)c[k].cube_stage, reg = 8u + cs, i;
+        float t[4][4], x0 = 16.0f + 40.0f * (float)(k % 14), y0 = 16.0f + 48.0f * (float)(k / 14);
+        memset(t, 0, sizeof t);
+        t[0][0] = t[0][1] = 0.5f;
+        t[0][3] = 1.0f;
+        for (i = 0; i < 3; i++) {
+            t[1 + i][0] = c[k].n[i];
+            t[1 + i][3] = c[k].e[i];
+        }
+        if (c[k].m3 == CUBEMAP) {          /* the direction in T3 itself */
+            memset(t[3], 0, sizeof t[3]);
+            t[3][3] = 1.0f;
+        }
+        for (i = 1; i < 4; i++)
+            M(0x1B0C + 0x40u * i, 0);      /* stages 1-3 off, but the encoded one */
+        dot_tex_stage(0, TEX_DOT_WHITE, 2, 0);
+        dot_tex_stage(cs, TEX_DOT_CUBE, 4, c[k].cube);
+        M(0x1E70, ST2D | ((c[k].m3 == CUBEMAP ? 0u : DOTP) << 5) | (c[k].m2 << 10)
+                  | (c[k].m3 << 15));
+        M(0x181C, f2u(c[k].eye[0]));       /* SET_EYE_VECTOR */
+        M(0x1820, f2u(c[k].eye[1]));
+        M(0x1824, f2u(c[k].eye[2]));
+        M(0x1E60, 1);                      /* spare0 = t<cs> * 1 */
+        M(0x0AC0, (reg << 24) | 0x00200000u);
+        M(0x0260, ((0x10u | reg) << 24) | 0x00200000u);
+        M(0x1E40, 0x000000C0u);
+        M(0x0AA0, 0x000000C0u);
+        M(0x0288, 0x0000000Cu);
+        M(0x028C, 0x00001C00u);
+        M(0x17FC, 8);                      /* BEGIN_END: QUADS */
+        dot_vertex(x0, y0, t);
+        dot_vertex(x0 + 32.0f, y0, t);
+        dot_vertex(x0 + 32.0f, y0 + 32.0f, t);
+        dot_vertex(x0, y0 + 32.0f, t);
+        M(0x17FC, 0);
+    }
+    M(0x1E94, 0);
+    M(0x1E70, 0);
+    M(0x1E60, 0);
+    for (k = 9; k <= 12; k++)
+        M(0x1760 + 4 * k, 0x02u);
+    for (k = 0; k < 4; k++)
+        M(0x1B0C + 0x40u * k, 0);
+    M(0x181C, 0); M(0x1820, 0); M(0x1824, 0);
+    if (b->sync_guest)
+        b->sync_guest(BUF0, W * 4u, W, H);
+    for (k = 0; k < nc; k++) {
+        uint32_t got = px[(32u + 48u * (k / 14)) * W + 32u + 40u * (k % 14)] & 0xFFFFFFu;
+        int ok;
+        if (c[k].f == 9) {
+            ok = got == 0;
+        } else {
+            uint32_t gx = ((got >> 16) & 0xFFu) / 16u, gy = ((got >> 8) & 0xFFu) / 16u;
+            uint32_t want = dot_texel(c[k].f, c[k].x, c[k].y) & 0xFFFFFFu;
+            ok = got == want
+              || (c[k].near && (got & 0xFFu) == (want & 0xFFu)
+                  && gx + 1u >= c[k].x && gx <= c[k].x + 1u
+                  && gy + 1u >= c[k].y && gy <= c[k].y + 1u);
+        }
+        if (!ok) {
+            bad++;
+            fprintf(stderr, "[backend-smoke] texshader %s: %s 0x%06X want face %u texel (%u, %u)"
+                    " 0x%06X\n", who, c[k].what, got, c[k].f, c[k].x, c[k].y,
+                    c[k].f == 9 ? 0u : dot_texel(c[k].f, c[k].x, c[k].y) & 0xFFFFFFu);
+        }
+    }
+    nv2a_pb_set_backend(NULL);
+    surf_clip(BUF0, 0, 0, W, H);
+    fprintf(stderr, "[backend-smoke] texshader %s: %u of %u probes off %s\n", who, bad, nc,
+            bad ? "FAIL" : "PASS");
+    return bad != 0;
+}
+
+/* DOT_ZW's depth (nv2a_dotzw_depth): stage 0 a white 2D texture, stage 1
+ * DOTPRODUCT (z = T1.x), stage 2 DOT_ZW (w = T2.x), on a Z24S8 zeta, at
+ * vertex z 0 and depth ALWAYS: a red quad per case, then over it a green
+ * one with no texture shader at window z `p` and the case's test. Green
+ * shows the test passed against the depth the DOT_ZW quad wrote: z / w in
+ * zeta units, truncated on a fixed-point zeta, clamped to its maximum
+ * [documented: nxdk_pgraph_tests DotZW_Z24 readbacks], kept on a float one
+ * (DotZW_Z24F). Before, the quads wrote their vertex z (0), and every probe
+ * that wants green after LESS was red. Returns the failures. */
+static void dotzw_vertex(float x, float y, float z, float zz, float ww, uint32_t argb)
+{
+    int k, j;
+    M(0x1818, f2u(x));
+    M(0x1818, f2u(y));
+    M(0x1818, f2u(z));
+    M(0x1818, f2u(1.0f));
+    M(0x1818, argb);
+    for (k = 0; k < 4; k++)
+        for (j = 0; j < 4; j++)
+            M(0x1818, f2u(k == 0 ? (j == 3 ? 1.0f : 0.5f) : k == 1 && j == 0 ? zz
+                          : k == 2 && j == 0 ? ww : j == 3 ? 1.0f : 0.0f));
+}
+
+static int dotzw_case(const struct nv2a_pb_backend *b, const char *who)
+{
+    static const struct {
+        const char *what;
+        int zfloat;
+        float z, w, p;
+        uint32_t func, green;               /* the probe's test; whether it passes */
+    } c[] = {
+        { "300/1, probe 200 LESS", 0, 300.0f, 1.0f, 200.0f, 0x201, 1 },
+        { "300/1, probe 400 LESS", 0, 300.0f, 1.0f, 400.0f, 0x201, 0 },
+        { "601/2 truncated to 300, probe 300.5 GREATER", 0, 601.0f, 2.0f, 300.5f, 0x204, 1 },
+        { "601/2 truncated to 300, probe 299.5 LESS", 0, 601.0f, 2.0f, 299.5f, 0x201, 1 },
+        { "2e7/1 clamped, probe 16777000 LESS", 0, 2.0e7f, 1.0f, 16777000.0f, 0x201, 1 },
+        { "float 1.5/1 kept, probe 1.25 GREATER", 1, 1.5f, 1.0f, 1.25f, 0x204, 0 },
+        { "float 1.5/1 kept, probe 1.75 GREATER", 1, 1.5f, 1.0f, 1.75f, 0x204, 1 },
+    };
+    const uint32_t nc = (uint32_t)(sizeof c / sizeof c[0]);
+    uint32_t *white = (uint32_t *)guest(TEX_DOT_WHITE), k, a, bad = 0;
+    const uint32_t *px = (const uint32_t *)guest(BUF0);
+
+    for (k = 0; k < 16; k++)
+        white[k] = 0xFFFFFFFFu;
+    for (k = 0; k < W * H; k++)
+        ((uint32_t *)guest(BUF0))[k] = 0xFFFF00FFu;
+    nv2a_pb_set_backend(b);
+    surf(BUF0, W, H, 1, 0xFF0000FFu);
+    M(0x1E74, 0);                          /* SET_DOT_RGBMAPPING: 0..1 */
+    M(0x1E78, 0);                          /* every dot reads stage 0 */
+    for (a = 0; a < 16; a++)
+        M(0x1760 + 4 * a, a == 0 ? 0x42u : a == 3 ? 0x40u : a >= 9 && a <= 12 ? 0x42u : 0x02u);
+    M(0x1E9C, 0);                          /* as dot_case's program */
+    for (k = 0; k < 6; k++) {
+        uint32_t o = k == 0 ? 0u : k == 1 ? 3u : 7u + k;
+        M(0x0B00 + 16 * k + 0, 0);
+        M(0x0B00 + 16 * k + 4, (1u << 21) | (o << 9) | 0x1Bu);
+        M(0x0B00 + 16 * k + 8, 2u << 26);
+        M(0x0B00 + 16 * k + 12, (0xFu << 12) | (1u << 11) | (o << 3) | (k == 5 ? 1u : 0u));
+    }
+    M(0x1EA0, 0);
+    M(0x1E94, 2);
+    M(0x1E60, 1);                          /* spare0 = diffuse * 1 */
+    M(0x0AC0, (4u << 24) | 0x00200000u);
+    M(0x0260, ((0x10u | 4u) << 24) | 0x00200000u);
+    M(0x1E40, 0x000000C0u);
+    M(0x0AA0, 0x000000C0u);
+    M(0x0288, 0x0000000Cu);
+    M(0x028C, 0x00001C00u);
+    M(0x030C, 1);                          /* DEPTH_TEST_ENABLE */
+    M(0x035C, 1);                          /* DEPTH_MASK */
+    for (k = 0; k < nc; k++) {
+        float x0 = 20.0f + 24.0f * (float)k, y0 = 100.0f;
+        M(0x0290, c[k].zfloat ? 1u << 12 : 0u);   /* CONTROL0: Z_FORMAT */
+        clear_rect((uint32_t)x0, 100, (uint32_t)x0 + 15u, 115);
+        M(0x1D8C, c[k].zfloat ? 0x88F40000u : 0xFFFFFF00u);   /* 1000.0 / the maximum */
+        M(0x1D94, 0x03);
+        clear_rect(0, 0, W - 1, H - 1);
+        M(0x1B0C, 0);
+        dot_tex_stage(0, TEX_DOT_WHITE, 2, 0);
+        M(0x1E70, 1u | (17u << 5) | (10u << 10));   /* 2D, DOTPRODUCT, DOT_ZW */
+        M(0x0354, 0x207);                  /* ALWAYS */
+        M(0x17FC, 8);
+        dotzw_vertex(x0, y0, 0.0f, c[k].z, c[k].w, 0xFFFF0000u);
+        dotzw_vertex(x0 + 16.0f, y0, 0.0f, c[k].z, c[k].w, 0xFFFF0000u);
+        dotzw_vertex(x0 + 16.0f, y0 + 16.0f, 0.0f, c[k].z, c[k].w, 0xFFFF0000u);
+        dotzw_vertex(x0, y0 + 16.0f, 0.0f, c[k].z, c[k].w, 0xFFFF0000u);
+        M(0x17FC, 0);
+        M(0x1E70, 0);                      /* no texture shader */
+        M(0x1B0C, 0);
+        M(0x0354, c[k].func);
+        M(0x17FC, 8);
+        dotzw_vertex(x0, y0, c[k].p, 0, 0, 0xFF00FF00u);
+        dotzw_vertex(x0 + 16.0f, y0, c[k].p, 0, 0, 0xFF00FF00u);
+        dotzw_vertex(x0 + 16.0f, y0 + 16.0f, c[k].p, 0, 0, 0xFF00FF00u);
+        dotzw_vertex(x0, y0 + 16.0f, c[k].p, 0, 0, 0xFF00FF00u);
+        M(0x17FC, 0);
+    }
+    M(0x1E94, 0);
+    M(0x1E60, 0);
+    M(0x030C, 0);
+    M(0x0354, 0x201);
+    M(0x0290, 0);
+    for (a = 9; a <= 12; a++)
+        M(0x1760 + 4 * a, 0x02u);
+    if (b->sync_guest)
+        b->sync_guest(BUF0, W * 4u, W, H);
+    for (k = 0; k < nc; k++) {
+        uint32_t got = px[108u * W + 28u + 24u * k] & 0xFFFFFFu;
+        uint32_t want = c[k].green ? 0x00FF00u : 0xFF0000u;
+        if (got != want) {
+            bad++;
+            fprintf(stderr, "[backend-smoke] dot_zw depth %s: %s: 0x%06X want 0x%06X\n", who,
+                    c[k].what, got, want);
+        }
+    }
+    nv2a_pb_set_backend(NULL);
+    fprintf(stderr, "[backend-smoke] dot_zw depth %s: %u of %u probes off %s\n", who, bad, nc,
+            bad ? "FAIL" : "PASS");
+    return bad != 0;
+}
+
+/* Signed filtering (SET_TEXTURE_FILTER bits 28-31), after nxdk_pgraph_tests'
+ * Texture_signed_component_tests/FilterDomain: two texels, 0x7F (+1) and
+ * 0x81 (-1) in R, G and B, read as signed and tent-filtered from one texel
+ * centre to the other, through a combiner that shows (t + 1) / 2 (the
+ * register as SIGNED_IDENTITY times C0 0.5, plus C0). The hardware's bar
+ * runs smoothly from white to black: the filter works on the signed values.
+ * Filtered as unsigned bytes (0x7F..0x81, about 0.5 as a colour) it is a flat
+ * 0.75 grey. Probed at three columns against the expected ramp, 3 off at
+ * most. Before, the CPU path read signed channels as unsigned. The same bar
+ * from a cube map (every face that 2x2 texture; +X swept by the direction's
+ * z) and from a 2x2x2 volume (PROJECT3D; not on the CPU path, which has no
+ * volumes): before, neither was uploaded offset, and both bars were grey. */
+#define TEX_SIGNED 0x02D20000u
+
+static int signed_filter_case(const struct nv2a_pb_backend *b, const char *who)
+{
+    static const uint32_t col[3] = { 2, 31, 61 };
+    static const char *const kind_name[3] = { "2D", "cube", "volume" };
+    uint32_t *tex = (uint32_t *)guest(TEX_SIGNED), k, kind, bad = 0, probes = 0;
+    uint32_t *cube = (uint32_t *)guest(TEX_SIGNED + 0x1000u), *vol = (uint32_t *)guest(TEX_SIGNED + 0x2000u);
+    uint32_t stride = nv2a_tex_face_stride(0x06, 2, 2, 0, 1), f;
+    const uint32_t *px = (const uint32_t *)guest(BUF0);
+    const int has_vol = strcmp(who, "cpu") != 0;
+
+    for (k = 0; k < 4; k++)                /* 2x2 swizzled: x 0 0x7F, x 1 0x81 */
+        tex[swizzle_offset(k & 1, k >> 1, 2, 2)] = (k & 1) ? 0xFF818181u : 0xFF7F7F7Fu;
+    for (f = 0; f < 6; f++)
+        for (k = 0; k < 4; k++)
+            cube[f * stride / 4u + swizzle_offset(k & 1, k >> 1, 2, 2)]
+                = (k & 1) ? 0xFF818181u : 0xFF7F7F7Fu;
+    for (k = 0; k < 8; k++)                /* 2x2x2: x is the offset's bit 0 */
+        vol[k] = (k & 1) ? 0xFF818181u : 0xFF7F7F7Fu;
+    for (k = 0; k < W * H; k++)
+        ((uint32_t *)guest(BUF0))[k] = 0xFFFF00FFu;
+    nv2a_pb_set_backend(b);
+    surf(BUF0, W, H, 1, 0xFF603010u);
+    for (k = 0; k < 16; k++)
+        M(0x1760 + 4 * k, k == 0 ? 0x42u : k == 3 ? 0x40u : k == 9 ? 0x32u : 0x02u);
+    M(0x1B08, 0x00030303u);                /* clamp */
+    M(0x1B0C, 0x40000000u | (0xFFFu << 6));
+    M(0x1B14, 0xE2020000u);                /* R, G, B signed; MIN, MAG linear */
+    M(0x1E60, 1);
+    M(0x0A60, 0x80808080u);                /* C0 */
+    M(0x0AC0, 0xC8010120u);                /* t0 (signed identity) * C0 + C0 * 1 */
+    M(0x0260, 0x20200000u);                /* alpha 1 * 1 */
+    M(0x1E40, 0x00000C00u);                /* sum -> spare0 */
+    M(0x0AA0, 0x000000C0u);
+    M(0x0288, 0x0000000Cu);
+    M(0x028C, 0x00001C00u);
+    /* A vertex program, as cube2d_case's (the CPU path's combiners run on
+     * its programs' draws): mov oPos, v0; mov oD0, v3; mov oT0, v9. */
+    M(0x1E9C, 0);
+    for (k = 0; k < 3; k++) {
+        uint32_t o = k == 2 ? 9u : k ? 3u : 0u;
+        M(0x0B00 + 16 * k + 0, 0);
+        M(0x0B00 + 16 * k + 4, (1u << 21) | (o << 9) | 0x1Bu);
+        M(0x0B00 + 16 * k + 8, 2u << 26);
+        M(0x0B00 + 16 * k + 12, (0xFu << 12) | (1u << 11) | (o << 3) | (k == 2 ? 1u : 0u));
+    }
+    M(0x1EA0, 0);
+    M(0x1E94, 2);
+    for (kind = 0; kind < 3; kind++) {
+        float y0 = 200.0f + 30.0f * (float)kind;
+        if (kind == 2 && !has_vol)
+            continue;
+        if (kind == 0) {
+            M(0x1E70, 1u);                 /* stage 0 PROJECT2D */
+            M(0x1B00, TEX_SIGNED);
+            M(0x1B04, (1u << 24) | (1u << 20) | (1u << 16) | (0x06u << 8) | (2u << 4)
+                      | (1u << 3) | 2u);
+        } else if (kind == 1) {
+            M(0x1E70, 3u);                 /* stage 0 CUBEMAP */
+            M(0x1B00, TEX_SIGNED + 0x1000u);
+            M(0x1B04, (1u << 24) | (1u << 20) | (1u << 16) | (0x06u << 8) | (2u << 4)
+                      | (1u << 3) | (1u << 2) | 2u);
+        } else {
+            M(0x1E70, 2u);                 /* stage 0 PROJECT3D */
+            M(0x1B00, TEX_SIGNED + 0x2000u);
+            M(0x1B04, (1u << 28) | (1u << 24) | (1u << 20) | (1u << 16) | (0x06u << 8)
+                      | (3u << 4) | (1u << 3) | 2u);
+        }
+        M(0x17FC, 8);                      /* BEGIN_END: QUADS */
+        if (kind == 1) {                   /* +X: s = (1 - z) / 2, t = (1 - y) / 2 */
+            vertex_uvw(16.0f, y0, 1.0f, 0.0f, 0.5f);
+            vertex_uvw(80.0f, y0, 1.0f, 0.0f, -0.5f);
+            vertex_uvw(80.0f, y0 + 16.0f, 1.0f, 0.0f, -0.5f);
+            vertex_uvw(16.0f, y0 + 16.0f, 1.0f, 0.0f, 0.5f);
+        } else {
+            vertex_uvw(16.0f, y0, 0.25f, 0.25f, 0.5f);
+            vertex_uvw(80.0f, y0, 0.75f, 0.25f, 0.5f);
+            vertex_uvw(80.0f, y0 + 16.0f, 0.75f, 0.25f, 0.5f);
+            vertex_uvw(16.0f, y0 + 16.0f, 0.25f, 0.25f, 0.5f);
+        }
+        M(0x17FC, 0);
+    }
+    M(0x1E94, 0);
+    M(0x1E70, 0);
+    M(0x1E60, 0);
+    M(0x1B0C, 0);
+    M(0x1B14, 0x01010000u);
+    M(0x0A60, 0);
+    M(0x1760 + 4 * 9, 0x02u);
+    if (b->sync_guest)
+        b->sync_guest(BUF0, W * 4u, W, H);
+    for (kind = 0; kind < 3; kind++) {
+        if (kind == 2 && !has_vol)
+            continue;
+        for (k = 0; k < 3; k++) {
+            float w = ((float)col[k] + 0.5f) / 64.0f, c0 = 128.0f / 255.0f;
+            float want = (c0 * (1.0f - 2.0f * w) + c0) * 255.0f;
+            uint32_t got = px[(208u + 30u * kind) * W + 16u + col[k]], j;
+            probes++;
+            for (j = 0; j < 3; j++) {
+                float g = (float)((got >> (8 * j)) & 0xFFu);
+                if (g < want - 3.0f || g > want + 3.0f) {
+                    bad++;
+                    fprintf(stderr, "[backend-smoke] signed filter %s: %s column %u 0x%06X want"
+                            " %.1f per channel\n", who, kind_name[kind], col[k],
+                            got & 0xFFFFFFu, want);
+                    break;
+                }
+            }
+        }
+    }
+    nv2a_pb_set_backend(NULL);
+    fprintf(stderr, "[backend-smoke] signed filter %s: %u of %u probes off %s\n", who, bad,
+            probes, bad ? "FAIL" : "PASS");
+    return bad != 0;
+}
+
+/* The border colour (address mode 4, FORMAT BORDER_SOURCE colour), after
+ * nxdk_pgraph_tests' Texture_border_color/TextureBorderColor: a 4x4 texture
+ * of 0x80 bytes, border 0x33FF22CC, u and v from -0.5 to 1.5 over a 64x64
+ * quad. The hardware draws the same raw A8R8G8B8 colour around every format
+ * (A8R8G8B8 and A8B8G8R8 here, whose red and blue are swapped). Probed: the
+ * corner (border), the centre (the texel), with a linear filter the texel's
+ * left edge (half the colour, half the texel), and a quad that borders u
+ * only, its v clamping to the edge texel. Then BorderSigned: RGB signed,
+ * texels 0x40 (+0.5), border 0xFFFFFFFF reading +1 (the byte as the offset
+ * form, not 0xFF's two's complement -1/127): white around 0x80 grey. Before,
+ * every path clamped to the edge. Output the stage's colour, 3 off at most. */
+#define TEX_BORDER 0x02D30000u
+
+static int border_case(const struct nv2a_pb_backend *b, const char *who)
+{
+    static const uint32_t white[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+    static const float uv[4][2] = {{-0.5f, -0.5f}, {1.5f, -0.5f}, {1.5f, 1.5f}, {-0.5f, 1.5f}};
+    static const struct {
+        const char *what;
+        uint32_t fmt, addr, filter, border, texel;
+        uint32_t px, py, want;           /* probe offset in the quad; ARGB */
+    } c[] = {
+        { "A8R8G8B8 border", 0x06, 0x00040404u, 0x01010000u, 0x33FF22CCu, 0xFF808080u, 4, 4, 0xFF22CC },
+        { "A8R8G8B8 texel", 0x06, 0x00040404u, 0x01010000u, 0x33FF22CCu, 0xFF808080u, 32, 32, 0x808080 },
+        { "A8B8G8R8 border", 0x3A, 0x00040404u, 0x01010000u, 0x33FF22CCu, 0xFF808080u, 4, 4, 0xFF22CC },
+        { "linear edge", 0x06, 0x00040404u, 0x02020000u, 0x33FF22CCu, 0xFF808080u, 16, 32, 0xB857A1 },
+        { "u only: v clamps", 0x06, 0x00040304u, 0x01010000u, 0x33FF22CCu, 0xFF808080u, 32, 4, 0x808080 },
+        { "u only: u border", 0x06, 0x00040304u, 0x01010000u, 0x33FF22CCu, 0xFF808080u, 4, 32, 0xFF22CC },
+        { "signed border", 0x06, 0x00040404u, 0xE1010000u, 0xFFFFFFFFu, 0xFF404040u, 4, 4, 0xFFFFFF },
+        { "signed texel", 0x06, 0x00040404u, 0xE1010000u, 0xFFFFFFFFu, 0xFF404040u, 32, 32, 0x818181 },
+    };
+    const uint32_t nc = (uint32_t)(sizeof c / sizeof c[0]);
+    uint32_t *tex = (uint32_t *)guest(TEX_BORDER), k, i, bad = 0;
+    const uint32_t *px = (const uint32_t *)guest(BUF0);
+
+    for (k = 0; k < W * H; k++)
+        ((uint32_t *)guest(BUF0))[k] = 0xFFFF00FFu;
+    nv2a_pb_set_backend(b);
+    surf(BUF0, W, H, 1, 0xFF603010u);
+    for (k = 0; k < 16; k++)
+        M(0x1760 + 4 * k, k == 0 ? 0x42u : k == 3 ? 0x40u : k == 9 ? 0x22u : 0x02u);
+    M(0x1E70, 1u);                         /* stage 0 PROJECT2D */
+    M(0x1E60, 1);                          /* spare0 = t0 * 1, as dot_case */
+    M(0x0AC0, 0x08200000u);
+    M(0x0260, 0x18200000u);
+    M(0x1E40, 0x000000C0u);
+    M(0x0AA0, 0x000000C0u);
+    M(0x0288, 0x0000000Cu);
+    M(0x028C, 0x00001C00u);
+    M(0x1E9C, 0);                          /* mov oPos, v0; mov oD0, v3; mov oT0, v9 */
+    for (k = 0; k < 3; k++) {
+        uint32_t o = k == 2 ? 9u : k ? 3u : 0u;
+        M(0x0B00 + 16 * k + 0, 0);
+        M(0x0B00 + 16 * k + 4, (1u << 21) | (o << 9) | 0x1Bu);
+        M(0x0B00 + 16 * k + 8, 2u << 26);
+        M(0x0B00 + 16 * k + 12, (0xFu << 12) | (1u << 11) | (o << 3) | (k == 2 ? 1u : 0u));
+    }
+    M(0x1EA0, 0);
+    M(0x1E94, 2);
+    for (k = 0; k < nc; k++) {
+        uint32_t off = TEX_BORDER + 0x100u * k;
+        float x0 = 16.0f + 72.0f * (float)k;
+        for (i = 0; i < 16; i++)
+            ((uint32_t *)guest(off))[i] = c[k].texel;
+        M(0x1B00, off);
+        M(0x1B04, (2u << 24) | (2u << 20) | (1u << 16) | (c[k].fmt << 8) | (2u << 4)
+                  | (1u << 3) | 2u);       /* 4x4, one level, 2D, BORDER_SOURCE colour */
+        M(0x1B08, c[k].addr);
+        M(0x1B0C, 0x40000000u | (0xFFFu << 6));
+        M(0x1B14, c[k].filter);
+        M(0x1B24, c[k].border);            /* SET_TEXTURE_BORDER_COLOR */
+        quad_uv(x0, 300.0f, x0 + 64.0f, 364.0f, white, uv);
+    }
+    M(0x1E94, 0);
+    M(0x1E70, 0);
+    M(0x1E60, 0);
+    M(0x1B0C, 0);
+    M(0x1B08, 0x00000101u);
+    M(0x1B14, 0x01010000u);
+    M(0x1B24, 0);
+    M(0x1760 + 4 * 9, 0x02u);
+    if (b->sync_guest)
+        b->sync_guest(BUF0, W * 4u, W, H);
+    (void)tex;
+    for (k = 0; k < nc; k++) {
+        uint32_t got = px[(300u + c[k].py) * W + 16u + 72u * k + c[k].px], j;
+        for (j = 0; j < 3; j++) {
+            int g = (int)((got >> (8 * j)) & 0xFFu), w = (int)((c[k].want >> (8 * j)) & 0xFFu);
+            if (g < w - 3 || g > w + 3) {
+                bad++;
+                fprintf(stderr, "[backend-smoke] border %s: %s 0x%06X want 0x%06X\n", who,
+                        c[k].what, got & 0xFFFFFFu, c[k].want);
+                break;
+            }
+        }
+    }
+    nv2a_pb_set_backend(NULL);
+    fprintf(stderr, "[backend-smoke] border %s: %u of %u probes off %s\n", who, bad, nc,
+            bad ? "FAIL" : "PASS");
+    return bad != 0;
+}
+
+/* The border beyond 2D stages and the texture's own border texels:
+ *  - BORDER_SOURCE texture (nv2a_inset_dim): a 1x1 texture stored as a 16x16
+ *    swizzled image, the texture at texel (4, 4), u and v from -4 to 5 over
+ *    72 pixels, nearest: (0, 0) reads image texel (4, 4), the corner (0, 0),
+ *    the right edge (8, 4) [measured: Texture_border 2D_BorderTex_SZ B1x1];
+ *    a cube map likewise, 4x4 faces stored 16x16, +X at (s 0.8, t 0.6) reads
+ *    the face's texel (7, 6) (Cube_BorderTex_SZ: each face its centre);
+ *  - the border colour on a dependent stage (DOT_ST at u = -1) and on a
+ *    volume's p axis (PROJECT3D at r = 1.5; not the CPU path, which has no
+ *    volumes) [guess: the 2D rule, no golden]: 0x33FF22CC there.
+ * Before, the image was read from its corner as a 1x1 or 4x4 texture, and
+ * both border colours clamped to the edge texel (0x808080). */
+static uint32_t inset_texel(uint32_t f, uint32_t x, uint32_t y)
+{
+    return 0xFF000000u | (x << 20) | (y << 12) | (f << 4) | 0x8u;
+}
+
+static int border_ext_case(const struct nv2a_pb_backend *b, const char *who)
+{
+    enum { ST2D = 1, VOL = 2, CUBE = 3, DOTST = 9, DOTP = 17 };
+    static const struct {
+        const char *what;
+        uint32_t px, py, want;           /* probe in the quad; ARGB */
+        int quad;                        /* which draw */
+    } c[] = {
+        { "own border 2D centre", 36, 36, 0, 0 },
+        { "own border 2D corner", 4, 4, 0, 0 },
+        { "own border 2D right", 68, 36, 0, 0 },
+        { "own border cube +X", 36, 36, 0, 1 },
+        { "border colour DOT_ST", 36, 36, 0xFF22CC, 2 },
+        { "border colour volume p", 36, 36, 0xFF22CC, 3 },
+    };
+    const uint32_t nc = (uint32_t)(sizeof c / sizeof c[0]);
+    const uint32_t t2d = TEX_BORDER + 0x1000u, tcube = TEX_BORDER + 0x2000u;
+    const uint32_t tgrey = TEX_BORDER + 0x9000u, tvol = TEX_BORDER + 0xA000u;
+    uint32_t stride = nv2a_tex_face_stride(0x06, 16, 16, 0, 1), x, y, f, k, bad = 0;
+    uint32_t want[6];
+    const uint32_t *px = (const uint32_t *)guest(BUF0);
+    const int has_vol = strcmp(who, "cpu") != 0;
+
+    for (y = 0; y < 16; y++)
+        for (x = 0; x < 16; x++) {
+            ((uint32_t *)guest(t2d))[swizzle_offset(x, y, 16, 16)] = inset_texel(0, x, y);
+            for (f = 0; f < 6; f++)
+                ((uint32_t *)guest(tcube))[f * stride / 4u + swizzle_offset(x, y, 16, 16)]
+                    = inset_texel(f + 1, x, y);
+        }
+    for (k = 0; k < 32; k++) {             /* 4x4 white, then the 4x4 grey */
+        ((uint32_t *)guest(tgrey))[k] = k < 16 ? 0xFFFFFFFFu : 0xFF808080u;
+        ((uint32_t *)guest(tvol))[k] = 0xFF808080u;
+    }
+    want[0] = inset_texel(0, 4, 4);
+    want[1] = inset_texel(0, 0, 0);
+    want[2] = inset_texel(0, 8, 4);
+    want[3] = inset_texel(1, 7, 6);
+    for (k = 0; k < W * H; k++)
+        ((uint32_t *)guest(BUF0))[k] = 0xFFFF00FFu;
+    nv2a_pb_set_backend(b);
+    surf(BUF0, W, H, 1, 0xFF603010u);
+    M(0x1E74, 0);                          /* SET_DOT_RGBMAPPING: 0..1 */
+    M(0x1E78, 0);
+    for (k = 0; k < 16; k++)
+        M(0x1760 + 4 * k, k == 0 ? 0x42u : k == 3 ? 0x40u : k >= 9 && k <= 12 ? 0x42u : 0x02u);
+    M(0x1E9C, 0);                          /* as dot_case's program */
+    for (k = 0; k < 6; k++) {
+        uint32_t o = k == 0 ? 0u : k == 1 ? 3u : 7u + k;
+        M(0x0B00 + 16 * k + 0, 0);
+        M(0x0B00 + 16 * k + 4, (1u << 21) | (o << 9) | 0x1Bu);
+        M(0x0B00 + 16 * k + 8, 2u << 26);
+        M(0x0B00 + 16 * k + 12, (0xFu << 12) | (1u << 11) | (o << 3) | (k == 5 ? 1u : 0u));
+    }
+    M(0x1EA0, 0);
+    M(0x1E94, 2);
+    M(0x1E60, 1);
+    M(0x1E40, 0x000000C0u);
+    M(0x0AA0, 0x000000C0u);
+    M(0x0288, 0x0000000Cu);
+    M(0x028C, 0x00001C00u);
+    for (k = 0; k < 4; k++) {
+        uint32_t cs = k == 2 ? 2u : 0u, reg = 8u + cs, i;
+        float t[4][4][4], x0 = 16.0f + 96.0f * (float)k, y0 = 300.0f;
+        static const float corner[4][2] = { {0, 0}, {1, 0}, {1, 1}, {0, 1} };
+        if (k == 3 && !has_vol)
+            continue;
+        for (i = 0; i < 4; i++)
+            M(0x1B0C + 0x40u * i, 0);
+        memset(t, 0, sizeof t);
+        for (i = 0; i < 4; i++) {
+            float u = corner[i][0], v = corner[i][1];
+            t[i][0][3] = t[i][1][3] = t[i][2][3] = t[i][3][3] = 1.0f;
+            if (k == 0) {                  /* -4 .. 5 */
+                t[i][0][0] = -4.0f + 9.0f * u;
+                t[i][0][1] = -4.0f + 9.0f * v;
+            } else if (k == 1) {           /* a constant direction */
+                t[i][0][0] = 1.0f; t[i][0][1] = -0.2f; t[i][0][2] = -0.6f;
+            } else if (k == 2) {           /* dot1 = -1, dot2 = 0.5: (-1, 0.5) */
+                t[i][0][0] = t[i][0][1] = 0.5f;
+                t[i][1][0] = -1.0f;
+                t[i][2][0] = 0.5f;
+            } else {
+                t[i][0][0] = t[i][0][1] = 0.5f;
+                t[i][0][2] = 1.5f;
+            }
+        }
+        M(0x1B14, 0x01010000u);            /* nearest */
+        M(0x1B24, 0x33FF22CCu);            /* SET_TEXTURE_BORDER_COLOR */
+        if (k == 0) {                      /* 1x1, BORDER_SOURCE texture, u v BORDER */
+            M(0x1B00, t2d);
+            M(0x1B04, (1u << 16) | (0x06u << 8) | (2u << 4) | 2u);
+            M(0x1B08, 0x00030404u);
+            M(0x1E70, ST2D);
+        } else if (k == 1) {               /* 4x4 cube, BORDER_SOURCE texture */
+            M(0x1B00, tcube);
+            M(0x1B04, (2u << 24) | (2u << 20) | (1u << 16) | (0x06u << 8) | (2u << 4)
+                      | (1u << 2) | 2u);
+            M(0x1B08, 0x00030303u);
+            M(0x1E70, CUBE);
+        } else if (k == 2) {               /* stage 0 white, 2 a 4x4 grey with u BORDER */
+            dot_tex_stage(0, tgrey, 2, 0);
+            M(0x1B00 + 0x80, tgrey + 0x40u);
+            M(0x1B04 + 0x80, (2u << 24) | (2u << 20) | (1u << 16) | (0x06u << 8) | (2u << 4)
+                             | (1u << 3) | 2u);
+            M(0x1B08 + 0x80, 0x00030304u);
+            M(0x1B0C + 0x80, 0x40000000u | (0xFFFu << 6));
+            M(0x1B14 + 0x80, 0x01010000u);
+            M(0x1B24 + 0x80, 0x33FF22CCu);
+            M(0x1E70, ST2D | (DOTP << 5) | (DOTST << 10));
+        } else {                           /* 2x2x2 volume, p BORDER */
+            M(0x1B00, tvol);
+            M(0x1B04, (1u << 28) | (1u << 24) | (1u << 20) | (1u << 16) | (0x06u << 8)
+                      | (3u << 4) | (1u << 3) | 2u);
+            M(0x1B08, 0x00040303u);
+            M(0x1E70, VOL);
+        }
+        if (k != 2)
+            M(0x1B0C, 0x40000000u | (0xFFFu << 6));
+        M(0x0AC0, (reg << 24) | 0x00200000u);
+        M(0x0260, ((0x10u | reg) << 24) | 0x00200000u);
+        M(0x17FC, 8);
+        dot_vertex(x0, y0, t[0]);
+        dot_vertex(x0 + 72.0f, y0, t[1]);
+        dot_vertex(x0 + 72.0f, y0 + 72.0f, t[2]);
+        dot_vertex(x0, y0 + 72.0f, t[3]);
+        M(0x17FC, 0);
+    }
+    M(0x1E94, 0);
+    M(0x1E70, 0);
+    M(0x1E60, 0);
+    for (k = 0; k < 4; k++) {
+        M(0x1B0C + 0x40u * k, 0);
+        M(0x1B08 + 0x40u * k, 0x00000101u);
+        M(0x1B14 + 0x40u * k, 0x01010000u);
+        M(0x1B24 + 0x40u * k, 0);
+    }
+    for (k = 9; k <= 12; k++)
+        M(0x1760 + 4 * k, 0x02u);
+    if (b->sync_guest)
+        b->sync_guest(BUF0, W * 4u, W, H);
+    for (k = 0; k < nc; k++) {
+        uint32_t w = c[k].want ? c[k].want : want[k] & 0xFFFFFFu, got;
+        if (c[k].quad == 3 && !has_vol)
+            continue;
+        got = px[(300u + c[k].py) * W + 16u + 96u * (uint32_t)c[k].quad + c[k].px] & 0xFFFFFFu;
+        if (got != w) {
+            bad++;
+            fprintf(stderr, "[backend-smoke] border ext %s: %s 0x%06X want 0x%06X\n", who,
+                    c[k].what, got, w);
+        }
+    }
+    nv2a_pb_set_backend(NULL);
+    fprintf(stderr, "[backend-smoke] border ext %s: %u of %u probes off %s\n", who, bad,
+            has_vol ? nc : nc - 1, bad ? "FAIL" : "PASS");
     return bad != 0;
 }
 
@@ -1429,6 +2145,1530 @@ static int vp_arith_case(const struct nv2a_pb_backend *b, const char *who)
                 who, cs[n].name, got, cs[n].want, got == cs[n].want ? "PASS" : "FAIL");
         f += got != cs[n].want;
     }
+    nv2a_pb_set_backend(NULL);
+    surf_clip(BUF0, 0, 0, W, H);
+    clear_rect(0, 0, W - 1, H - 1);
+    return f;
+}
+
+/* oFog carried between programs (nv2a_vsh_run_fog; nxdk_pgraph_tests
+ * Fog_carryover, xemu aa54c34): program P1 writes oFog.x from c[100].x,
+ * program P2 does not write oFog at all. Linear fog with params (1, 1)
+ * makes the factor oFog.x itself; the fog colour is black and the quads
+ * white through one combiner stage (final: fog.a ? spare0 : fog.rgb). A
+ * P2 quad after a P1 quad that left 1 is white, after one that left 0
+ * black; before the carry it was black both times (oFog.x 0). Returns the
+ * failures. */
+static void fc_insn(uint32_t slot, uint32_t w1, uint32_t w2, uint32_t w3)
+{
+    M(0x1E9C, slot);                           /* PROGRAM_LOAD */
+    M(0x0B00, 0);
+    M(0x0B04, w1);
+    M(0x0B08, w2);
+    M(0x0B0C, w3);
+}
+
+static int fog_carry_case(const struct nv2a_pb_backend *b, const char *who)
+{
+    static const uint32_t w4[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+    int f = 0, n, a;
+    for (n = 0; n < 2; n++) {
+        const float carried = n ? 0.0f : 1.0f;
+        const uint32_t want = n ? 0x000000u : 0xFFFFFFu;
+        uint32_t p1, p2;
+        memset(guest(RTT1), 0x55, 64u * 64u * 4u);
+        nv2a_pb_set_backend(b);
+        identity_composite();
+        M(0x0200, 64u << 16);
+        M(0x0204, 64u << 16);
+        M(0x0208, 0x00000128u);
+        M(0x020C, 256u);
+        M(0x0210, RTT1);
+        M(0x0214, 0x02400000u);
+        M(0x0304, 0);
+        M(0x1B0C, 0);
+        clear_rect(0, 0, 63, 63);
+        M(0x1D90, 0xFF0000FFu);
+        M(0x1D94, 0xF0);
+        for (a = 0; a < 16; a++)
+            M(0x1760 + 4 * a, a == 0 ? 0x42u : a == 3 ? 0x40u : 0x02u);
+        M(0x1EA4, 100);                        /* CONSTANT_LOAD: c[100] */
+        M(0x0B80, f2u(carried));
+        M(0x02A4, 1);                          /* FOG_ENABLE */
+        M(0x029C, 0x2601);                     /* FOG_MODE: LINEAR */
+        M(0x09C0, f2u(1.0f));                  /* FOG_PARAMS: f = 1 + d - 1 */
+        M(0x09C4, f2u(1.0f));
+        M(0x09C8, 0);
+        M(0x02A8, 0xFF000000u);                /* FOG_COLOR: black */
+        M(0x1E60, 1);                          /* COMBINER_CONTROL: one stage */
+        M(0x0AC0, 0x04200000u);                /* COLOR_ICW 0: A v0.rgb, B 1 */
+        M(0x0260, 0x14200000u);                /* ALPHA_ICW 0: A v0.a, B 1 */
+        M(0x1E40, 0x000000C0u);                /* COLOR_OCW 0: AB to spare0 */
+        M(0x0AA0, 0x000000C0u);                /* ALPHA_OCW 0 */
+        M(0x0288, 0x130C0300u);                /* final: A fog.a, B spare0, C fog */
+        M(0x028C, 0x00001C00u);                /* final: G spare0.a */
+        /* P1, slots 0-2: mov oPos, v0; mov oD0, v3; mov oFog.x, c[100].x */
+        fc_insn(0, (1u << 21) | 0x1Bu, 2u << 26, (0xFu << 12) | (1u << 11));
+        fc_insn(1, (1u << 21) | (3u << 9) | 0x1Bu, 2u << 26, (0xFu << 12) | (1u << 11) | (3u << 3));
+        fc_insn(2, (1u << 21) | (100u << 13), 3u << 26, (0x8u << 12) | (1u << 11) | (5u << 3) | 1u);
+        /* P2, slots 3-4: the same without oFog */
+        fc_insn(3, (1u << 21) | 0x1Bu, 2u << 26, (0xFu << 12) | (1u << 11));
+        fc_insn(4, (1u << 21) | (3u << 9) | 0x1Bu, 2u << 26,
+                (0xFu << 12) | (1u << 11) | (3u << 3) | 1u);
+        M(0x1E94, 2);                          /* EXECUTION_MODE: program */
+        M(0x1EA0, 0);                          /* PROGRAM_START: P1 */
+        quad_uv(4.0f, 8.0f, 28.0f, 56.0f, w4, NULL);
+        M(0x1EA0, 3);                          /* PROGRAM_START: P2 */
+        quad_uv(36.0f, 8.0f, 60.0f, 56.0f, w4, NULL);
+        M(0x1E94, 0);
+        M(0x02A4, 0);
+        M(0x1E60, 0);
+        if (b->sync_guest)
+            b->sync_guest(RTT1, 256, 64, 64);
+        p1 = ((const uint32_t *)guest(RTT1))[32 * 64 + 16] & 0xFFFFFFu;
+        p2 = ((const uint32_t *)guest(RTT1))[32 * 64 + 48] & 0xFFFFFFu;
+        fprintf(stderr, "[backend-smoke] fog carry %s: P1 oFog %.0f 0x%06X, P2 0x%06X"
+                " (want 0x%06X both) %s\n", who, carried, p1, p2, want,
+                p1 == want && p2 == want ? "PASS" : "FAIL");
+        f += p1 != want || p2 != want;
+    }
+    nv2a_pb_set_backend(NULL);
+    surf_clip(BUF0, 0, 0, W, H);
+    clear_rect(0, 0, W - 1, H - 1);
+    return f;
+}
+
+/* Float depth (SET_CONTROL0 bit 12, nv2a_zmax_c0): the zeta cleared to a
+ * float (Z24S8: e8m16 1000.0; Z16: e4m12 100.0), then a program quad at
+ * twice that window z and one at half of it, LESS. As floats the far one
+ * fails and the near one passes; read as fixed point the clear is 0.53 /
+ * 0.053 of the range and both pass (before the format was read). Returns
+ * the failures. */
+static void fz_quad(float x0, float x1, float z, uint32_t argb)
+{
+    M(0x17FC, 8);                          /* BEGIN_END: QUADS */
+    z_vertex(x0, 8.0f, z, argb);
+    z_vertex(x1, 8.0f, z, argb);
+    z_vertex(x1, 56.0f, z, argb);
+    z_vertex(x0, 56.0f, z, argb);
+    M(0x17FC, 0);
+}
+
+static int float_z_case(const struct nv2a_pb_backend *b, const char *who)
+{
+    int f = 0, n, a, k;
+    for (n = 0; n < 2; n++) {
+        /* 1000.0f is 0x447A0000, e8m16 0x88F400; 100.0f 0x42C80000, e4m12 0xD900 */
+        const int z16 = n == 1;
+        const float zc = z16 ? 100.0f : 1000.0f;
+        uint32_t far_px, near_px;
+        memset(guest(RTT1), 0x55, 64u * 64u * 4u);
+        nv2a_pb_set_backend(b);
+        identity_composite();
+        M(0x0200, 64u << 16);
+        M(0x0204, 64u << 16);
+        M(0x0208, z16 ? 0x00000118u : 0x00000128u);   /* A8R8G8B8, Z16 / Z24S8 */
+        M(0x020C, (256u << 16) | 256u);
+        M(0x0210, RTT1);
+        M(0x0214, 0x02400000u);
+        M(0x0304, 0);
+        M(0x1B0C, 0);
+        M(0x0290, 1u << 12);                   /* CONTROL0: Z_FORMAT float */
+        clear_rect(0, 0, 63, 63);
+        M(0x1D8C, z16 ? 0x0000D900u : 0x88F40000u);   /* ZSTENCIL_CLEAR_VALUE */
+        M(0x1D90, 0xFF0000FFu);
+        M(0x1D94, 0xF3);
+        M(0x030C, 1);                          /* DEPTH_TEST_ENABLE */
+        M(0x0354, 0x201);                      /* DEPTH_FUNC: LESS */
+        M(0x035C, 1);                          /* DEPTH_MASK */
+        for (a = 0; a < 16; a++)
+            M(0x1760 + 4 * a, a == 0 ? 0x42u : a == 3 ? 0x40u : 0x02u);
+        M(0x1E9C, 0);                          /* PROGRAM_LOAD: slot 0 */
+        for (k = 0; k < 2; k++) {              /* mov oPos, v0; mov oD0, v3 */
+            uint32_t o = k ? 3u : 0u;
+            M(0x0B00 + 16 * k + 0, 0);
+            M(0x0B00 + 16 * k + 4, (1u << 21) | (o << 9) | 0x1Bu);
+            M(0x0B00 + 16 * k + 8, 2u << 26);
+            M(0x0B00 + 16 * k + 12, (0xFu << 12) | (1u << 11) | (o << 3) | (k == 1 ? 1u : 0u));
+        }
+        M(0x1EA0, 0);
+        M(0x1E94, 2);                          /* EXECUTION_MODE: program */
+        fz_quad(4.0f, 28.0f, zc * 2.0f, 0xFFFFFFFFu);
+        fz_quad(36.0f, 60.0f, zc * 0.5f, 0xFF00FF00u);
+        M(0x1E94, 0);
+        M(0x030C, 0);
+        M(0x0290, 0);
+        if (b->sync_guest)
+            b->sync_guest(RTT1, 256, 64, 64);
+        far_px = ((const uint32_t *)guest(RTT1))[32 * 64 + 16] & 0xFFFFFFu;
+        near_px = ((const uint32_t *)guest(RTT1))[32 * 64 + 48] & 0xFFFFFFu;
+        fprintf(stderr, "[backend-smoke] float depth %s %s: far 0x%06X (want 0x0000FF),"
+                " near 0x%06X (want 0x00FF00) %s\n", who, z16 ? "Z16" : "Z24S8", far_px,
+                near_px, far_px == 0x0000FFu && near_px == 0x00FF00u ? "PASS" : "FAIL");
+        f += far_px != 0x0000FFu || near_px != 0x00FF00u;
+    }
+    nv2a_pb_set_backend(NULL);
+    surf_clip(BUF0, 0, 0, W, H);
+    clear_rect(0, 0, W - 1, H - 1);
+    return f;
+}
+
+/* A depth buffer read back as a texture (the Double-S.T.E.A.L 2 read,
+ * dt_for_zcolor): a Z24S8 zeta cleared to 1000.0 (e8m16 0x88F400) or, fixed,
+ * to 0x88F400, a program quad over its left half at window z 2.0 (LESS),
+ * then the zeta surface sampled as LIN_A8R8G8B8 into a colour target. The
+ * console's zeta memory holds the float words: 2.0 is e8m16 0x800000, read
+ * as alpha 0x80, red 0, green 0 [verified: the Depth_buffer
+ * DepthFmt_z24_Cn_FZy_*_ZB goldens are the raw zeta surface, and their
+ * clear M05502e reads back as the word 0x05502E00]; fixed, the left half is
+ * the integer 2. Before, the shader packed z / zmax as fixed point, so a
+ * float zeta read back as 0 everywhere. The CPU path keeps depth private
+ * (nothing at the zeta address): reported only. Returns the failures. */
+#define ZETA_FZ  0x01B00000u   /* float_zread_case: the zeta surface, 64 x 64 */
+#define RTT_FZ   0x01B10000u   /* and the colour target that reads it */
+#define RTT_FZ2  0x01B20000u   /* and the one its shadow compare draws */
+static int float_zread_case(const struct nv2a_pb_backend *b, const char *who, int must)
+{
+    static const uint32_t w4[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+    static const float uv[4][2] = {{0, 0}, {64, 0}, {64, 64}, {0, 64}};
+    int f = 0, n, a, k;
+    for (n = 0; n < 2; n++) {
+        const int fz = n == 0;
+        const uint32_t want_l = fz ? 0x80000000u : 0x00000200u, want_r = 0x88F40000u;
+        uint32_t l, r, sl, sr;
+        memset(guest(ZETA_FZ), 0x55, 64u * 64u * 4u);
+        memset(guest(RTT_FZ), 0x55, 64u * 64u * 4u);
+        nv2a_pb_set_backend(b);
+        identity_composite();
+        /* The depth: a 64 x 64 Z24S8 zeta under RTT1. */
+        M(0x0200, 64u << 16);
+        M(0x0204, 64u << 16);
+        M(0x0208, 0x00000128u);
+        M(0x020C, (256u << 16) | 256u);
+        M(0x0210, RTT1);
+        M(0x0214, ZETA_FZ);
+        M(0x0304, 0);
+        M(0x1B0C, 0);
+        M(0x0290, fz ? 1u << 12 : 0u);         /* CONTROL0: Z_FORMAT float */
+        clear_rect(0, 0, 63, 63);
+        M(0x1D8C, 0x88F40000u);                /* ZSTENCIL_CLEAR_VALUE */
+        M(0x1D90, 0xFF000000u);
+        M(0x1D94, 0xF3);
+        M(0x030C, 1);                          /* DEPTH_TEST_ENABLE */
+        M(0x0354, 0x201);                      /* LESS */
+        M(0x035C, 1);
+        for (a = 0; a < 16; a++)
+            M(0x1760 + 4 * a, a == 0 ? 0x42u : a == 3 ? 0x40u : 0x02u);
+        M(0x1E9C, 0);                          /* mov oPos, v0; mov oD0, v3; mov oT0, v9 */
+        for (k = 0; k < 3; k++) {
+            uint32_t o = k == 2 ? 9u : k ? 3u : 0u;
+            M(0x0B00 + 16 * k + 0, 0);
+            M(0x0B00 + 16 * k + 4, (1u << 21) | (o << 9) | 0x1Bu);
+            M(0x0B00 + 16 * k + 8, 2u << 26);
+            M(0x0B00 + 16 * k + 12, (0xFu << 12) | (1u << 11) | (o << 3) | (k == 2 ? 1u : 0u));
+        }
+        M(0x1EA0, 0);
+        M(0x1E94, 2);                          /* EXECUTION_MODE: program */
+        M(0x17FC, 8);                          /* the left half at z 2.0 */
+        z_vertex(0.0f, 0.0f, 2.0f, 0xFFFFFFFFu);
+        z_vertex(32.0f, 0.0f, 2.0f, 0xFFFFFFFFu);
+        z_vertex(32.0f, 64.0f, 2.0f, 0xFFFFFFFFu);
+        z_vertex(0.0f, 64.0f, 2.0f, 0xFFFFFFFFu);
+        M(0x17FC, 0);
+        M(0x030C, 0);
+        M(0x035C, 0);
+        M(0x0290, 0);
+        /* The read: RTT_FZ, stage 0 the zeta surface as LIN_A8R8G8B8, texel
+         * coordinates, nearest; spare0 = t0 out. */
+        M(0x0210, RTT_FZ);
+        clear_rect(0, 0, 63, 63);
+        M(0x1D90, 0xFF0000FFu);
+        M(0x1D94, 0xF0);
+        M(0x1B00, ZETA_FZ);
+        M(0x1B04, (1u << 16) | (0x12u << 8) | (2u << 4) | 2u);
+        M(0x1B08, 0x00030303u);
+        M(0x1B0C, 0x40000000u);
+        M(0x1B10, 256u << 16);                 /* CONTROL1: pitch */
+        M(0x1B14, 0x01010000u);
+        M(0x1B1C, (64u << 16) | 64u);          /* IMAGE_RECT */
+        M(0x1760 + 4 * 9, 0x22u);              /* attr9: float2 texel coordinates */
+        M(0x1E70, 1u);                         /* stage 0 PROJECT2D */
+        M(0x1E60, 1);
+        M(0x0AC0, 0x08200000u);
+        M(0x0260, 0x18200000u);
+        M(0x1E40, 0x000000C0u);
+        M(0x0AA0, 0x000000C0u);
+        M(0x0288, 0x0000000Cu);
+        M(0x028C, 0x00001C00u);
+        M(0x17FC, 8);
+        vertex_uv(0.0f, 0.0f, w4[0], uv[0]);
+        vertex_uv(64.0f, 0.0f, w4[1], uv[1]);
+        vertex_uv(64.0f, 64.0f, w4[2], uv[2]);
+        vertex_uv(0.0f, 64.0f, w4[3], uv[3]);
+        M(0x17FC, 0);
+        if (b->sync_guest)
+            b->sync_guest(RTT_FZ, 256, 64, 64);
+        l = ((const uint32_t *)guest(RTT_FZ))[32 * 64 + 16];
+        r = ((const uint32_t *)guest(RTT_FZ))[32 * 64 + 48];
+        /* The same zeta as a shadow buffer (LIN DEPTH_X8_Y24_FIXED 0x2E,
+         * PROJECT3D, SET_SHADOW_COMPARE_FUNC LESS against r / q = 100): the
+         * fixed texel is the word as an integer, so float Z's 2.0 (0x800000)
+         * is not below 100 and its half is unlit; fixed Z's 2 is. */
+        M(0x0210, RTT_FZ2);
+        clear_rect(0, 0, 63, 63);
+        M(0x1D90, 0xFF0000FFu);
+        M(0x1D94, 0xF0);
+        M(0x1B04, (1u << 16) | (0x2Eu << 8) | (2u << 4) | 2u);
+        M(0x1E6C, 1);                          /* SHADOW_COMPARE_FUNC: LESS */
+        M(0x1E70, 2u);                         /* stage 0 PROJECT3D */
+        M(0x1760 + 4 * 9, 0x42u);              /* attr9: float4 */
+        M(0x17FC, 8);
+        for (k = 0; k < 4; k++) {
+            M(0x1818, f2u(k == 1 || k == 2 ? 64.0f : 0.0f));
+            M(0x1818, f2u(k >= 2 ? 64.0f : 0.0f));
+            M(0x1818, f2u(0.0f));
+            M(0x1818, f2u(1.0f));
+            M(0x1818, 0xFFFFFFFFu);
+            M(0x1818, f2u(k == 1 || k == 2 ? 64.0f : 0.0f));
+            M(0x1818, f2u(k >= 2 ? 64.0f : 0.0f));
+            M(0x1818, f2u(100.0f));
+            M(0x1818, f2u(1.0f));
+        }
+        M(0x17FC, 0);
+        M(0x1E94, 0);
+        M(0x1E70, 0);
+        M(0x1E60, 0);
+        M(0x1E6C, 0);
+        M(0x1B0C, 0);
+        M(0x1B08, 0x00000101u);
+        M(0x1760 + 4 * 9, 0x02u);
+        if (b->sync_guest)
+            b->sync_guest(RTT_FZ2, 256, 64, 64);
+        sl = ((const uint32_t *)guest(RTT_FZ2))[32 * 64 + 16] & 0xFFFFFFu;
+        sr = ((const uint32_t *)guest(RTT_FZ2))[32 * 64 + 48] & 0xFFFFFFu;
+        fprintf(stderr, "[backend-smoke] zeta shadow %s %s: left 0x%06X (want 0x%06X), right 0x%06X"
+                " (want 0x000000) %s\n", who, fz ? "float" : "fixed", sl, fz ? 0u : 0xFFFFFFu, sr,
+                sl == (fz ? 0u : 0xFFFFFFu) && sr == 0u ? "PASS" : must ? "FAIL" : "(reported, not failed)");
+        f += must && (sl != (fz ? 0u : 0xFFFFFFu) || sr != 0u);
+        fprintf(stderr, "[backend-smoke] zeta read %s %s: left 0x%08X (want 0x%08X), right 0x%08X"
+                " (want 0x%08X) %s\n", who, fz ? "float" : "fixed", l, want_l, r, want_r,
+                l == want_l && r == want_r ? "PASS" : must ? "FAIL" : "(reported, not failed)");
+        f += must && (l != want_l || r != want_r);
+    }
+    nv2a_pb_set_backend(NULL);
+    surf_clip(BUF0, 0, 0, W, H);
+    clear_rect(0, 0, W - 1, H - 1);
+    return f;
+}
+
+/* A Z24S8 depth buffer read as a LIN_Y16 texture twice its width, as
+ * Midtown Madness 3 reads its 640x480 D24S8 buffer as 1280x480 Y16 (xemu
+ * issue #1771; nv2a_zcolor_kind 2): a 64 x 64 fixed zeta cleared to
+ * 0xC8D9EA (stencil 0), a program quad over its left half at window z
+ * 0xA1B280 (LESS), then the zeta surface sampled as a 128 x 64 Y16 texture
+ * (pitch 256, texel coordinates, nearest) into a 128 x 64 target. Texel 2i
+ * is dword i's low half (depth bits 0-7 over the stencil), 2i + 1 its high
+ * half (depth bits 8-23); a Y16 texel is (a 1, r 1, g high byte, b low
+ * byte) (nv2a_tex_decode_texel 0x35). Before, the GPU paths uploaded the
+ * guest bytes (never written: 0x55) and the cpu read Y16 as grey. Returns
+ * the failures. */
+static int zread_y16_case(const struct nv2a_pb_backend *b, const char *who)
+{
+    static const float uv[4][2] = {{0, 0}, {128, 0}, {128, 64}, {0, 64}};
+    static const int xs[4] = { 32, 33, 96, 97 };
+    static const uint32_t want[4] = { 0xFFFF8000u, 0xFFFFA1B2u, 0xFFFFEA00u, 0xFFFFC8D9u };
+    const float zl = (float)0xA1B280;
+    int f = 0, a, k;
+    memset(guest(ZETA_FZ), 0x55, 64u * 64u * 4u);
+    memset(guest(RTT_FZ), 0x55, 128u * 64u * 4u);
+    nv2a_pb_set_backend(b);
+    identity_composite();
+    M(0x0200, 64u << 16);
+    M(0x0204, 64u << 16);
+    M(0x0208, 0x00000128u);                /* A8R8G8B8, Z24S8 */
+    M(0x020C, (256u << 16) | 256u);
+    M(0x0210, RTT1);
+    M(0x0214, ZETA_FZ);
+    M(0x0304, 0);
+    M(0x1B0C, 0);
+    M(0x0290, 0);                          /* CONTROL0: fixed Z */
+    clear_rect(0, 0, 63, 63);
+    M(0x1D8C, 0xC8D9EA00u);                /* ZSTENCIL_CLEAR_VALUE */
+    M(0x1D90, 0xFF000000u);
+    M(0x1D94, 0xF3);
+    M(0x030C, 1);                          /* DEPTH_TEST_ENABLE */
+    M(0x0354, 0x201);                      /* LESS */
+    M(0x035C, 1);
+    for (a = 0; a < 16; a++)
+        M(0x1760 + 4 * a, a == 0 ? 0x42u : a == 3 ? 0x40u : 0x02u);
+    M(0x1E9C, 0);                          /* mov oPos, v0; mov oD0, v3; mov oT0, v9 */
+    for (k = 0; k < 3; k++) {
+        uint32_t o = k == 2 ? 9u : k ? 3u : 0u;
+        M(0x0B00 + 16 * k + 0, 0);
+        M(0x0B00 + 16 * k + 4, (1u << 21) | (o << 9) | 0x1Bu);
+        M(0x0B00 + 16 * k + 8, 2u << 26);
+        M(0x0B00 + 16 * k + 12, (0xFu << 12) | (1u << 11) | (o << 3) | (k == 2 ? 1u : 0u));
+    }
+    M(0x1EA0, 0);
+    M(0x1E94, 2);                          /* EXECUTION_MODE: program */
+    M(0x17FC, 8);                          /* the left half at z 0xA1B280 */
+    z_vertex(0.0f, 0.0f, zl, 0xFFFFFFFFu);
+    z_vertex(32.0f, 0.0f, zl, 0xFFFFFFFFu);
+    z_vertex(32.0f, 64.0f, zl, 0xFFFFFFFFu);
+    z_vertex(0.0f, 64.0f, zl, 0xFFFFFFFFu);
+    M(0x17FC, 0);
+    M(0x030C, 0);
+    M(0x035C, 0);
+    /* The read: a 128 x 64 target, stage 0 the zeta as LIN_Y16 128 x 64. */
+    M(0x0200, 128u << 16);
+    M(0x020C, (256u << 16) | 512u);
+    M(0x0210, RTT_FZ);
+    clear_rect(0, 0, 127, 63);
+    M(0x1D90, 0xFF0000FFu);
+    M(0x1D94, 0xF0);
+    M(0x1B00, ZETA_FZ);
+    M(0x1B04, (1u << 16) | (0x35u << 8) | (2u << 4) | 2u);
+    M(0x1B08, 0x00030303u);
+    M(0x1B0C, 0x40000000u);
+    M(0x1B10, 256u << 16);                 /* CONTROL1: pitch */
+    M(0x1B14, 0x01010000u);
+    M(0x1B1C, (128u << 16) | 64u);         /* IMAGE_RECT */
+    M(0x1760 + 4 * 9, 0x22u);              /* attr9: float2 texel coordinates */
+    M(0x1E70, 1u);                         /* stage 0 PROJECT2D */
+    M(0x1E60, 1);
+    M(0x0AC0, 0x08200000u);
+    M(0x0260, 0x18200000u);
+    M(0x1E40, 0x000000C0u);
+    M(0x0AA0, 0x000000C0u);
+    M(0x0288, 0x0000000Cu);
+    M(0x028C, 0x00001C00u);
+    M(0x17FC, 8);
+    for (k = 0; k < 4; k++)
+        vertex_uv(uv[k][0], uv[k][1], 0xFFFFFFFFu, uv[k]);
+    M(0x17FC, 0);
+    M(0x1E94, 0);
+    M(0x1E70, 0);
+    M(0x1E60, 0);
+    M(0x1B0C, 0);
+    M(0x1B08, 0x00000101u);
+    M(0x1760 + 4 * 9, 0x02u);
+    if (b->sync_guest)
+        b->sync_guest(RTT_FZ, 512, 128, 64);
+    for (k = 0; k < 4; k++) {
+        uint32_t px = ((const uint32_t *)guest(RTT_FZ))[32 * 128 + xs[k]];
+        fprintf(stderr, "[backend-smoke] zeta read as Y16 %s x %d: 0x%08X (want 0x%08X) %s\n",
+                who, xs[k], px, want[k], px == want[k] ? "PASS" : "FAIL");
+        f += px != want[k];
+    }
+    nv2a_pb_set_backend(NULL);
+    M(0x020C, (256u << 16) | 256u);
+    surf_clip(BUF0, 0, 0, W, H);
+    clear_rect(0, 0, W - 1, H - 1);
+    return f;
+}
+
+/* SET_ZMIN_MAX_CONTROL (0x1D78) against SET_CLIP_MIN 10 / SET_CLIP_MAX 100,
+ * depth test off, as nxdk_pgraph_tests' ZMinMaxControl scenes (the
+ * hw_goldens zminmax_Ctrl_* frames are the evidence): ZCLAMP_EN CULL
+ * (bits 7:4 = 0) drops each fragment whose depth is outside the range;
+ * CLAMP (1) drops none; CULL_NEAR_FAR (bit 0) drops a primitive whose
+ * window z are all below or all above; W-buffered (CONTROL0 bit 16) the
+ * per-fragment depth is w, the near/far test still z. White quads through
+ * a pass-through program into a black 64 x 64 target; columns probed on
+ * row 32. Before: cpu culled nothing, no path did CULL_NEAR_FAR, and the
+ * GPU paths culled a W-buffer's z for its w. Returns the failures. */
+static void zw_vertex(float x, float y, float z, float w)
+{
+    M(0x1818, f2u(x));
+    M(0x1818, f2u(y));
+    M(0x1818, f2u(z));
+    M(0x1818, f2u(w));
+    M(0x1818, 0xFFFFFFFFu);
+}
+
+static void zw_quad(float x0, float x1, float z0, float z1, float w0, float w1)
+{
+    M(0x17FC, 8);                          /* QUADS */
+    zw_vertex(x0, 0.0f, z0, w0);
+    zw_vertex(x1, 0.0f, z1, w1);
+    zw_vertex(x1, 64.0f, z1, w1);
+    zw_vertex(x0, 64.0f, z0, w0);
+    M(0x17FC, 0);
+}
+
+static int zminmax_case(const struct nv2a_pb_backend *b, const char *who)
+{
+    /* mode, CONTROL0, then the columns probed and whether each is lit */
+    static const struct { const char *what; uint32_t mode, c0; int cols[3], lit[3]; } t[5] = {
+        {"ZCULL, z 0..150",                0x00, 0,         {2, 20, 50}, {0, 1, 0}},
+        {"ZCLAMP, z 0..150",               0x10, 0,         {2, 20, 50}, {1, 1, 1}},
+        {"NEARFAR ZCLAMP, z 5 | 5..50",    0x11, 0,         {10, 34, 60}, {0, 1, 1}},
+        {"WBuf ZCULL, w 1 | 50, z 50",     0x00, 1u << 16,  {10, 34, 60}, {0, 1, 1}},
+        {"WBuf NEARFAR ZCULL, z 5, w 50",  0x01, 1u << 16,  {10, 34, 60}, {0, 0, 0}},
+    };
+    int f = 0, n, a, k;
+    for (n = 0; n < 5; n++) {
+        char got[4] = "...", want[4] = "...";
+        memset(guest(RTT1), 0x55, 64u * 64u * 4u);
+        nv2a_pb_set_backend(b);
+        identity_composite();
+        M(0x0200, 64u << 16);
+        M(0x0204, 64u << 16);
+        M(0x0208, 0x00000128u);
+        M(0x020C, (256u << 16) | 256u);
+        M(0x0210, RTT1);
+        M(0x0214, 0x02400000u);
+        M(0x0304, 0);
+        M(0x1B0C, 0);
+        clear_rect(0, 0, 63, 63);
+        M(0x1D90, 0xFF000000u);
+        M(0x1D94, 0xF0);
+        M(0x030C, 0);                          /* depth test off */
+        M(0x0394, f2u(10.0f));                 /* CLIP_MIN */
+        M(0x0398, f2u(100.0f));                /* CLIP_MAX */
+        M(0x1D78, t[n].mode);
+        M(0x0290, t[n].c0);
+        for (a = 0; a < 16; a++)
+            M(0x1760 + 4 * a, a == 0 ? 0x42u : a == 3 ? 0x40u : 0x02u);
+        M(0x1E9C, 0);                          /* mov oPos, v0; mov oD0, v3 */
+        for (k = 0; k < 2; k++) {
+            uint32_t o = k ? 3u : 0u;
+            M(0x0B00 + 16 * k + 0, 0);
+            M(0x0B00 + 16 * k + 4, (1u << 21) | (o << 9) | 0x1Bu);
+            M(0x0B00 + 16 * k + 8, 2u << 26);
+            M(0x0B00 + 16 * k + 12, (0xFu << 12) | (1u << 11) | (o << 3) | (k == 1 ? 1u : 0u));
+        }
+        M(0x1EA0, 0);
+        M(0x1E94, 2);                          /* EXECUTION_MODE: program */
+        switch (n) {
+        case 0: case 1: zw_quad(0.0f, 64.0f, 0.0f, 150.0f, 1.0f, 1.0f); break;
+        case 2:
+            zw_quad(0.0f, 32.0f, 5.0f, 5.0f, 1.0f, 1.0f);
+            zw_quad(32.0f, 64.0f, 5.0f, 50.0f, 1.0f, 1.0f);
+            break;
+        case 3:
+            zw_quad(0.0f, 32.0f, 50.0f, 50.0f, 1.0f, 1.0f);
+            zw_quad(32.0f, 64.0f, 50.0f, 50.0f, 50.0f, 50.0f);
+            break;
+        default: zw_quad(0.0f, 64.0f, 5.0f, 5.0f, 50.0f, 50.0f); break;
+        }
+        M(0x1E94, 0);
+        M(0x0290, 0);
+        M(0x1D78, 1);
+        M(0x0394, f2u(0.0f));
+        M(0x0398, f2u(16777215.0f));
+        if (b->sync_guest)
+            b->sync_guest(RTT1, 256, 64, 64);
+        for (k = 0; k < 3; k++) {
+            uint32_t px = ((const uint32_t *)guest(RTT1))[32 * 64 + t[n].cols[k]] & 0xFFFFFFu;
+            got[k] = px == 0xFFFFFFu ? '#' : px == 0 ? '.' : '?';
+            want[k] = t[n].lit[k] ? '#' : '.';
+        }
+        fprintf(stderr, "[backend-smoke] zminmax %s %s: columns %d %d %d %s (want %s) %s\n",
+                who, t[n].what, t[n].cols[0], t[n].cols[1], t[n].cols[2], got, want,
+                strcmp(got, want) ? "FAIL" : "PASS");
+        f += strcmp(got, want) != 0;
+    }
+    nv2a_pb_set_backend(NULL);
+    surf_clip(BUF0, 0, 0, W, H);
+    clear_rect(0, 0, W - 1, H - 1);
+    return f;
+}
+
+/* Depth seeded from guest memory (branch surfsync; rtaranu 5830e9b's case,
+ * OutRun 2's tyre smoke). A zeta surface is the title's memory on the
+ * console: depth the title wrote there itself, with the CPU or through a
+ * colour pass, is what a draw tests against. Before, every path made a new
+ * depth buffer at the far plane (cpu, Vulkan, native alike) and kept a
+ * buffer's depth while the title rewrote its bytes. A 64 x 64 colour target,
+ * black, a white quad over it through a pass-through program at window z
+ * 0x800000 (Z16: 0x8000), LESS, depth writes off; columns 16 and 48 of row
+ * 32 probed:
+ *   cpu Z24S8    the zeta bytes written by the CPU: left near, right far
+ *   cpu Z16      the same, Z16
+ *   swizzled     the same, a swizzled Z24S8 surface (and colour target)
+ *   stencil      depth far everywhere, stencil 5 left, 0 right; depth test
+ *                off, stencil EQUAL 5
+ *   colour pass  the zeta's memory drawn first as an A8R8G8B8 target
+ *                (cleared 0x40000000 left, 0xC0000000 right)
+ *   rewritten    a depth buffer cleared far and flipped, then the title
+ *                writes near into its left half: the next flip's draw
+ *   resized      a depth buffer cleared near (64 x 64), then the same zeta
+ *                under another target 32 wide (a new buffer there: the
+ *                first one's depth written back, then seeded) -- both
+ *                columns of the narrow quad must fail
+ * Returns the failures. */
+#define ZS_RT 0x01C00000u
+#define ZS_RT2 0x01BC0000u
+#define ZS_Z  0x01C10000u   /* + 0x10000 a sub-case */
+
+static void zs_fill(uint32_t zeta, int z16, int swz, uint32_t left, uint32_t right)
+{
+    uint32_t x, y, mx = 0, my = 0;
+    if (swz)
+        xbox_swizzle_masks(64, 64, &mx, &my);
+    for (y = 0; y < 64; y++)
+        for (x = 0; x < 64; x++) {
+            uint32_t v = x < 32 ? left : right;
+            size_t o = swz ? (size_t)(swizzle_deposit(x, mx) | swizzle_deposit(y, my))
+                           : (size_t)y * 64u + x;
+            if (z16) {
+                uint16_t v16 = (uint16_t)v;
+                memcpy(guest(zeta) + o * 2u, &v16, 2);
+            } else {
+                memcpy(guest(zeta) + o * 4u, &v, 4);
+            }
+        }
+}
+
+static void zs_surface(uint32_t zeta, int z16, int swz, uint32_t cw)
+{
+    identity_composite();
+    M(0x0200, cw << 16);
+    M(0x0204, 64u << 16);
+    M(0x0208, swz ? 0x06060228u : z16 ? 0x00000118u : 0x00000128u);
+    M(0x020C, ((z16 ? 128u : 256u) << 16) | 256u);
+    M(0x0210, ZS_RT);
+    M(0x0214, zeta);
+    M(0x0304, 0);
+    M(0x1B0C, 0);
+    M(0x0290, 0);
+    clear_rect(0, 0, 63, 63);
+}
+
+static void zs_program(void)
+{
+    int a, k;
+    for (a = 0; a < 16; a++)
+        M(0x1760 + 4 * a, a == 0 ? 0x42u : a == 3 ? 0x40u : 0x02u);
+    M(0x1E9C, 0);                          /* mov oPos, v0; mov oD0, v3 */
+    for (k = 0; k < 2; k++) {
+        uint32_t o = k ? 3u : 0u;
+        M(0x0B00 + 16 * k + 0, 0);
+        M(0x0B00 + 16 * k + 4, (1u << 21) | (o << 9) | 0x1Bu);
+        M(0x0B00 + 16 * k + 8, 2u << 26);
+        M(0x0B00 + 16 * k + 12, (0xFu << 12) | (1u << 11) | (o << 3) | (k == 1 ? 1u : 0u));
+    }
+    M(0x1EA0, 0);
+}
+
+static int zseed_case(const struct nv2a_pb_backend *b, const char *who)
+{
+    static const char *const what[7] = {
+        "cpu Z24S8", "cpu Z16", "swizzled", "stencil", "colour pass", "rewritten", "resized"
+    };
+    static const char *const want[7] = { ".#", ".#", ".#", "#.", ".#", ".#", ".." };
+    int f = 0, n;
+    for (n = 0; n < 7; n++) {
+        const uint32_t zeta = ZS_Z + 0x10000u * (uint32_t)n;
+        const int z16 = n == 1, swz = n == 2;
+        const float zq = z16 ? (float)0x8000 : (float)0x800000;
+        char got[3] = "..";
+        int k;
+        memset(guest(ZS_RT), 0x55, 64u * 64u * 4u);
+        memset(guest(zeta), 0, 64u * 64u * 4u);
+        if (n == 0 || n == 2)
+            zs_fill(zeta, 0, swz, 0x40000000u, 0xC0000000u);
+        else if (n == 1)
+            zs_fill(zeta, 1, 0, 0x4000u, 0xC000u);
+        else if (n == 3)
+            zs_fill(zeta, 0, 0, 0xFFFFFF05u, 0xFFFFFF00u);
+        nv2a_pb_set_backend(b);
+        if (n == 4) {
+            /* The colour pass: the zeta's bytes drawn as a target first. */
+            identity_composite();
+            M(0x0200, 64u << 16);
+            M(0x0204, 64u << 16);
+            M(0x0208, 0x00000128u);
+            M(0x020C, (256u << 16) | 256u);
+            M(0x0210, zeta);
+            M(0x0214, 0x02400000u);
+            M(0x0304, 0);
+            M(0x1B0C, 0);
+            clear_rect(0, 0, 31, 63);
+            M(0x1D90, 0x40000000u);
+            M(0x1D94, 0xF0);
+            clear_rect(32, 0, 63, 63);
+            M(0x1D90, 0xC0000000u);
+            M(0x1D94, 0xF0);
+        }
+        zs_surface(zeta, z16, swz, 64);
+        if (n == 5 || n == 6) {
+            M(0x1D8C, n == 5 ? 0xFFFFFF00u : 0x40000000u);
+            M(0x1D90, 0xFF000000u);
+            M(0x1D94, 0xF3);
+        }
+        if (n == 5) {
+            M(0x012C, 0);                      /* FLIP_INCREMENT_WRITE */
+            M(0x0130, 0);                      /* FLIP_STALL */
+            zs_fill(zeta, 0, 0, 0x40000000u, 0xFFFFFF00u);
+        }
+        if (n == 6) {
+            /* Another target 32 wide: on the GPU paths a new depth buffer
+             * (they key it by the target's size). */
+            memset(guest(ZS_RT2), 0x55, 64u * 64u * 4u);
+            zs_surface(zeta, 0, 0, 32);
+            M(0x0210, ZS_RT2);
+        }
+        M(0x1D90, 0xFF000000u);
+        M(0x1D94, 0xF0);
+        zs_program();
+        if (n == 3) {
+            M(0x030C, 0);
+            M(0x032C, 1);                      /* STENCIL_TEST_ENABLE */
+            M(0x0364, 0x202);                  /* EQUAL */
+            M(0x0368, 5);
+            M(0x036C, 0xFF);
+            M(0x0360, 0);
+        } else {
+            M(0x030C, 1);                      /* DEPTH_TEST_ENABLE */
+            M(0x0354, 0x201);                  /* LESS */
+        }
+        M(0x035C, 0);                          /* depth writes off */
+        M(0x1E94, 2);                          /* EXECUTION_MODE: program */
+        zw_quad(0.0f, n == 6 ? 32.0f : 64.0f, zq, zq, 1.0f, 1.0f);
+        M(0x1E94, 0);
+        M(0x030C, 0);
+        M(0x032C, 0);
+        M(0x0360, 0xFF);
+        M(0x035C, 1);
+        if (b->sync_guest)
+            b->sync_guest(n == 6 ? ZS_RT2 : ZS_RT, 256, n == 6 ? 32 : 64, 64);
+        for (k = 0; k < 2; k++) {
+            uint32_t x = k ? (n == 6 ? 24u : 48u) : 16u, px;
+            size_t o = 32u * 64u + x;
+            if (swz) {
+                uint32_t mx, my;
+                xbox_swizzle_masks(64, 64, &mx, &my);
+                o = swizzle_deposit(x, mx) | swizzle_deposit(32, my);
+            }
+            px = ((const uint32_t *)guest(n == 6 ? ZS_RT2 : ZS_RT))[o] & 0xFFFFFFu;
+            got[k] = px == 0xFFFFFFu ? '#' : px == 0 ? '.' : '?';
+        }
+        fprintf(stderr, "[backend-smoke] zseed %s %s: columns %s (want %s) %s\n", who, what[n],
+                got, want[n], strcmp(got, want[n]) ? "FAIL" : "PASS");
+        f += strcmp(got, want[n]) != 0;
+    }
+    nv2a_pb_set_backend(NULL);
+    surf_clip(BUF0, 0, 0, W, H);
+    clear_rect(0, 0, W - 1, H - 1);
+    return f;
+}
+
+/* RECOMP_DEBUG=wbuf_earlyz (branch surfsync, nv2a_wbuf_e): the same
+ * W-buffered scene drawn with the mode off and on, on the GPU renderers,
+ * the frames compared pixel for pixel. A 64 x 64 target, CONTROL0 W, the
+ * depth cleared far, then through a pass-through program, LESS with writes:
+ * A red, w 10 at the left edge to 90 at the right (its depth per pixel is
+ * the perspective-correct w, the test's sharp edge); B green at w 50 (over
+ * A's right part); C blue, A again under EQUAL (A's surviving part, the
+ * two passes' depths alike); D yellow, B again under LESS with polygon
+ * offset bias -16 (the per-pixel E path when combiners are programmed). With
+ * rc, a combiner stage passing the diffuse colour (the fragment shader of a
+ * W draw writes depth today); without, the basic fragment shader (it does
+ * not). *px gets the frame (64 x 64). */
+static void wq(float x0, float x1, float w0, float w1, uint32_t c)
+{
+    int a;
+    M(0x17FC, 8);
+    for (a = 0; a < 4; a++) {
+        const int r = a == 1 || a == 2;
+        M(0x1818, f2u(r ? x1 : x0));
+        M(0x1818, f2u(a >= 2 ? 64.0f : 0.0f));
+        M(0x1818, f2u(0.0f));
+        M(0x1818, f2u(r ? w1 : w0));
+        M(0x1818, c);
+    }
+    M(0x17FC, 0);
+}
+
+static void wbuf_scene(const struct nv2a_pb_backend *b, int rc, uint32_t *px)
+{
+    int a, k;
+    memset(guest(RTT1), 0x55, 64u * 64u * 4u);
+    nv2a_pb_set_backend(b);
+    identity_composite();
+    M(0x0200, 64u << 16);
+    M(0x0204, 64u << 16);
+    M(0x0208, 0x00000128u);
+    M(0x020C, (256u << 16) | 256u);
+    M(0x0210, RTT1);
+    M(0x0214, 0x02400000u);
+    M(0x0304, 0);
+    M(0x1B0C, 0);
+    clear_rect(0, 0, 63, 63);
+    M(0x0290, 1u << 16);                   /* CONTROL0: W-buffered */
+    M(0x0394, f2u(0.0f));                  /* CLIP_MIN */
+    M(0x0398, f2u(16777215.0f));           /* CLIP_MAX: w over it is stored */
+    M(0x1D8C, 0xFFFFFF00u);
+    M(0x1D90, 0xFF000000u);
+    M(0x1D94, 0xF3);
+    for (a = 0; a < 16; a++)
+        M(0x1760 + 4 * a, a == 0 ? 0x42u : a == 3 ? 0x40u : 0x02u);
+    M(0x1E9C, 0);                          /* mov oPos, v0; mov oD0, v3 */
+    for (k = 0; k < 2; k++) {
+        uint32_t o = k ? 3u : 0u;
+        M(0x0B00 + 16 * k + 0, 0);
+        M(0x0B00 + 16 * k + 4, (1u << 21) | (o << 9) | 0x1Bu);
+        M(0x0B00 + 16 * k + 8, 2u << 26);
+        M(0x0B00 + 16 * k + 12, (0xFu << 12) | (1u << 11) | (o << 3) | (k == 1 ? 1u : 0u));
+    }
+    M(0x1EA0, 0);
+    M(0x1E94, 2);
+    if (rc) {                              /* spare0 = diffuse * 1; out = spare0 */
+        M(0x1E60, 1);
+        M(0x0AC0, (4u << 24) | 0x00200000u);
+        M(0x0260, ((0x10u | 4u) << 24) | 0x00200000u);
+        M(0x1E40, 0x000000C0u);
+        M(0x0AA0, 0x000000C0u);
+        M(0x0288, 0x0000000Cu);
+        M(0x028C, 0x00001C00u);
+    }
+    M(0x030C, 1);
+    M(0x035C, 1);
+    M(0x0354, 0x201);                      /* LESS */
+    wq(0.0f, 64.0f, 10.0f, 90.0f, 0xFFFF0000u);
+    wq(0.0f, 64.0f, 50.0f, 50.0f, 0xFF00FF00u);
+    M(0x0354, 0x202);                      /* EQUAL */
+    wq(0.0f, 64.0f, 10.0f, 90.0f, 0xFF0000FFu);
+    M(0x0354, 0x201);
+    M(0x0338, 1);                          /* POLY_OFFSET_FILL */
+    M(0x0388, f2u(-16.0f));
+    wq(0.0f, 64.0f, 50.0f, 50.0f, 0xFFFFFF00u);
+    M(0x0338, 0);
+    M(0x0388, 0);
+    M(0x030C, 0);
+    M(0x1E94, 0);
+    M(0x0290, 0);
+    if (rc) {
+        M(0x1E60, 0);
+        M(0x0288, 0);
+        M(0x028C, 0);
+    }
+    if (b->sync_guest)
+        b->sync_guest(RTT1, 256, 64, 64);
+    memcpy(px, guest(RTT1), 64u * 64u * 4u);
+    nv2a_pb_set_backend(NULL);
+    surf_clip(BUF0, 0, 0, W, H);
+    clear_rect(0, 0, W - 1, H - 1);
+}
+
+/* Off against on for one renderer; the pixels that differ, and row 32,
+ * reported. C covers what is left of A and D what is left of B, so a frame
+ * shows blue then yellow; where they meet is A's w = 34 (D's offset w): x
+ * 19.2 when the depth runs linearly across the screen (the basic fragment
+ * shader before), x 50.8 with each pixel's own w (the combiners' depth
+ * write before; E in this mode either way). Fails when a frame lacks blue
+ * or yellow (the scene broke), not on a difference: the mode is off by
+ * default until the goldens say it moves no pixel. */
+static int wbuf_case(const struct nv2a_pb_backend *b, const char *who)
+{
+    static uint32_t off[64 * 64], on[64 * 64];
+    int rc, f = 0;
+    for (rc = 0; rc < 2; rc++) {
+        int i, d = 0, seen[2][3] = {{0}};
+        nv2a_wbuf_earlyz_test_set(0);
+        wbuf_scene(b, rc, off);
+        nv2a_wbuf_earlyz_test_set(1);
+        wbuf_scene(b, rc, on);
+        nv2a_wbuf_earlyz_test_set(-1);
+        {   /* row 32, a letter a pixel: r g b y, k black, ? other */
+            char row[2][65];
+            int x, m;
+            for (m = 0; m < 2; m++) {
+                for (x = 0; x < 64; x++) {
+                    uint32_t p = (m ? on : off)[32 * 64 + x] & 0xFFFFFFu;
+                    row[m][x] = p == 0xFF0000u ? 'r' : p == 0x00FF00u ? 'g' : p == 0x0000FFu ? 'b'
+                              : p == 0xFFFF00u ? 'y' : p == 0 ? 'k' : '?';
+                }
+                row[m][64] = 0;
+            }
+            fprintf(stderr, "[backend-smoke] wbuf_earlyz %s %s row 32 off %s\n"
+                    "[backend-smoke] wbuf_earlyz %s %s row 32 on  %s\n", who,
+                    rc ? "combiners" : "basic fs", row[0], who, rc ? "combiners" : "basic fs",
+                    row[1]);
+        }
+        for (i = 0; i < 64 * 64; i++) {
+            uint32_t p[2] = { off[i] & 0xFFFFFFu, on[i] & 0xFFFFFFu };
+            int m;
+            d += p[0] != p[1];
+            for (m = 0; m < 2; m++) {
+                seen[m][0] |= p[m] == 0x0000FFu || p[m] == 0xFFFF00u;
+                seen[m][1] |= p[m] == 0x0000FFu;
+                seen[m][2] |= p[m] == 0xFFFF00u;
+            }
+        }
+        fprintf(stderr, "[backend-smoke] wbuf_earlyz %s %s: %d of 4096 pixels differ off/on;"
+                " colours off %d%d%d on %d%d%d %s\n", who, rc ? "combiners" : "basic fs", d,
+                seen[0][0], seen[0][1], seen[0][2], seen[1][0], seen[1][1], seen[1][2],
+                (seen[0][0] && seen[0][1] && seen[0][2] && seen[1][0] && seen[1][1] && seen[1][2])
+                ? "PASS" : "FAIL");
+        f += !(seen[0][0] && seen[0][1] && seen[0][2] && seen[1][0] && seen[1][1] && seen[1][2]);
+    }
+    return f;
+}
+
+/* Polygon stipple (SET_STIPPLE_ENABLE 0x147C, SET_STIPPLE_PATERN 0x1480,
+ * nv2a_stipple_pass): nxdk_pgraph_tests' Asymmetric pattern, four blocks of
+ * eight rows, over a white 64 x 64 quad. Each row's mask as the hardware
+ * drew it (Stipple_tests/Asymmetric_On.png, its 64 x 64 square at (288,
+ * 384), rows 0, 8, 16, 24 of each 32; the rows of a block are the same).
+ * Before 0x147C was read the quad was solid; the renderers on the GPU
+ * stipple in their fragment shader (D3D8_GLSL_STIPPLE). With scale 2 the
+ * draw runs at render.scale 2 into a target of its own and is read back
+ * box-filtered: the pattern stays on the guest's pixel grid, so every
+ * guest pixel is still lit or not. Returns the failures. */
+#define RTT_STIP2 0x01580000u   /* stipple_case's render.scale 2 target */
+static int stipple_case(const struct nv2a_pb_backend *b, const char *who, int must,
+                        unsigned scale)
+{
+    static const uint32_t pat[4] = {0xC0C0FFFFu, 0x3030FFFFu, 0x00008CEFu, 0x0F000F0Fu};
+    static const char *const golden[4] = {
+        "....####....####............####",
+        "###.#####...##..................",
+        "################..##......##....",
+        "##################......##......",
+    };
+    static const uint32_t w4[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+    const uint32_t rt = scale > 1 ? RTT_STIP2 : RTT1;
+    uint32_t x, y, bad = 0;
+    int a, i;
+    memset(guest(rt), 0x55, 64u * 64u * 4u);
+    nv2a_pb_set_backend(b);
+    if (scale > 1) {
+        struct nv2a_host_opts o;
+        memset(&o, 0, sizeof o);
+        o.render_scale = scale;
+        nv2a_host_opts_set(&o);
+    }
+    identity_composite();
+    M(0x0200, 64u << 16);
+    M(0x0204, 64u << 16);
+    M(0x0208, 0x00000128u);
+    M(0x020C, 256u);
+    M(0x0210, rt);
+    M(0x0214, 0x02400000u);
+    M(0x0304, 0);
+    M(0x1B0C, 0);
+    clear_rect(0, 0, 63, 63);
+    M(0x1D90, 0xFF000000u);
+    M(0x1D94, 0xF0);
+    for (a = 0; a < 16; a++)
+        M(0x1760 + 4 * a, a == 0 ? 0x42u : a == 3 ? 0x40u : 0x02u);
+    for (i = 0; i < 32; i++)
+        M(0x1480 + 4 * (uint32_t)i, pat[i / 8]);
+    M(0x147C, 1);                          /* STIPPLE_ENABLE */
+    quad_uv(0.0f, 0.0f, 64.0f, 64.0f, w4, NULL);
+    M(0x147C, 0);
+    if (b->sync_guest)
+        b->sync_guest(rt, 256, 64, 64);
+    if (scale > 1) {
+        struct nv2a_host_opts o;
+        memset(&o, 0, sizeof o);
+        nv2a_host_opts_set(&o);
+    }
+    for (y = 0; y < 64; y++)
+        for (x = 0; x < 64; x++) {
+            int lit = (((const uint32_t *)guest(rt))[y * 64 + x] & 0xFFFFFFu) == 0xFFFFFFu;
+            bad += lit != (golden[(y & 31u) / 8u][x & 31u] == '#');
+        }
+    fprintf(stderr, "[backend-smoke] polygon stipple %s x%u: %u of 4096 pixels unlike the golden %s\n",
+            who, scale, bad, !bad ? "PASS" : must ? "FAIL" : "(not implemented here: not failed)");
+    nv2a_pb_set_backend(NULL);
+    surf_clip(BUF0, 0, 0, W, H);
+    clear_rect(0, 0, W - 1, H - 1);
+    return must && bad != 0;
+}
+
+/* The named immediate-mode attribute methods (SET_DIFFUSE_COLOR4UB 0x156C,
+ * SET_DIFFUSE_COLOR3F 0x1560, SET_TEXCOORD0_4F 0x15A0; xemu pgraph.c): each
+ * sets its slot's current value, as SET_VERTEX_DATA* does, and the value
+ * stands for every vertex and draw after it. Four BEGIN/END quads of
+ * SET_VERTEX4F positions into RTT1: A after DIFFUSE_COLOR4UB green (the
+ * colour set once, before BEGIN), B after DIFFUSE_COLOR3F red, C with no
+ * colour method (red carried from B), D through "mov oD0, v9" after
+ * TEXCOORD0_4F (0, 0, 1, 1), blue. Before the methods were read every
+ * quad was black. Returns the failures. */
+static void ia_quad(float x0, float x1)
+{
+    const float xs[4] = {x0, x1, x1, x0}, ys[4] = {8.0f, 8.0f, 56.0f, 56.0f};
+    int v;
+    M(0x17FC, 8);                          /* BEGIN_END: QUADS */
+    for (v = 0; v < 4; v++) {              /* SET_VERTEX4F: w completes it */
+        M(0x1518, f2u(xs[v]));
+        M(0x151C, f2u(ys[v]));
+        M(0x1520, 0);
+        M(0x1524, f2u(1.0f));
+    }
+    M(0x17FC, 0);
+}
+
+static int immattr_case(const struct nv2a_pb_backend *b, const char *who)
+{
+    static const uint32_t want[4] = {0x00FF00u, 0xFF0000u, 0xFF0000u, 0x0000FFu};
+    uint32_t got[4];
+    int a, q, f = 0;
+    memset(guest(RTT1), 0x55, 64u * 64u * 4u);
+    nv2a_pb_set_backend(b);
+    identity_composite();
+    M(0x0200, 64u << 16);
+    M(0x0204, 64u << 16);
+    M(0x0208, 0x00000128u);
+    M(0x020C, 256u);
+    M(0x0210, RTT1);
+    M(0x0214, 0x02400000u);
+    M(0x0304, 0);
+    M(0x1B0C, 0);
+    clear_rect(0, 0, 63, 63);
+    M(0x1D90, 0xFF000000u);
+    M(0x1D94, 0xF0);
+    for (a = 0; a < 16; a++)               /* no arrays: the current values */
+        M(0x1760 + 4 * a, 0x02u);
+    /* slots 0-1: mov oPos, v0; mov oD0, v3. slots 2-3: the same from v9. */
+    fc_insn(0, (1u << 21) | 0x1Bu, 2u << 26, (0xFu << 12) | (1u << 11));
+    fc_insn(1, (1u << 21) | (3u << 9) | 0x1Bu, 2u << 26, (0xFu << 12) | (1u << 11) | (3u << 3) | 1u);
+    fc_insn(2, (1u << 21) | 0x1Bu, 2u << 26, (0xFu << 12) | (1u << 11));
+    fc_insn(3, (1u << 21) | (9u << 9) | 0x1Bu, 2u << 26, (0xFu << 12) | (1u << 11) | (3u << 3) | 1u);
+    M(0x1E94, 2);                          /* EXECUTION_MODE: program */
+    M(0x1EA0, 0);                          /* PROGRAM_START: oD0 = v3 */
+    M(0x156C, 0xFF00FF00u);                /* DIFFUSE_COLOR4UB: x (R) the low byte */
+    ia_quad(2.0f, 14.0f);
+    M(0x1560, f2u(1.0f));                  /* DIFFUSE_COLOR3F (1, 0, 0), w 1 */
+    M(0x1564, 0);
+    M(0x1568, 0);
+    ia_quad(18.0f, 30.0f);
+    ia_quad(34.0f, 46.0f);                 /* no colour: B's carries */
+    M(0x1EA0, 2);                          /* PROGRAM_START: oD0 = v9 */
+    M(0x15A0, 0);                          /* TEXCOORD0_4F (0, 0, 1, 1) */
+    M(0x15A4, 0);
+    M(0x15A8, f2u(1.0f));
+    M(0x15AC, f2u(1.0f));
+    ia_quad(50.0f, 62.0f);
+    M(0x1E94, 0);
+    M(0x156C, 0xFFFFFFFFu);                /* leave diffuse white for the next case */
+    if (b->sync_guest)
+        b->sync_guest(RTT1, 256, 64, 64);
+    for (q = 0; q < 4; q++) {
+        got[q] = ((const uint32_t *)guest(RTT1))[32 * 64 + 8 + 16 * q] & 0xFFFFFFu;
+        f += got[q] != want[q];
+    }
+    fprintf(stderr, "[backend-smoke] named attributes %s: 4UB 0x%06X, 3F 0x%06X, carried 0x%06X,"
+            " TEXCOORD0_4F 0x%06X (want 0x00FF00 0xFF0000 0xFF0000 0x0000FF) %s\n", who,
+            got[0], got[1], got[2], got[3], f ? "FAIL" : "PASS");
+    nv2a_pb_set_backend(NULL);
+    surf_clip(BUF0, 0, 0, W, H);
+    clear_rect(0, 0, W - 1, H - 1);
+    return f != 0;
+}
+
+/* polymode: a 64 x 64 target at RTT1 cleared black, and (prog) the
+ * pass-through program in slots 10-11 (mov oPos, v0; mov oD0, v3) or the
+ * fixed-function path with the identity composite. */
+static void pm_begin(const struct nv2a_pb_backend *b, int prog)
+{
+    int a;
+    memset(guest(RTT1), 0x55, 64u * 64u * 4u);
+    nv2a_pb_set_backend(b);
+    identity_composite();
+    M(0x0200, 64u << 16);
+    M(0x0204, 64u << 16);
+    M(0x0208, 0x00000128u);
+    M(0x020C, 256u);
+    M(0x0210, RTT1);
+    M(0x0214, 0x02400000u);
+    M(0x0304, 0);
+    M(0x1B0C, 0);
+    clear_rect(0, 0, 63, 63);
+    M(0x1D90, 0xFF000000u);
+    M(0x1D94, 0xF0);
+    for (a = 0; a < 16; a++)
+        M(0x1760 + 4 * a, a == 0 ? 0x42u : a == 3 ? 0x40u : 0x02u);
+    if (prog) {
+        fc_insn(10, (1u << 21) | 0x1Bu, 2u << 26, (0xFu << 12) | (1u << 11));
+        fc_insn(11, (1u << 21) | (3u << 9) | 0x1Bu, 2u << 26,
+                (0xFu << 12) | (1u << 11) | (3u << 3) | 1u);
+        M(0x1E94, 2);                          /* EXECUTION_MODE: program */
+        M(0x1EA0, 10);                         /* PROGRAM_START */
+    }
+}
+
+/* Back to the defaults pm_begin's cases change; the target read back. */
+static void pm_end(const struct nv2a_pb_backend *b)
+{
+    M(0x1E94, 0);
+    M(0x037C, 0x1D01);                         /* SHADE_MODE: smooth */
+    M(0x09FC, 0);                              /* FLAT_SHADE_OP */
+    M(0x038C, 0x1B02);                         /* FRONT_POLYGON_MODE: fill */
+    M(0x0390, 0x1B02);                         /* BACK_POLYGON_MODE: fill */
+    M(0x16BC, 1);                              /* EDGE_FLAG */
+    M(0x0308, 0);                              /* CULL_FACE_ENABLE */
+    M(0x03A0, 0x901);                          /* FRONT_FACE: CCW */
+    if (b->sync_guest)
+        b->sync_guest(RTT1, 256, 64, 64);
+}
+
+static uint32_t pm_px(uint32_t x, uint32_t y)
+{
+    return ((const uint32_t *)guest(RTT1))[y * 64 + x] & 0xFFFFFFu;
+}
+
+static void pm_restore(void)
+{
+    nv2a_pb_set_backend(NULL);
+    surf_clip(BUF0, 0, 0, W, H);
+    clear_rect(0, 0, W - 1, H - 1);
+}
+
+/* Flat shading's provoking vertex (SET_SHADE_MODE 0x037C FLAT 0x1D00,
+ * SET_FLAT_SHADE_OP 0x09FC: 1 first, 0 last), as the Shade_model goldens
+ * show it: a strip's triangle i takes vertex i or i + 2, a fan's (0, i,
+ * i + 1) vertex i or i + 1 (never the hub), a quad its fourth vertex
+ * either way. Vertices red, green, blue, white in order; each triangle's
+ * centre read. On the fixed-function path and through a program. Before,
+ * the CPU path's program triangles were smooth whatever the mode and its
+ * fixed-function ones took the first vertex of the primitive (the hub, a
+ * quad's first). The GPU renderers shade flat since branch gpustate
+ * (nv2a_prim_to_list_pv); all three must pass. Returns the failures. */
+static int pm_flat_case(const struct nv2a_pb_backend *b, const char *who, int must)
+{
+    static const uint32_t c[4] = {0xFFFF0000u, 0xFF00FF00u, 0xFF0000FFu, 0xFFFFFFFFu};
+    /* probe x, y; the vertex it takes with FLAT_SHADE_OP last, first */
+    static const struct { uint32_t x, y, last, first; const char *what; } pr[5] = {
+        {12, 12, 2, 0, "strip 0"}, {20, 20, 3, 1, "strip 1"},
+        {44, 20, 2, 1, "fan 0"},   {52, 12, 3, 2, "fan 1"},
+        {16, 48, 3, 3, "quad"},
+    };
+    int prog, first, f = 0, i;
+    for (prog = 0; prog < 2; prog++)
+        for (first = 0; first < 2; first++) {
+            int bad = 0;
+            pm_begin(b, prog);
+            M(0x037C, 0x1D00);                 /* SHADE_MODE: flat */
+            M(0x09FC, (uint32_t)first);
+            M(0x17FC, 6);                      /* TRIANGLE_STRIP */
+            vertex_uv(4.0f, 4.0f, c[0], NULL);
+            vertex_uv(4.0f, 28.0f, c[1], NULL);
+            vertex_uv(28.0f, 4.0f, c[2], NULL);
+            vertex_uv(28.0f, 28.0f, c[3], NULL);
+            M(0x17FC, 0);
+            M(0x17FC, 7);                      /* TRIANGLE_FAN */
+            vertex_uv(36.0f, 4.0f, c[0], NULL);
+            vertex_uv(36.0f, 28.0f, c[1], NULL);
+            vertex_uv(60.0f, 28.0f, c[2], NULL);
+            vertex_uv(60.0f, 4.0f, c[3], NULL);
+            M(0x17FC, 0);
+            quad_uv(4.0f, 36.0f, 28.0f, 60.0f, c, NULL);
+            pm_end(b);
+            for (i = 0; i < 5; i++) {
+                uint32_t want = c[first ? pr[i].first : pr[i].last] & 0xFFFFFFu;
+                uint32_t got = pm_px(pr[i].x, pr[i].y);
+                if (got != want) {
+                    bad++;
+                    fprintf(stderr, "[backend-smoke]   flat %s %s %s: %s 0x%06X, want 0x%06X\n",
+                            who, prog ? "program" : "fixed", first ? "first" : "last",
+                            pr[i].what, got, want);
+                }
+            }
+            fprintf(stderr, "[backend-smoke] flat shading %s %s %s: %d of 5 probes wrong %s\n",
+                    who, prog ? "program" : "fixed", first ? "first" : "last", bad,
+                    !bad ? "PASS" : must ? "FAIL" : "(not implemented here: not failed)");
+            f += must && bad;
+        }
+    pm_restore();
+    return f;
+}
+
+/* Polygon line and point modes (SET_FRONT/BACK_POLYGON_MODE 0x038C /
+ * 0x0390) and the edge flag (SET_EDGE_FLAG 0x16BC), white on black:
+ *  1 a quad (8.5 .. 55.5) in LINE mode: its outline, no diagonal, nothing
+ *    inside (Edge_flag/Enabled golden: quads and polygons have none);
+ *  2 the same quad with the edge flag off for every vertex: nothing
+ *    (Edge_flag/Disabled golden, "Quad");
+ *  3 the quad in immediate mode, the flag off for vertex 1 only: every
+ *    edge but the one from vertex 1 to vertex 2 (GL's rule; the golden's
+ *    "-IN" columns turn edges off this way);
+ *  4 a triangle strip, the flag off: every edge, the diagonal included
+ *    (Disabled golden: strips and fans ignore it);
+ *  5 front FILL and back LINE (FRONT_FACE CCW): a clockwise quad outlined,
+ *    a counter-clockwise one filled (the GPU renderers draw this case with
+ *    VkPolygonMode, the quad's diagonal included: not probed);
+ *  6 POINT mode: the quad's four corners and nothing else;
+ *  7 LINE both ways with back faces culled: the front quad's outline only
+ *    (the GPU renderers find the facing on the CPU, nv2a_poly_outline).
+ * Each on the fixed-function path and through a program. Before, every
+ * renderer filled them. Returns the failures. */
+static int pm_lit(uint32_t x, uint32_t y)
+{
+    return pm_px(x, y) == 0xFFFFFFu;
+}
+
+/* Pixels lit away from the axis-aligned outline x0..x1, y0..y1 (more than
+ * one pixel from it), and whether each side's middle pixel is lit
+ * (bit 0 top, 1 right, 2 bottom, 3 left). */
+static uint32_t pm_outline(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
+                           uint32_t *stray)
+{
+    uint32_t x, y, sides = 0, mx = (x0 + x1) / 2, my = (y0 + y1) / 2;
+    for (y = 0; y < 64; y++)
+        for (x = 0; x < 64; x++) {
+            int near_ = (x + 1 >= x0 && x <= x1 + 1 && y + 1 >= y0 && y <= y1 + 1)
+                     && !(x > x0 + 1 && x + 1 < x1 && y > y0 + 1 && y + 1 < y1);
+            if (pm_lit(x, y) && !near_)
+                (*stray)++;
+        }
+    sides |= (pm_lit(mx, y0) ? 1u : 0u) | (pm_lit(x1, my) ? 2u : 0u)
+           | (pm_lit(mx, y1) ? 4u : 0u) | (pm_lit(x0, my) ? 8u : 0u);
+    return sides;
+}
+
+/* raster: the hardware's rasterisation rules (branch rasterfix;
+ * nv2a_backend_common.h "Kelvin's rasterisation rules"), white on black,
+ * each a scene of its own, on the fixed-function path and through a program:
+ *  1 a vertical LINES segment on the pixel edge x = 16, y 4 .. 60: column
+ *    16 lit and 15 dark (Edge_flag goldens: the line takes the pixel on the
+ *    side it runs to); a horizontal one on y = 40 likewise row 40;
+ *  2 POINTS of size 1 at (8.0, 8.0) and (56.0, 56.0): pixels (7, 7) and
+ *    (55, 55) alone; of size 4 (SET_POINT_SIZE 32) at (40.0, 8.0) and
+ *    (40.0, 40.0): 16 pixels each, 38..41 x 6..9 and x 38..41 (two to a
+ *    batch: the fixed-function path takes a batch spanning under a pixel
+ *    for model units, batch_is_screen_space);
+ *  3 a LINE_STRIP of width 3 (SET_LINE_WIDTH 24) on y = 50: rows 49..51;
+ *  4 a quad 20.5624 .. 30.5624 square: x and y truncate to 1/16, 20.5,
+ *    and the top-left rule takes column and row 20, not 30
+ *    (Vertex_shader_rounding goldens).
+ * Before, the CPU drew no points or lines and the GPU renderers drew lines
+ * one pixel off on a pixel edge and the quad from 21. Returns the
+ * failures. */
+static int raster_case(const struct nv2a_pb_backend *b, const char *who)
+{
+    int prog, f = 0;
+    for (prog = 0; prog < 2; prog++) {
+        const char *path = prog ? "program" : "fixed";
+        uint32_t x, y, n;
+        int ok;
+
+        /* 1 */
+        pm_begin(b, prog);
+        M(0x17FC, 2);                          /* LINES */
+        vertex_uv(16.0f, 4.0f, 0xFFFFFFFFu, NULL);
+        vertex_uv(16.0f, 60.0f, 0xFFFFFFFFu, NULL);
+        vertex_uv(4.0f, 40.0f, 0xFFFFFFFFu, NULL);
+        vertex_uv(60.0f, 40.0f, 0xFFFFFFFFu, NULL);
+        M(0x17FC, 0);
+        pm_end(b);
+        ok = pm_lit(16, 20) && !pm_lit(15, 20) && !pm_lit(17, 20)
+          && pm_lit(30, 40) && !pm_lit(30, 39) && !pm_lit(30, 41);
+        fprintf(stderr, "[backend-smoke] raster line on a pixel edge %s %s: x 15/16/17 %d%d%d,"
+                " y 39/40/41 %d%d%d (want 010 010) %s\n", who, path,
+                pm_lit(15, 20), pm_lit(16, 20), pm_lit(17, 20),
+                pm_lit(30, 39), pm_lit(30, 40), pm_lit(30, 41), ok ? "PASS" : "FAIL");
+        f += !ok;
+
+        /* 2 */
+        pm_begin(b, prog);
+        M(0x17FC, 1);                          /* POINTS */
+        vertex_uv(8.0f, 8.0f, 0xFFFFFFFFu, NULL);
+        vertex_uv(56.0f, 56.0f, 0xFFFFFFFFu, NULL);
+        M(0x17FC, 0);
+        M(0x043C, 32);                         /* POINT_SIZE: 4 */
+        M(0x17FC, 1);
+        vertex_uv(40.0f, 8.0f, 0xFFFFFFFFu, NULL);
+        vertex_uv(40.0f, 40.0f, 0xFFFFFFFFu, NULL);
+        M(0x17FC, 0);
+        M(0x043C, 8);
+        pm_end(b);
+        for (n = 0, y = 0; y < 64; y++)
+            for (x = 0; x < 64; x++)
+                n += pm_lit(x, y);
+        ok = pm_lit(7, 7) && pm_lit(55, 55) && pm_lit(38, 6) && pm_lit(41, 9)
+          && !pm_lit(42, 9) && pm_lit(38, 38) && n == 34;
+        fprintf(stderr, "[backend-smoke] raster points %s %s: (7,7) %d, 4x4 corners %d%d, %u lit"
+                " (want 34) %s\n", who, path, pm_lit(7, 7), pm_lit(38, 6), pm_lit(41, 9), n,
+                ok ? "PASS" : "FAIL");
+        f += !ok;
+
+        /* 3 */
+        pm_begin(b, prog);
+        M(0x0380, 24);                         /* LINE_WIDTH: 3 */
+        M(0x17FC, 4);                          /* LINE_STRIP */
+        vertex_uv(4.0f, 50.0f, 0xFFFFFFFFu, NULL);
+        vertex_uv(60.0f, 50.0f, 0xFFFFFFFFu, NULL);
+        M(0x17FC, 0);
+        M(0x0380, 8);
+        pm_end(b);
+        ok = !pm_lit(30, 48) && pm_lit(30, 49) && pm_lit(30, 50) && pm_lit(30, 51)
+          && !pm_lit(30, 52);
+        fprintf(stderr, "[backend-smoke] raster wide line %s %s: rows 48..52 %d%d%d%d%d"
+                " (want 01110) %s\n", who, path, pm_lit(30, 48), pm_lit(30, 49),
+                pm_lit(30, 50), pm_lit(30, 51), pm_lit(30, 52), ok ? "PASS" : "FAIL");
+        f += !ok;
+
+        /* 4 */
+        {
+            static const uint32_t w4[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+            pm_begin(b, prog);
+            quad_uv(20.5624f, 20.5624f, 30.5624f, 30.5624f, w4, NULL);
+            pm_end(b);
+            ok = pm_lit(20, 20) && pm_lit(29, 29) && !pm_lit(30, 25) && !pm_lit(25, 30)
+              && !pm_lit(19, 25) && !pm_lit(25, 19);
+            fprintf(stderr, "[backend-smoke] raster sub-pixel quad %s %s: (20,20) %d (29,29) %d"
+                    " (30,25) %d (25,30) %d (want 1100) %s\n", who, path, pm_lit(20, 20),
+                    pm_lit(29, 29), pm_lit(30, 25), pm_lit(25, 30), ok ? "PASS" : "FAIL");
+            f += !ok;
+        }
+    }
+    pm_restore();
+    return f;
+}
+
+static void pm_vertex_imm(float x, float y)
+{
+    M(0x194C, 0xFFFFFFFFu);                    /* VERTEX_DATA4UB 3: white */
+    M(0x1518, f2u(x));                         /* VERTEX4F */
+    M(0x151C, f2u(y));
+    M(0x1520, f2u(0.0f));
+    M(0x1524, f2u(1.0f));
+}
+
+static int polymode_case(const struct nv2a_pb_backend *b, const char *who)
+{
+    static const uint32_t w4[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+    int prog, f = 0;
+    for (prog = 0; prog < 2; prog++) {
+        const char *path = prog ? "program" : "fixed";
+        uint32_t stray = 0, sides, x, y, lit = 0;
+        int ok;
+
+        /* 1 */
+        pm_begin(b, prog);
+        M(0x038C, 0x1B01);
+        M(0x0390, 0x1B01);
+        quad_uv(8.5f, 8.5f, 55.5f, 55.5f, w4, NULL);
+        pm_end(b);
+        sides = pm_outline(8, 8, 55, 55, &stray);
+        ok = sides == 15 && !stray && !pm_lit(32, 32) && !pm_lit(20, 20);
+        fprintf(stderr, "[backend-smoke] polygon line %s %s: sides %X stray %u centre %d"
+                " diagonal %d %s\n", who, path, sides, stray, pm_lit(32, 32), pm_lit(20, 20),
+                ok ? "PASS" : "FAIL");
+        f += !ok;
+
+        /* 2 */
+        pm_begin(b, prog);
+        M(0x038C, 0x1B01);
+        M(0x0390, 0x1B01);
+        M(0x16BC, 0);
+        quad_uv(8.5f, 8.5f, 55.5f, 55.5f, w4, NULL);
+        pm_end(b);
+        for (lit = 0, y = 0; y < 64; y++)
+            for (x = 0; x < 64; x++)
+                lit += pm_lit(x, y);
+        fprintf(stderr, "[backend-smoke] edge flag off %s %s: %u pixels lit (want 0) %s\n",
+                who, path, lit, !lit ? "PASS" : "FAIL");
+        f += lit != 0;
+
+        /* 3 */
+        pm_begin(b, prog);
+        M(0x038C, 0x1B01);
+        M(0x0390, 0x1B01);
+        M(0x17FC, 8);                          /* QUADS */
+        pm_vertex_imm(8.5f, 8.5f);
+        M(0x16BC, 0);
+        pm_vertex_imm(55.5f, 8.5f);
+        M(0x16BC, 1);
+        pm_vertex_imm(55.5f, 55.5f);
+        pm_vertex_imm(8.5f, 55.5f);
+        M(0x17FC, 0);
+        pm_end(b);
+        stray = 0;
+        sides = pm_outline(8, 8, 55, 55, &stray);
+        ok = sides == 13 && !stray;
+        fprintf(stderr, "[backend-smoke] edge flag per vertex %s %s: sides %X (want D) stray %u %s\n",
+                who, path, sides, stray, ok ? "PASS" : "FAIL");
+        f += !ok;
+
+        /* 4 */
+        pm_begin(b, prog);
+        M(0x038C, 0x1B01);
+        M(0x0390, 0x1B01);
+        M(0x16BC, 0);
+        M(0x17FC, 6);                          /* TRIANGLE_STRIP */
+        vertex_uv(8.5f, 8.5f, w4[0], NULL);
+        vertex_uv(8.5f, 55.5f, w4[0], NULL);
+        vertex_uv(55.5f, 8.5f, w4[0], NULL);
+        vertex_uv(55.5f, 55.5f, w4[0], NULL);
+        M(0x17FC, 0);
+        pm_end(b);
+        stray = 0;
+        sides = pm_outline(8, 8, 55, 55, &stray);
+        /* the diagonal from (8.5, 55.5) to (55.5, 8.5) crosses the centre */
+        ok = sides == 15 && pm_lit(32, 31) + pm_lit(31, 32) + pm_lit(32, 32) + pm_lit(31, 31) > 0
+          && !pm_lit(20, 20) && !pm_lit(44, 44);
+        fprintf(stderr, "[backend-smoke] strip lines, flag off %s %s: sides %X diagonal %d"
+                " inside %d %s\n", who, path, sides,
+                pm_lit(32, 31) | pm_lit(31, 32) | pm_lit(32, 32) | pm_lit(31, 31),
+                pm_lit(20, 20) | pm_lit(44, 44), ok ? "PASS" : "FAIL");
+        f += !ok;
+
+        /* 5: (8.5, 8.5) (27.5, 8.5) (27.5, 27.5) (8.5, 27.5) is clockwise
+         * as displayed; with FRONT_FACE CCW, a back face. */
+        pm_begin(b, prog);
+        M(0x03A0, 0x901);                      /* FRONT_FACE: CCW */
+        M(0x038C, 0x1B02);                     /* front: fill */
+        M(0x0390, 0x1B01);                     /* back: line */
+        quad_uv(8.5f, 8.5f, 27.5f, 27.5f, w4, NULL);
+        quad_uv(55.5f, 36.5f, 36.5f, 55.5f, w4, NULL);   /* x flipped: CCW */
+        pm_end(b);
+        ok = pm_lit(18, 8) && pm_lit(8, 18) && !pm_lit(22, 13) && pm_lit(46, 46)
+          && pm_lit(40, 40);
+        fprintf(stderr, "[backend-smoke] front fill / back line %s %s: back edge %d inside %d,"
+                " front inside %d %s\n", who, path, pm_lit(18, 8), pm_lit(22, 13),
+                pm_lit(46, 46), ok ? "PASS" : "FAIL");
+        f += !ok;
+
+        /* 7: both LINE, back faces culled: the counter-clockwise quad
+         * outlined (no diagonal), the clockwise one gone. */
+        pm_begin(b, prog);
+        M(0x03A0, 0x901);                      /* FRONT_FACE: CCW */
+        M(0x039C, 0x405);                      /* CULL_FACE: BACK */
+        M(0x0308, 1);
+        M(0x038C, 0x1B01);
+        M(0x0390, 0x1B01);
+        quad_uv(8.5f, 8.5f, 27.5f, 27.5f, w4, NULL);
+        quad_uv(55.5f, 36.5f, 36.5f, 55.5f, w4, NULL);
+        pm_end(b);
+        for (lit = 0, y = 0; y < 32; y++)
+            for (x = 0; x < 32; x++)
+                lit += pm_lit(x, y);
+        ok = !lit && pm_lit(46, 36) && pm_lit(36, 46) && !pm_lit(46, 46) && !pm_lit(42, 50);
+        fprintf(stderr, "[backend-smoke] line, back culled %s %s: back quad %u pixels,"
+                " front edge %d inside %d diagonal %d %s\n", who, path, lit, pm_lit(46, 36),
+                pm_lit(46, 46), pm_lit(42, 50), ok ? "PASS" : "FAIL");
+        f += !ok;
+
+        /* 6 */
+        pm_begin(b, prog);
+        M(0x038C, 0x1B00);
+        M(0x0390, 0x1B00);
+        quad_uv(8.5f, 8.5f, 55.5f, 55.5f, w4, NULL);
+        pm_end(b);
+        for (lit = 0, y = 0; y < 64; y++)
+            for (x = 0; x < 64; x++)
+                if (pm_lit(x, y) && !((x == 8 || x == 55) && (y == 8 || y == 55)))
+                    lit++;
+        ok = pm_lit(8, 8) && pm_lit(55, 8) && pm_lit(55, 55) && pm_lit(8, 55) && !lit;
+        fprintf(stderr, "[backend-smoke] polygon point %s %s: corners %d%d%d%d, %u others %s\n",
+                who, path, pm_lit(8, 8), pm_lit(55, 8), pm_lit(55, 55), pm_lit(8, 55), lit,
+                ok ? "PASS" : "FAIL");
+        f += !ok;
+    }
+    pm_restore();
+    return f;
+}
+
+/* Flat shading (SET_SHADE_MODE FLAT 0x1D00, SET_FLAT_SHADE_OP 0x09FC 1
+ * first, 0 last; nv2a_prim_to_list_pv): each primitive kind, every vertex
+ * its own colour, both conventions; a probe inside each triangle must read
+ * the provoking vertex's colour as xemu's geometry shader picks it
+ * (pgraph/glsl/geom.c): triangles first or last, strips i or i + 2, fans
+ * i + 1 or i + 2, polygons vertex 0, quads and quad strips the quad's
+ * fourth vertex either way (the Shade_model goldens: Fixed_Quad,
+ * Fixed_QuadStrip and Fixed_Poly each one colour, First and Last alike);
+ * lines the first or second end. The quad probes sit in all four triangles
+ * of both diagonals. Each without combiners (fs_basic) and with one stage
+ * passing v0 on (the combiners' shader, NV2A_RC_FLAT in its key).
+ * Pre-transformed vertices; `must` 0 reports only, 2 fails on all but the
+ * lines (the CPU rasteriser draws no line primitives; its flat shading is
+ * branch polymode's). Returns the failures. */
+struct flat_probe { uint8_t x, y, first, last; };
+struct flat_prim {
+    const char *name;
+    uint32_t prim, nv;
+    float xy[8][2];
+    struct flat_probe pr[8];
+    uint32_t npr;
+};
+static const struct flat_prim s_flat_prims[] = {
+    { "triangles", 5, 6, {{4, 4}, {28, 4}, {4, 28}, {60, 60}, {36, 60}, {60, 36}},
+      {{12, 12, 0, 2}, {52, 52, 3, 5}}, 2 },
+    { "tri strip", 6, 6, {{4, 8}, {4, 40}, {20, 8}, {20, 40}, {36, 8}, {36, 40}},
+      {{9, 18, 0, 2}, {15, 30, 1, 3}, {25, 18, 2, 4}, {31, 30, 3, 5}}, 4 },
+    { "tri fan", 7, 5, {{32, 32}, {60, 32}, {48, 60}, {16, 60}, {4, 32}},
+      {{46, 41, 1, 2}, {32, 50, 2, 3}, {17, 41, 3, 4}}, 3 },
+    { "polygon", 10, 5, {{32, 32}, {60, 32}, {48, 60}, {16, 60}, {4, 32}},
+      {{46, 41, 0, 0}, {32, 50, 0, 0}, {17, 41, 0, 0}}, 3 },
+    { "quads", 8, 8, {{4, 4}, {28, 4}, {28, 28}, {4, 28}, {36, 36}, {60, 36}, {60, 60}, {36, 60}},
+      {{20, 8, 3, 3}, {12, 24, 3, 3}, {24, 20, 3, 3}, {8, 12, 3, 3},
+       {52, 40, 7, 7}, {44, 56, 7, 7}, {56, 52, 7, 7}, {40, 44, 7, 7}}, 8 },
+    { "quad strip", 9, 6, {{4, 8}, {4, 40}, {28, 8}, {28, 40}, {56, 8}, {56, 40}},
+      {{8, 14, 3, 3}, {24, 34, 3, 3}, {24, 14, 3, 3}, {8, 34, 3, 3},
+       {32, 14, 5, 5}, {52, 34, 5, 5}, {52, 14, 5, 5}, {32, 34, 5, 5}}, 8 },
+    { "lines", 2, 4, {{4, 10.5f}, {60, 10.5f}, {4, 50.5f}, {60, 50.5f}},
+      {{32, 10, 0, 1}, {32, 50, 2, 3}}, 2 },
+};
+
+static int flat_case(const struct nv2a_pb_backend *b, const char *who, int must)
+{
+    static const uint32_t col[8] = {0xFFFF0000u, 0xFF00FF00u, 0xFF0000FFu, 0xFFFFFF00u,
+                                    0xFF00FFFFu, 0xFFFF00FFu, 0xFFFFFFFFu, 0xFF808080u};
+    uint32_t p, k;
+    int f = 0, a, first, rc;
+    for (rc = 0; rc < 2; rc++)
+    for (p = 0; p < sizeof s_flat_prims / sizeof s_flat_prims[0]; p++)
+        for (first = 0; first < 2; first++) {
+            const struct flat_prim *fp = &s_flat_prims[p];
+            uint32_t bad = 0, got = 0, want = 0;
+            const int need = must == 1 || (must == 2 && fp->prim != 2);
+            memset(guest(RTT1), 0x55, 64u * 64u * 4u);
+            nv2a_pb_set_backend(b);
+            identity_composite();
+            M(0x0200, 64u << 16);
+            M(0x0204, 64u << 16);
+            M(0x0208, 0x00000128u);
+            M(0x020C, 256u);
+            M(0x0210, RTT1);
+            M(0x0214, 0x02400000u);
+            M(0x0304, 0);
+            M(0x1B0C, 0);
+            clear_rect(0, 0, 63, 63);
+            M(0x1D90, 0xFF000000u);
+            M(0x1D94, 0xF0);
+            for (a = 0; a < 16; a++)
+                M(0x1760 + 4 * a, a == 0 ? 0x42u : a == 3 ? 0x40u : 0x02u);
+            if (rc) {
+                M(0x1E60, 1);                  /* COMBINER_CONTROL: one stage */
+                M(0x0AC0, 0x04200000u);        /* COLOR_ICW 0: A v0.rgb, B 1 */
+                M(0x0260, 0x14200000u);        /* ALPHA_ICW 0: A v0.a, B 1 */
+                M(0x1E40, 0x000000C0u);        /* COLOR_OCW 0: AB to spare0 */
+                M(0x0AA0, 0x000000C0u);        /* ALPHA_OCW 0 */
+                M(0x0288, 0x200C0000u);        /* final: A 1, B spare0, C 0, D 0 */
+                M(0x028C, 0x00001C00u);        /* final: G spare0.a */
+            }
+            M(0x037C, 0x1D00u);                /* SET_SHADE_MODE: FLAT */
+            M(0x09FC, (uint32_t)first);        /* SET_FLAT_SHADE_OP */
+            M(0x17FC, fp->prim);
+            for (k = 0; k < fp->nv; k++)
+                vertex_uv(fp->xy[k][0], fp->xy[k][1], col[k], NULL);
+            M(0x17FC, 0);
+            M(0x037C, 0x1D01u);                /* SMOOTH */
+            M(0x09FC, 0);
+            M(0x1E60, 0);
+            if (b->sync_guest)
+                b->sync_guest(RTT1, 256, 64, 64);
+            for (k = 0; k < fp->npr; k++) {
+                const struct flat_probe *q = &fp->pr[k];
+                uint32_t px = ((const uint32_t *)guest(RTT1))[q->y * 64u + q->x] & 0xFFFFFFu;
+                uint32_t w = col[first ? q->first : q->last] & 0xFFFFFFu;
+                if (px != w && !bad++) {
+                    got = px;
+                    want = w;
+                }
+            }
+            fprintf(stderr, "[backend-smoke] flat %s%s %s %s: %u of %u probes off (first 0x%06X,"
+                    " want 0x%06X) %s\n", who, rc ? " combiners" : "", fp->name,
+                    first ? "first" : "last", bad, fp->npr,
+                    got, want, !bad ? "PASS" : need ? "FAIL" : "(reported, not failed)");
+            f += need && bad != 0;
+        }
     nv2a_pb_set_backend(NULL);
     surf_clip(BUF0, 0, 0, W, H);
     clear_rect(0, 0, W - 1, H - 1);
@@ -1548,12 +3788,82 @@ static int poly_offset_case(const struct nv2a_pb_backend *b)
     M(0x030C, 0);
     M(0x0210, BUF1);
     M(0x0130, 0);
-    b->sync_guest(BUF0, W * 4u, W, H);
+    if (b->sync_guest)
+        b->sync_guest(BUF0, W * 4u, W, H);
     got = px_at(BUF0, W * 4u, 200, 200);
     nv2a_pb_set_backend(NULL);
-    fprintf(stderr, "[backend-smoke] polygon offset: 0x%08X (want 0x%08X) %s\n",
-            got, col[1], got == col[1] ? "PASS" : "FAIL");
+    fprintf(stderr, "[backend-smoke] polygon offset: %s 0x%08X (want 0x%08X) %s\n",
+            b == nv2a_pb_cpu_backend() ? "cpu" : "gpu", got, col[1],
+            got == col[1] ? "PASS" : "FAIL");
     return got != col[1];
+}
+
+/* polygon offset through a vertex program (the cpu rasteriser's
+ * transformed path, raster_tri_xf, where it had none: upstream #375): at
+ * (100..300) a red quad at z 8e6 (LEQUAL, written), then a blue one at the
+ * same z under LESS with BIAS -64: blue. At (400..600) the same with BIAS
+ * +64: red stays. Returns the failures. */
+static int poly_offset_prog_case(const struct nv2a_pb_backend *b, const char *path)
+{
+    static const float x0[2] = {100.0f, 400.0f}, bias[2] = {-64.0f, 64.0f};
+    static const uint32_t want[2] = {0xFF0000FFu, 0xFFFF0000u};
+    uint32_t got[2];
+    int a, k, q, f = 0;
+
+    nv2a_pb_set_backend(b);
+    surf_clip(BUF0, 0, 0, W, H);
+    M(0x1D8C, 0xFFFFFF00u);
+    M(0x1D90, 0xFF000000u);
+    M(0x1D94, 0xF3);
+    for (a = 0; a < 16; a++)
+        M(0x1760 + 4 * a, a == 0 ? 0x42u : a == 3 ? 0x40u : 0x02u);
+    M(0x1E9C, 0);                          /* mov oPos, v0; mov oD0, v3 */
+    for (k = 0; k < 2; k++) {
+        uint32_t o = k ? 3u : 0u;
+        M(0x0B00 + 16 * k + 0, 0);
+        M(0x0B00 + 16 * k + 4, (1u << 21) | (o << 9) | 0x1Bu);
+        M(0x0B00 + 16 * k + 8, 2u << 26);
+        M(0x0B00 + 16 * k + 12, (0xFu << 12) | (1u << 11) | (o << 3) | (k == 1 ? 1u : 0u));
+    }
+    M(0x1EA0, 0);
+    M(0x1E94, 2);
+    M(0x030C, 1);
+    M(0x035C, 1);
+    for (q = 0; q < 2; q++)
+        for (k = 0; k < 2; k++) {
+            uint32_t c = k ? 0xFF0000FFu : 0xFFFF0000u;
+            M(0x0354, k ? 0x201 : 0x203);  /* LEQUAL, then LESS */
+            M(0x0338, k ? 1u : 0u);
+            M(0x0384, f2u(0.0f));
+            M(0x0388, f2u(k ? bias[q] : 0.0f));
+            M(0x17FC, 8);
+            for (a = 0; a < 4; a++) {
+                M(0x1818, f2u(x0[q] + (a == 1 || a == 2 ? 200.0f : 0.0f)));
+                M(0x1818, f2u(a >= 2 ? 300.0f : 100.0f));
+                M(0x1818, f2u(8.0e6f));
+                M(0x1818, f2u(1.0f));
+                M(0x1818, c);
+            }
+            M(0x17FC, 0);
+        }
+    M(0x0338, 0);
+    M(0x0388, 0);
+    M(0x030C, 0);
+    M(0x1E94, 0);
+    M(0x0210, BUF1);
+    M(0x0130, 0);
+    if (b->sync_guest)
+        b->sync_guest(BUF0, W * 4u, W, H);
+    got[0] = px_at(BUF0, W * 4u, 200, 200);
+    got[1] = px_at(BUF0, W * 4u, 500, 200);
+    nv2a_pb_set_backend(NULL);
+    for (q = 0; q < 2; q++) {
+        fprintf(stderr, "[backend-smoke] polygon offset (program) %s, bias %+g: 0x%08X"
+                " (want 0x%08X) %s\n", path, bias[q], got[q], want[q],
+                got[q] == want[q] ? "PASS" : "FAIL");
+        f += got[q] != want[q];
+    }
+    return f;
 }
 
 static int far_quad_case(const struct nv2a_pb_backend *b, const char *path)
@@ -2022,6 +4332,17 @@ int main(int argc, char **argv)
     int dxt = argc > 1 && !strcmp(argv[1], "dxt");
     int vol = argc > 1 && !strcmp(argv[1], "volume");
     int cube2d = argc > 1 && !strcmp(argv[1], "cube2d");
+    int vstate = argc > 1 && !strcmp(argv[1], "vstate");
+    int polymode = argc > 1 && !strcmp(argv[1], "polymode");
+    int raster = argc > 1 && !strcmp(argv[1], "raster");
+    int texshader = argc > 1 && !strcmp(argv[1], "texshader");
+    int signedf = argc > 1 && !strcmp(argv[1], "signed");
+    int border = argc > 1 && !strcmp(argv[1], "border");
+    int immattr = argc > 1 && !strcmp(argv[1], "immattr");
+
+    int flat = argc > 1 && !strcmp(argv[1], "flat");
+    int zseed = argc > 1 && !strcmp(argv[1], "zseed");
+    int wbuf = argc > 1 && !strcmp(argv[1], "wbuf");
 
     setvbuf(stderr, NULL, _IONBF, 0);
     {
@@ -2078,6 +4399,11 @@ int main(int argc, char **argv)
     /* And the depth of a quad at the far plane. */
     if (!guard && !noalias)
         failures += far_quad_case(nv2a_pb_cpu_backend(), "cpu");
+    /* And polygon offset (the cpu path, upstream #375). */
+    if (!guard && !noalias)
+        failures += poly_offset_case(nv2a_pb_cpu_backend());
+    if (!guard && !noalias)
+        failures += poly_offset_prog_case(nv2a_pb_cpu_backend(), "cpu");
     /* And the walker's present pick under many surfaces. */
     if (!guard && !noalias)
         failures += many_surfaces_case();
@@ -2123,12 +4449,143 @@ int main(int argc, char **argv)
 #endif
         return failures ? 1 : 0;
     }
+    if (vstate) {
+        /* State carried between draws: oFog (fog_carry_case); float
+         * depth (float_z_case) and its read as a texture
+         * (float_zread_case); polygon stipple (stipple_case); the clip
+         * range's cull and clamp (zminmax_case). */
+        failures = fog_carry_case(nv2a_pb_cpu_backend(), "cpu");
+        failures += fog_carry_case(gpu, which);
+        failures += float_z_case(nv2a_pb_cpu_backend(), "cpu");
+        failures += float_z_case(gpu, which);
+        failures += float_zread_case(nv2a_pb_cpu_backend(), "cpu", 1);
+        failures += float_zread_case(gpu, which, 1);
+        failures += zread_y16_case(nv2a_pb_cpu_backend(), "cpu");
+        failures += zread_y16_case(gpu, which);
+        failures += stipple_case(nv2a_pb_cpu_backend(), "cpu", 1, 1);
+        failures += stipple_case(gpu, which, 1, 1);
+        failures += zminmax_case(nv2a_pb_cpu_backend(), "cpu");
+        failures += zminmax_case(gpu, which);
+        failures += stipple_case(gpu, which, 1, 2);
+#ifdef XBOXRECOMP_HAVE_VULKAN
+        if (nvr_backend()) {
+            failures += fog_carry_case(nvr_backend(), "nvr");
+            failures += float_z_case(nvr_backend(), "nvr");
+            failures += float_zread_case(nvr_backend(), "nvr", 1);
+            failures += zread_y16_case(nvr_backend(), "nvr");
+            failures += stipple_case(nvr_backend(), "nvr", 1, 1);
+            failures += stipple_case(nvr_backend(), "nvr", 1, 2);
+            failures += zminmax_case(nvr_backend(), "nvr");
+        }
+#endif
+        return failures ? 1 : 0;
+    }
+    if (immattr) {
+        failures = immattr_case(nv2a_pb_cpu_backend(), "cpu");
+        failures += immattr_case(gpu, which);
+#ifdef XBOXRECOMP_HAVE_VULKAN
+        if (nvr_backend())
+            failures += immattr_case(nvr_backend(), "nvr");
+#endif
+        return failures ? 1 : 0;
+    }
+    if (polymode) {
+        /* Polygon line and point modes, the edge flag (polymode_case);
+         * flat shading's provoking vertex (flat_case: the GPU renderers
+         * reported, not failed). */
+        failures = polymode_case(nv2a_pb_cpu_backend(), "cpu");
+        failures += pm_flat_case(nv2a_pb_cpu_backend(), "cpu", 1);
+        failures += polymode_case(gpu, which);
+        failures += pm_flat_case(gpu, which, 1);
+#ifdef XBOXRECOMP_HAVE_VULKAN
+        if (nvr_backend()) {
+            failures += polymode_case(nvr_backend(), "nvr");
+            failures += pm_flat_case(nvr_backend(), "nvr", 1);
+        }
+#endif
+        return failures ? 1 : 0;
+    }
+    if (raster) {
+        /* Lines, points, the sub-pixel snap and the fill rule (raster_case). */
+        failures = raster_case(nv2a_pb_cpu_backend(), "cpu");
+        failures += raster_case(gpu, which);
+#ifdef XBOXRECOMP_HAVE_VULKAN
+        if (nvr_backend())
+            failures += raster_case(nvr_backend(), "nvr");
+#endif
+        return failures ? 1 : 0;
+    }
     if (cube2d) {
         failures = cube2d_case(nv2a_pb_cpu_backend(), "cpu");
         failures += cube2d_case(gpu, which);
 #ifdef XBOXRECOMP_HAVE_VULKAN
         if (nvr_backend())
             failures += cube2d_case(nvr_backend(), "nvr");
+#endif
+        return failures ? 1 : 0;
+    }
+    if (wbuf) {
+        /* RECOMP_DEBUG=wbuf_earlyz off against on (wbuf_case). */
+        failures = wbuf_case(gpu, which);
+#ifdef XBOXRECOMP_HAVE_VULKAN
+        if (nvr_backend())
+            failures += wbuf_case(nvr_backend(), "nvr");
+#endif
+        return failures ? 1 : 0;
+    }
+    if (zseed) {
+        /* Depth from the zeta surface's guest bytes (zseed_case). */
+        failures = zseed_case(nv2a_pb_cpu_backend(), "cpu");
+        failures += zseed_case(gpu, which);
+#ifdef XBOXRECOMP_HAVE_VULKAN
+        if (nvr_backend())
+            failures += zseed_case(nvr_backend(), "nvr");
+#endif
+        return failures ? 1 : 0;
+    }
+    if (flat) {
+        /* The CPU rasteriser's flat shading too (raster_tri_xf, the
+         * fixed-function path's provoking vertex: branch polymode). */
+        failures = flat_case(nv2a_pb_cpu_backend(), "cpu", 2);
+        failures += flat_case(gpu, which, 1);
+#ifdef XBOXRECOMP_HAVE_VULKAN
+        if (nvr_backend())
+            failures += flat_case(nvr_backend(), "nvr", 1);
+#endif
+        return failures ? 1 : 0;
+    }
+    if (border) {
+        failures = border_case(nv2a_pb_cpu_backend(), "cpu");
+        failures += border_ext_case(nv2a_pb_cpu_backend(), "cpu");
+        failures += border_case(gpu, which);
+        failures += border_ext_case(gpu, which);
+#ifdef XBOXRECOMP_HAVE_VULKAN
+        if (nvr_backend()) {
+            failures += border_case(nvr_backend(), "nvr");
+            failures += border_ext_case(nvr_backend(), "nvr");
+        }
+#endif
+        return failures ? 1 : 0;
+    }
+    if (signedf) {
+        failures = signed_filter_case(nv2a_pb_cpu_backend(), "cpu");
+        failures += signed_filter_case(gpu, which);
+#ifdef XBOXRECOMP_HAVE_VULKAN
+        if (nvr_backend())
+            failures += signed_filter_case(nvr_backend(), "nvr");
+#endif
+        return failures ? 1 : 0;
+    }
+    if (texshader) {
+        failures = dot_case(nv2a_pb_cpu_backend(), "cpu");
+        failures += dotzw_case(nv2a_pb_cpu_backend(), "cpu");
+        failures += dot_case(gpu, which);
+        failures += dotzw_case(gpu, which);
+#ifdef XBOXRECOMP_HAVE_VULKAN
+        if (nvr_backend()) {
+            failures += dot_case(nvr_backend(), "nvr");
+            failures += dotzw_case(nvr_backend(), "nvr");
+        }
 #endif
         return failures ? 1 : 0;
     }
@@ -2233,6 +4690,8 @@ int main(int argc, char **argv)
         failures += inflight_case(gpu);
     if (gpu)
         failures += poly_offset_case(gpu);
+    if (gpu)
+        failures += poly_offset_prog_case(gpu, which);
     if (gpu)
         failures += swizzled_case(gpu);
     if (gpu)

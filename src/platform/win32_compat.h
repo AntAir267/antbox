@@ -131,6 +131,11 @@ int         w32_handle_fd(HANDLE h);
 const char *w32_handle_path(HANDLE h);
 /* After a rename: later path-based operations on h follow the file. */
 void        w32_handle_set_path(HANDLE h, const char *host_path);
+/* NT delete on close (FileDispositionInformation): mark (on=1) or take back
+ * (on=0) the file h is open on, for every open handle of it. The file is
+ * unlinked when its last handle closes. 0 on success, -1 if h is no file.
+ * (Tiptup300/xboxrecomp-halo-2 40218a1c18, MIT.) */
+int         w32_handle_set_delete(HANDLE h, int on);
 /* BO-221 trace: does h's fd still name the file it was opened on (1), or
  * not (0, logged once with a backtrace); a descriptor other code got must
  * not be one a live handle owns (logged). RECOMP_FD_TRACE=1: every open and

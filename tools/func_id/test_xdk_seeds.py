@@ -134,3 +134,12 @@ def test_a_seed_naming_another_crt_function_is_reported(title):
     ident, summary, _ = run_cli(title, "--xdk-names", str(title / "x.json"))
     assert ident[MEMCPY]["identified_name"] == "memmove"
     assert summary["xdk_seeds"]["crt_patterns_differ"] == ["0x%08X: XDK memmove, CRT pattern memcpy" % MEMCPY]
+
+
+def test_renderware_names_seed_as_rw_named():
+    from tools.func_id import xdk_seeds as X
+    seeds = X.from_json({"functions": {
+        "0x00012000": {"name": "RwFrameCreate", "lib": "RenderWare", "method": "bytes", "score": 0.92},
+        "0x00013000": {"name": "RwCameraCreate", "lib": "RenderWare", "method": "bytes", "score": 0.85}}})
+    assert list(seeds) == [0x12000]
+    assert seeds[0x12000]["category"] == "rw_named" and seeds[0x12000]["method"] == "rw_bytes"

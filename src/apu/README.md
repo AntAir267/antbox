@@ -16,7 +16,8 @@ Audio output uses Windows `waveOut` at 48kHz stereo 16-bit.
 | `apu_state.h` | 525 | APU state struct (VP, GP, EP, DSP core, 256 voices) |
 | `apu_regs.h` | 366 | MCPX APU register definitions and field masks |
 | `apu_core.c` | 762 | MMIO handlers, frame thread, waveOut output, test tone |
-| `apu_vp.c` | 1,247 | Voice Processor — decode, resample, mix, envelopes, HRTF |
+| `apu_voice.c` | 2,936 | Voice Processor (AntBox's own, MIT) — methods, decode, resample, filters, HRTF, mix |
+| `apu_voice.h` | 95 | Per-voice run state of the voice processor (MIT) |
 | `apu_dsp.c` | 90 | GP/EP stand-in: the mixbins to the output, the GP command doorbell |
 | `apu_gp.c` | 330 | A title's GP effects image, modelled (sends, in-place effects, the FX export) |
 | `apu_mmio_hook.c` | 253 | VEH x86-64 instruction decoder for 0xFE800000+ MMIO |

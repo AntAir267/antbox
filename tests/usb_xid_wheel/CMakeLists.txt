@@ -1,0 +1,10 @@
+cmake_minimum_required(VERSION 3.20)
+project(usb_xid_wheel_test C)
+# Cross-platform: the USB controller model, no device.
+set(CMAKE_C_STANDARD 11)
+add_subdirectory(../.. runtime)
+add_executable(usb_xid_wheel_test test_main.c)
+target_include_directories(usb_xid_wheel_test PRIVATE ../../src/usb ../../src/input ../../src/platform ../../src)
+target_link_libraries(usb_xid_wheel_test PRIVATE xboxrecomp)
+enable_testing()
+add_test(NAME usb_xid_wheel_test COMMAND usb_xid_wheel_test)

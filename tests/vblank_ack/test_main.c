@@ -13,7 +13,8 @@
  * write, not left), a re-arm before any ack (handed over to the next vblank
  * at once), the bit taken down by someone else (the watch ends), an ack more
  * than a second late (still taken), a vblank the ISR declined and the DPC
- * acks later, and the timer thread's own raising of the bits (not an ack).
+ * acks later, the timer thread's own raising of the bits (not an ack), and
+ * two vblanks before a late DPC merging into one latched bit.
  */
 #include "kernel.h"
 
@@ -209,6 +210,35 @@ int main(void)
         check(r == XBOX_VBL_ACK_REARMED, "tick: the watch went to the next vblank");
         check((pmc & PMC_PCRTC) != 0, "tick: PMC left for the DPC");
         tick_busy = 0;
+    }
+    {
+        /* Two vblanks before a late DPC, as on hardware: the status bit is
+         * a latch, not a count (xemu hw/xbox/nv2a: the vblank ORs
+         * PCRTC_INTR_0, PMC_INTR_0 follows it), so the second -- declined,
+         * the DPC still has the line masked -- merges into the one bit the
+         * first left up. The watch hands over to it, the bit stays up for
+         * the DPC, and the DPC's one ack clears it: one CMiniport::VBlank
+         * for the two, never none (DR-76). */
+        Dpc d = { 60, 0, 0, 0 };
+        HANDLE t;
+
+        pcrtc = 0;
+        pmc = PMC_PCRTC;                 /* vblank 1: claimed, ISR read it */
+        tick_busy = 1;                   /* vblank 2: raised ... */
+        pcrtc |= PCRTC_VBLANK;
+        pmc |= PMC_PCRTC;
+        pcrtc &= ~PCRTC_VBLANK;          /* ... declined, watch re-armed */
+        tick_busy = 0;
+        SetEvent(rearm);
+        r = xbox_VblankAckWait(&pcrtc, &pmc, &tick_busy, rearm, &late);
+        check(r == XBOX_VBL_ACK_REARMED && (pmc & PMC_PCRTC),
+              "two vblanks, DPC late: one latched bit, still up");
+        t = CreateThread(NULL, 0, dpc_thread, &d, 0, NULL);
+        r = xbox_VblankAckWait(&pcrtc, &pmc, &tick_busy, rearm, &late);
+        WaitForSingleObject(t, INFINITE);
+        CloseHandle(t);
+        check(r == XBOX_VBL_ACK_LATE && !(pmc & PMC_PCRTC),
+              "two vblanks, DPC late: its one ack clears both");
     }
 
     printf("vblank_ack: %s\n", failures ? "FAILED" : "all passed");

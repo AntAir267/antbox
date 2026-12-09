@@ -332,3 +332,29 @@ if __name__ == "__main__":
         if name.startswith("test_") and callable(fn):
             fn()
             print(f"ok {name}")
+
+
+def test_data_deref_reads_the_record_behind_the_table():
+    """[data] deref (tables 4721, 4928, 5455, 4242, 5558: XPP_GamepadType,
+    XPP_MemoryUnitType) was ignored on load, so the operand -- the table --
+    was returned instead of the record behind it, and the writer dropped
+    the key."""
+    with tempfile.TemporaryDirectory() as tmp:
+        signed_table(tmp)
+        path = os.path.join(tmp, "5849", "signatures.toml")
+        with open(path, "a") as f:
+            # Caller's insn 3 is `push data`; [data+0] = data+0x10, [data+0x24] = record
+            f.write('Rec = {in = "Caller", insn = 3, op = "imm", deref = [0x0, 0x14]}\n')
+            f.write('Tab = {in = "Caller", insn = 3, op = "imm"}\n')
+        sf = T.load_sigs(path)
+        assert sf.data["Rec"].deref == [0, 0x14]
+        assert "deref = [0x0, 0x14]" in T.write_data(sf.data["Rec"])
+        code, at = layout(D3D_B, ["callee", "caller", "junk"], 0x43000)
+        rdata = struct.pack("<I", 0x43010) + b"\0" * 0x20 + struct.pack("<I", 0x43020) + b"\0" * 0xC
+        img = Image.from_bytes(testxbe.build(
+            [(".text", 0x00011000, pad16(b"\xC3")), ("D3D", D3D_B, code), (".rdata", 0x43000, rdata)],
+            [("D3D8", 5849, 0)]))
+        img.sweep()
+        res = match_image(img, 5849, tmp)
+        assert res.data["Tab"] == 0x43000
+        assert res.data["Rec"] == 0x43020

@@ -32,9 +32,33 @@ add_test(NAME nv2a_backend_smoke_hdrswitch COMMAND nv2a_backend_smoke hdrswitch)
 add_test(NAME nv2a_backend_smoke_dxt COMMAND nv2a_backend_smoke dxt)
 add_test(NAME nv2a_backend_smoke_volume COMMAND nv2a_backend_smoke volume)
 add_test(NAME nv2a_backend_smoke_cube2d COMMAND nv2a_backend_smoke cube2d)
+# State carried between draws (oFog; float depth; edge flag), cpu, the
+# backend and the native renderer.
+add_test(NAME nv2a_backend_smoke_vstate COMMAND nv2a_backend_smoke vstate)
+# The named immediate-mode attribute methods (SET_DIFFUSE_COLOR*, TEXCOORDn_*):
+# cpu, the backend and the native renderer.
+add_test(NAME nv2a_backend_smoke_immattr COMMAND nv2a_backend_smoke immattr)
+add_test(NAME nv2a_backend_smoke_texshader COMMAND nv2a_backend_smoke texshader)
+add_test(NAME nv2a_backend_smoke_signed COMMAND nv2a_backend_smoke signed)
+add_test(NAME nv2a_backend_smoke_border COMMAND nv2a_backend_smoke border)
+# Polygon line and point modes, the edge flag, flat shading's provoking
+# vertex: cpu, the backend and the native renderer.
+add_test(NAME nv2a_backend_smoke_polymode COMMAND nv2a_backend_smoke polymode)
+add_test(NAME nv2a_backend_smoke_raster COMMAND nv2a_backend_smoke raster)
+add_test(NAME nv2a_backend_smoke_flat COMMAND nv2a_backend_smoke flat)
+# Depth seeded from the zeta surface's guest bytes, and reseeded when the
+# title rewrites them: cpu, the backend and the native renderer.
+add_test(NAME nv2a_backend_smoke_zseed COMMAND nv2a_backend_smoke zseed)
+# RECOMP_DEBUG=wbuf_earlyz off against on, the GPU renderers (differences
+# reported, not failed on).
+add_test(NAME nv2a_backend_smoke_wbuf COMMAND nv2a_backend_smoke wbuf)
 set_tests_properties(nv2a_backend_smoke nv2a_backend_smoke_guard nv2a_backend_smoke_noalias
     nv2a_backend_smoke_hdrswitch nv2a_backend_smoke_dxt nv2a_backend_smoke_volume
-    nv2a_backend_smoke_cube2d PROPERTIES SKIP_RETURN_CODE 77)
+    nv2a_backend_smoke_cube2d nv2a_backend_smoke_vstate nv2a_backend_smoke_texshader
+    nv2a_backend_smoke_signed nv2a_backend_smoke_border nv2a_backend_smoke_polymode
+    nv2a_backend_smoke_flat nv2a_backend_smoke_immattr nv2a_backend_smoke_raster
+    nv2a_backend_smoke_zseed nv2a_backend_smoke_wbuf
+    PROPERTIES SKIP_RETURN_CODE 77)
 if(XBOXRECOMP_HAVE_VULKAN)
     add_test(NAME nv2a_backend_smoke_vshhw COMMAND nv2a_backend_smoke vshhw)
     set_tests_properties(nv2a_backend_smoke_vshhw PROPERTIES SKIP_RETURN_CODE 77)

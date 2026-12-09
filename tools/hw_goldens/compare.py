@@ -29,13 +29,19 @@ def text_mask(golden):
     return m
 
 
-def compare(golden_path, frame_path, tol=2, max_bad=100, diff_path=None):
-    """(ok, summary line)."""
+def compare(golden_path, frame_path, tol=2, max_bad=100, diff_path=None, region=None):
+    """(ok, summary line). region (x0, y0, x1, y1), end exclusive: compare only there, the rest
+    counted as masked (a scene whose golden holds one half that is checked and one that is not)."""
     g = load_rgb(golden_path)
     f = load_rgb(frame_path)
     if g.shape != f.shape:
         return False, 'size %dx%d, golden %dx%d' % (f.shape[1], f.shape[0], g.shape[1], g.shape[0])
     mask = text_mask(g)
+    if region is not None:
+        x0, y0, x1, y1 = region
+        out = np.ones(mask.shape, dtype=bool)
+        out[y0:y1, x0:x1] = False
+        mask = mask | out
     d = np.abs(g - f)
     bad = np.any(d > tol, axis=2) & ~mask
     nbad = int(bad.sum())

@@ -105,6 +105,31 @@ void xbox_file_set_init_flags(uint32_t init_flags)
     s_utility_sectors_per_cluster = XBOX_SECTORS_PER_CLUSTER << (shift > 2 ? 2 : shift);
 }
 
+/* FileFsSizeInformation's totals, from the host's bytes, in clusters of cs.
+ *
+ * Titles keep the byte counts XAPI's GetDiskFreeSpaceEx derives from these
+ * in 32 bits: Ratatouille takes the low dword, and a helper shifts by 10 and
+ * back, so 4 GiB or more free reads as little or none and saving is refused
+ * (CharlieSteal 39ee039c4b and paulohenriquesn 382c1fd82a, XboxXBERecomp,
+ * MIT). The console's partitions never get there: the table AntBox gives
+ * them (kernel_path.c) makes E: 2.2 GiB and each cache partition 750 MiB.
+ * The host's drive does. So both counts stay under 2 GiB, which a signed
+ * 32-bit count holds too: 2 GiB less 64 KiB, the cap their fix uses. A host
+ * with less room than that still says so, down to none. host_ok 0 (the host
+ * query failed) reports the cap rather than the 16 GiB / 8 GiB it used to. */
+#define XBOX_FS_REPORT_CAP (0x80000000ull - 0x10000ull)
+
+static void xbox_fs_size_fill(PXBOX_FILE_FS_SIZE_INFORMATION info, ULONGLONG cs,
+                              int host_ok, ULONGLONG total, ULONGLONG avail)
+{
+    if (!host_ok)
+        total = avail = XBOX_FS_REPORT_CAP;
+    if (total > XBOX_FS_REPORT_CAP) total = XBOX_FS_REPORT_CAP;
+    if (avail > total)              avail = total;
+    info->TotalAllocationUnits.QuadPart     = (LONGLONG)(total / cs);
+    info->AvailableAllocationUnits.QuadPart = (LONGLONG)(avail / cs);
+}
+
 static ULONG xbox_utility_sectors_per_cluster(void)
 {
     return s_utility_sectors_per_cluster;
@@ -124,6 +149,65 @@ static int xbox_is_cache_partition_image(const char *name)
     for (i = 0; i < 4; i++)
         if ((name[10 + i] | (tail[i] == '.' ? 0 : 0x20)) != tail[i]) return 0;
     return name[14] == '\0';
+}
+
+/* Open handles on partition device images (kernel_path.c), with the size of
+ * the partition behind each. An image holds only what has been written to
+ * it, so the size a title is told and where a read stops come from here, not
+ * from the file. A handful at most are ever open; a full table only means a
+ * handle answers like a plain file. (cdetv/xboxrecomp 702aea61, MIT.) */
+#define XBOX_PART_HANDLE_MAX 16
+static PVOID volatile s_part_handle[XBOX_PART_HANDLE_MAX];
+static ULONGLONG      s_part_handle_bytes[XBOX_PART_HANDLE_MAX];
+
+static void part_handle_add(HANDLE h, ULONGLONG bytes)
+{
+    int i;
+    if (!bytes)
+        return;
+    for (i = 0; i < XBOX_PART_HANDLE_MAX; i++) {
+        if (s_part_handle[i] == NULL) {
+            s_part_handle_bytes[i] = bytes;      /* before the slot is visible */
+            if (InterlockedCompareExchangePointer(&s_part_handle[i], (PVOID)h, NULL) == NULL)
+                return;
+        }
+    }
+}
+
+static void part_handle_drop(HANDLE h)
+{
+    int i;
+    for (i = 0; i < XBOX_PART_HANDLE_MAX; i++)
+        if (s_part_handle[i] == (PVOID)h)
+            InterlockedCompareExchangePointer(&s_part_handle[i], NULL, (PVOID)h);
+}
+
+ULONGLONG xbox_PartitionHandleBytes(HANDLE h)
+{
+    int i;
+    if (!h || h == INVALID_HANDLE_VALUE)
+        return 0;
+    for (i = 0; i < XBOX_PART_HANDLE_MAX; i++)
+        if (s_part_handle[i] == (PVOID)h)
+            return s_part_handle_bytes[i];
+    return 0;
+}
+
+/* After a read that came up short at start + got: zeros up to `want`, or
+ * the partition's end, whichever is first. Returns the bytes filled. */
+static ULONG part_zero_fill(ULONGLONG part_bytes, ULONGLONG start, ULONG got,
+                            ULONG want, void *buf)
+{
+    ULONGLONG at = start + got, room;
+    ULONG fill;
+    if (!part_bytes || got >= want || at >= part_bytes)
+        return 0;
+    room = part_bytes - at;
+    fill = want - got;
+    if (fill > room)
+        fill = (ULONG)room;
+    memset((uint8_t *)buf + got, 0, fill);
+    return fill;
 }
 
 /* Volume handles opened on a cache partition. The free-space open of a
@@ -555,6 +639,8 @@ static NTSTATUS __stdcall xbox_NtCreateFile(
 
     *FileHandle = h;
     xbox_saveguard_opened(guard, h, 1);
+    if (!(CreateOptions & XBOX_FILE_DIRECTORY_FILE))
+        part_handle_add(h, xbox_partition_image_bytes(xbox_partition_image_number(win_path)));
     if (IoStatusBlock) {
         IoStatusBlock->Status = STATUS_SUCCESS;
         IoStatusBlock->Information = (CreateDisposition == XBOX_FILE_CREATE) ? 2 : 1;
@@ -571,12 +657,21 @@ static NTSTATUS __stdcall xbox_NtReadFile(
     DWORD bytes_read = 0;
     BOOL result;
     OVERLAPPED ov;
+    ULONGLONG part_bytes = xbox_PartitionHandleBytes(FileHandle);
+    LARGE_INTEGER start;
     (void)ApcRoutine; (void)ApcContext;
 
     if (!IoStatusBlock)
         return STATUS_INVALID_PARAMETER;
 
     overwrite_settle(FileHandle);
+    start.QuadPart = 0;
+    if (ByteOffset && ByteOffset->QuadPart >= 0)
+        start = *ByteOffset;
+    else if (part_bytes) {
+        LARGE_INTEGER zero = {0};
+        SetFilePointerEx(FileHandle, zero, &start, FILE_CURRENT);
+    }
     if (ByteOffset && ByteOffset->QuadPart >= 0) {
         /* Only a read that delivered moves the position (NT: a failed
          * request, END_OF_FILE included, leaves CurrentByteOffset alone).
@@ -591,6 +686,20 @@ static NTSTATUS __stdcall xbox_NtReadFile(
             SetFilePointerEx(FileHandle, was, NULL, FILE_BEGIN);
     } else {
         result = ReadFile(FileHandle, Buffer, Length, &bytes_read, NULL);
+    }
+
+    /* A partition image holds only what has been written to it, so the rest
+     * of the partition reads as zeros, as an untouched disk does. */
+    if (part_bytes && (result || GetLastError() == ERROR_HANDLE_EOF)) {
+        ULONG fill = part_zero_fill(part_bytes, (ULONGLONG)start.QuadPart,
+                                    bytes_read, Length, Buffer);
+        if (fill) {
+            LARGE_INTEGER pos;
+            bytes_read += fill;
+            pos.QuadPart = start.QuadPart + bytes_read;
+            SetFilePointerEx(FileHandle, pos, NULL, FILE_BEGIN);
+            result = TRUE;
+        }
     }
 
     if (result || GetLastError() == ERROR_HANDLE_EOF) {
@@ -663,6 +772,7 @@ static NTSTATUS __stdcall xbox_NtClose(HANDLE Handle)
         dir_context_release(Handle);
         xbox_saveguard_close(Handle);
         cache_vol_take(Handle, 1);
+        part_handle_drop(Handle);
         CloseHandle(Handle);
         return STATUS_SUCCESS;
     }
@@ -720,6 +830,9 @@ static NTSTATUS __stdcall xbox_NtQueryInformationFile(
             info->AllocationSize.QuadPart = ((LONGLONG)fi.nFileSizeHigh << 32) | fi.nFileSizeLow;
             info->AllocationSize.QuadPart = (info->AllocationSize.QuadPart + 4095) & ~4095LL;
             info->EndOfFile.QuadPart = ((LONGLONG)fi.nFileSizeHigh << 32) | fi.nFileSizeLow;
+            /* A partition image: the partition's size, not what is written. */
+            if (xbox_PartitionHandleBytes(FileHandle) > (ULONGLONG)info->EndOfFile.QuadPart)
+                info->EndOfFile.QuadPart = (LONGLONG)xbox_PartitionHandleBytes(FileHandle);
             info->NumberOfLinks = fi.nNumberOfLinks;
             info->DeletePending = FALSE;
             info->Directory = (fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? TRUE : FALSE;
@@ -766,6 +879,8 @@ static NTSTATUS __stdcall xbox_NtQueryInformationFile(
             info->LastWriteTime.HighPart  = fi.ftLastWriteTime.dwHighDateTime;
             info->ChangeTime = info->LastWriteTime;
             info->EndOfFile.QuadPart = ((LONGLONG)fi.nFileSizeHigh << 32) | fi.nFileSizeLow;
+            if (xbox_PartitionHandleBytes(FileHandle) > (ULONGLONG)info->EndOfFile.QuadPart)
+                info->EndOfFile.QuadPart = (LONGLONG)xbox_PartitionHandleBytes(FileHandle);
             info->AllocationSize.QuadPart = (info->EndOfFile.QuadPart + 4095) & ~4095LL;
             info->FileAttributes = fi.dwFileAttributes;
             IoStatusBlock->Status = STATUS_SUCCESS;
@@ -865,6 +980,8 @@ static NTSTATUS __stdcall xbox_NtSetInformationFile(
             PXBOX_FILE_DISPOSITION_INFORMATION info = (PXBOX_FILE_DISPOSITION_INFORMATION)FileInformation;
             FILE_DISPOSITION_INFO fdi;
             fdi.DeleteFile = info->DeleteFile;
+            if (!info->DeleteFile)
+                xbox_saveguard_undeleted(FileHandle);
             if (info->DeleteFile)
                 xbox_saveguard_deleted(FileHandle);
             if (!SetFileInformationByHandle(FileHandle, FileDispositionInfo, &fdi, sizeof(fdi)))
@@ -933,18 +1050,11 @@ NTSTATUS __stdcall xbox_NtQueryVolumeInformationFile(
             ULARGE_INTEGER free_bytes, total_bytes, total_free;
             ULONG spc = cache_vol_take(FileHandle, 0)
                       ? xbox_utility_sectors_per_cluster() : XBOX_SECTORS_PER_CLUSTER;
-            if (GetDiskFreeSpaceExW(NULL, &free_bytes, &total_bytes, &total_free)) {
-                info->BytesPerSector = XBOX_BYTES_PER_SECTOR;
-                info->SectorsPerAllocationUnit = spc;
-                ULONGLONG cs = (ULONGLONG)info->BytesPerSector * info->SectorsPerAllocationUnit;
-                info->TotalAllocationUnits.QuadPart = total_bytes.QuadPart / cs;
-                info->AvailableAllocationUnits.QuadPart = free_bytes.QuadPart / cs;
-            } else {
-                info->BytesPerSector = XBOX_BYTES_PER_SECTOR;
-                info->SectorsPerAllocationUnit = spc;
-                info->TotalAllocationUnits.QuadPart = 1048576;
-                info->AvailableAllocationUnits.QuadPart = 524288;
-            }
+            BOOL ok = GetDiskFreeSpaceExW(NULL, &free_bytes, &total_bytes, &total_free);
+            info->BytesPerSector = XBOX_BYTES_PER_SECTOR;
+            info->SectorsPerAllocationUnit = spc;
+            xbox_fs_size_fill(info, (ULONGLONG)XBOX_BYTES_PER_SECTOR * spc, ok != 0,
+                              ok ? total_bytes.QuadPart : 0, ok ? free_bytes.QuadPart : 0);
             IoStatusBlock->Status = STATUS_SUCCESS;
             IoStatusBlock->Information = sizeof(XBOX_FILE_FS_SIZE_INFORMATION);
             return STATUS_SUCCESS;
@@ -1512,6 +1622,8 @@ static NTSTATUS __stdcall xbox_NtCreateFile(
 
     *FileHandle = w32_open_handle(fd, host_path);
     xbox_saveguard_opened(guard, *FileHandle, 1);
+    if (!(CreateOptions & XBOX_FILE_DIRECTORY_FILE))
+        part_handle_add(*FileHandle, xbox_partition_image_bytes(xbox_partition_image_number(host_path)));
     if (cache_volume && *FileHandle && *FileHandle != INVALID_HANDLE_VALUE)
         cache_vol_mark(*FileHandle);
     if (IoStatusBlock) {
@@ -1571,14 +1683,30 @@ static NTSTATUS __stdcall xbox_NtReadFile(
      * every later sequential read hit the end: the bank loader's loop on
      * sound\Ident2.awd at 0x282844A6 (BO-221). */
     ssize_t n;
+    ULONGLONG part_bytes = xbox_PartitionHandleBytes(FileHandle);
+    off_t start = 0;
     if (ByteOffset && ByteOffset->QuadPart >= 0) {
         off_t at = (off_t)ByteOffset->QuadPart;
-        file_note_past_end(FileHandle, fd, "read", (long long)at);
+        start = at;
+        if (!part_bytes)
+            file_note_past_end(FileHandle, fd, "read", (long long)at);
         n = pread(fd, Buffer, Length, at);
         if (n > 0)
             lseek(fd, at + n, SEEK_SET);
     } else {
+        if (part_bytes)
+            start = lseek(fd, 0, SEEK_CUR);
         n = read(fd, Buffer, Length);
+    }
+    /* A partition image holds only what has been written to it, so the rest
+     * of the partition reads as zeros, as an untouched disk does. */
+    if (part_bytes && n >= 0 && start >= 0) {
+        ULONG fill = part_zero_fill(part_bytes, (ULONGLONG)start, (ULONG)n,
+                                    Length, Buffer);
+        if (fill) {
+            n += fill;
+            lseek(fd, start + n, SEEK_SET);
+        }
     }
     if (n == 0 && Length > 0) {
         struct stat est;
@@ -1659,6 +1787,7 @@ static NTSTATUS __stdcall xbox_NtClose(HANDLE Handle)
         dir_context_release(Handle);
         xbox_saveguard_close(Handle);
         cache_vol_take(Handle, 1);
+        part_handle_drop(Handle);
         CloseHandle(Handle);
         return STATUS_SUCCESS;
     }
@@ -1713,7 +1842,10 @@ static NTSTATUS __stdcall xbox_NtQueryInformationFile(
         case XboxFileStandardInformation: {
             PXBOX_FILE_STANDARD_INFORMATION info = (PXBOX_FILE_STANDARD_INFORMATION)FileInformation;
             info->EndOfFile.QuadPart = st.st_size;
-            info->AllocationSize.QuadPart = (st.st_size + 4095) & ~4095LL;
+            /* A partition image: the partition's size, not what is written. */
+            if (xbox_PartitionHandleBytes(FileHandle) > (ULONGLONG)info->EndOfFile.QuadPart)
+                info->EndOfFile.QuadPart = (LONGLONG)xbox_PartitionHandleBytes(FileHandle);
+            info->AllocationSize.QuadPart = (info->EndOfFile.QuadPart + 4095) & ~4095LL;
             info->NumberOfLinks = (ULONG)st.st_nlink;
             info->DeletePending = FALSE;
             info->Directory = S_ISDIR(st.st_mode) ? TRUE : FALSE;
@@ -1747,7 +1879,9 @@ static NTSTATUS __stdcall xbox_NtQueryInformationFile(
             unix_to_filetime(st.st_mtime, 0, &info->LastWriteTime);
             info->ChangeTime = info->LastWriteTime;
             info->EndOfFile.QuadPart = st.st_size;
-            info->AllocationSize.QuadPart = (st.st_size + 4095) & ~4095LL;
+            if (xbox_PartitionHandleBytes(FileHandle) > (ULONGLONG)info->EndOfFile.QuadPart)
+                info->EndOfFile.QuadPart = (LONGLONG)xbox_PartitionHandleBytes(FileHandle);
+            info->AllocationSize.QuadPart = (info->EndOfFile.QuadPart + 4095) & ~4095LL;
             info->FileAttributes = mode_to_xbox_attrs(st.st_mode);
             IoStatusBlock->Status = STATUS_SUCCESS;
             IoStatusBlock->Information = sizeof(XBOX_FILE_NETWORK_OPEN_INFORMATION);
@@ -1831,13 +1965,16 @@ static NTSTATUS __stdcall xbox_NtSetInformationFile(
         }
         case XboxFileDispositionInformation: {
             PXBOX_FILE_DISPOSITION_INFORMATION info = (PXBOX_FILE_DISPOSITION_INFORMATION)FileInformation;
-            /* POSIX: unlinking an open file removes it on last close -- this
-             * matches NT "delete on close" semantics exactly. */
-            if (info->DeleteFile) {
-                const char* p = w32_handle_path(FileHandle);
-                if (p) unlink(p);
+            /* NT: the file is marked, its name stays until the last handle
+             * closes, and DeleteFile=FALSE takes the mark back. An unlink
+             * here took the name at once: Halo 2 marks its cache maps, then
+             * probes them by name, and rebuilt its cache at every boot
+             * (Tiptup300/xboxrecomp-halo-2 40218a1c18, MIT). */
+            w32_handle_set_delete(FileHandle, info->DeleteFile ? 1 : 0);
+            if (info->DeleteFile)
                 xbox_saveguard_deleted(FileHandle);
-            }
+            else
+                xbox_saveguard_undeleted(FileHandle);
             IoStatusBlock->Status = STATUS_SUCCESS;
             return STATUS_SUCCESS;
         }
@@ -1969,15 +2106,12 @@ NTSTATUS __stdcall xbox_NtQueryVolumeInformationFile(
             info->BytesPerSector = XBOX_BYTES_PER_SECTOR;
             info->SectorsPerAllocationUnit = cache_vol_take(FileHandle, 0)
                 ? xbox_utility_sectors_per_cluster() : XBOX_SECTORS_PER_CLUSTER;
-            if (fd >= 0 && fstatvfs(fd, &vfs) == 0) {
+            {
                 ULONGLONG cs = (ULONGLONG)info->BytesPerSector * info->SectorsPerAllocationUnit;
-                ULONGLONG total = (ULONGLONG)vfs.f_blocks * vfs.f_frsize;
-                ULONGLONG avail = (ULONGLONG)vfs.f_bavail * vfs.f_frsize;
-                info->TotalAllocationUnits.QuadPart = total / cs;
-                info->AvailableAllocationUnits.QuadPart = avail / cs;
-            } else {
-                info->TotalAllocationUnits.QuadPart = 1048576;
-                info->AvailableAllocationUnits.QuadPart = 524288;
+                int ok = fd >= 0 && fstatvfs(fd, &vfs) == 0;
+                xbox_fs_size_fill(info, cs, ok,
+                                  ok ? (ULONGLONG)vfs.f_blocks * vfs.f_frsize : 0,
+                                  ok ? (ULONGLONG)vfs.f_bavail * vfs.f_frsize : 0);
             }
             IoStatusBlock->Status = STATUS_SUCCESS;
             IoStatusBlock->Information = sizeof(XBOX_FILE_FS_SIZE_INFORMATION);

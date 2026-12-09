@@ -1,0 +1,59 @@
+# The RenderWare catalogue: the RW versions AntBox has seen, and its per-version signature tables.
+# Read by tools/rw (catalogue.py); every new game is scanned against it (python -m tools.rw scan, and the
+# XBE report's RenderWare line). The confidence policy is in tools/rw/catalogue.py.
+#
+# [[version]]: version = 3.M.R.BB as RW writes it, value = its rwLIBRARYCURRENTVERSION, id_tag = the
+# $Id: //RenderWare/RW<nn>Active tag its titles carry ("" = the titles checked had none), library = the
+# kind of RW library seen, checked = what the version check (tools/rw/version.py) was run on.
+#
+# [[table]]: file = hk21x-format signatures (the XDK tables' format: names, masked hashes, lengths, callee
+# hashes; no library bytes), version and library (debug or release) it was signed from. signed = where the
+# names came from, as in xdk/SOURCES.toml: "game" a retail title, "lib" a library build kept private (its
+# record is in the toolkit's private notes). verified = every name was placed by two independent checks.
+# <dir>/confirmed.toml, when present, lists the names also found once in another title (tools.rw confirm).
+
+[[version]]
+version = "3.2.0.0"
+value = 0x32000
+id_tag = ""
+library = "release"
+checked = "Burnout (release libraries): one candidate, pushed 36 times"
+
+[[version]]
+version = "3.4.0.5"
+value = 0x34005
+id_tag = "RW34"
+library = "release"
+checked = "Burnout 2: Point of Impact: pushed twice, compared 22 times; $Id RW34 x70 agrees"
+
+[[version]]
+version = "3.5.0.0"
+value = 0x35000
+id_tag = ""
+library = "debug"
+checked = "a debug-library build (signed = lib): pushed 43 times; 1,206 RW debug name strings"
+
+[[version]]
+version = "3.6.0.3"
+value = 0x36003
+id_tag = "RW36"
+library = "release"
+checked = "Burnout 3: Takedown: pushed twice, compared 3 times; $Id RW36 x67 agrees"
+
+[[version]]
+version = "3.7.0.2"
+value = 0x37002
+id_tag = ""
+library = "release"
+checked = "Black: pushed twice, compared 3 times; no $Id tags"
+
+[[table]]
+file = "3.5.0.0-debug/signatures.toml"
+version = "3.5.0.0"
+library = "debug"
+signed = "lib"
+verified = true
+note = """980 functions of RW 3.5.0.0's debug libraries (rwcore, rpworld, rt*, rp* plugins), named from RW's own \
+debug name strings (tools/rw/debugnames.py) and each checked by a second placement against a link map and its \
+order. Matches nothing in a release title (0 byte matches in 3.2.0.0, 3.4.0.5, 3.6.0.3 and 3.7.0.2 titles, \
+2026-12-09): useful only for another debug 3.5 build."""

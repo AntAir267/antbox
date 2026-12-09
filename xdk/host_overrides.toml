@@ -1,0 +1,27 @@
+# By-name host overrides (tools/xdk/host_overrides.py; tools/recomp --host-overrides).
+# A library function the XDK matchers name gets, at the top of its recompiled body:
+#     if (<handler>(<operands>...)) return; /* host override: <name> */
+# The handler is runtime C. It runs with the guest registers in g_eax... and the stack at
+# g_esp; it does the function's work, pops the frame as the function's ret would and returns 1,
+# or changes nothing and returns 0 and the recompiled body runs.
+# operands: dwords read from the function's own code, each [offset, "opcode bytes before it"];
+# when the bytes differ the function is not overridden (the report says so).
+# builds (optional): the XDK builds the entry was checked on; absent = any build whose code
+# passes the operand checks.
+
+# XAPI fibers (src/kernel/xapi_fiber.c). SwitchToFiber swaps the guest stack, which recompiled
+# code, whose return addresses live on the host stack, cannot follow: each fiber gets a host
+# stack of its own. Operands: the image's TLS index variable (the dword of `mov edx, [imm32]`
+# at +0) and XAPI's current-fiber TLS offset (the disp32 of `mov ecx, [edx + disp32]` at +0x1F).
+[[function]]
+name = "SwitchToFiber"
+handler = "xapi_fiber_switch"
+operands = [[0x00, "8B15"], [0x1F, "8B8A"]]
+checked = "XDK 5849 library code (signed from a library), 2026-12-09"
+
+# DeleteFiber frees the fiber's host stack, then declines, so the recompiled body frees the
+# guest stack (MmDeleteKernelStack) as before.
+[[function]]
+name = "DeleteFiber"
+handler = "xapi_fiber_delete"
+checked = "XDK 5849 library code (signed from a library), 2026-12-09"

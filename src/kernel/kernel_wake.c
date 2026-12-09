@@ -52,6 +52,11 @@ static void unlock(void) { __atomic_store_n(&s_lock, 0, __ATOMIC_RELEASE); }
 
 static int on(void)
 {
+    /* cpu=one orders a woken thread by priority itself (kernel_cpu.c,
+     * xbox_CpuSignalled); a signaller holding the one CPU would wait here
+     * for a thread that cannot run until it lets go. */
+    if (xbox_CpuOne())
+        return 0;
     if (s_on < 0) {
         const char *e = getenv("RECOMP_WAKE_HANDOFF");
         s_on = !(e && e[0] == '0');

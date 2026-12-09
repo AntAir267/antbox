@@ -1,7 +1,8 @@
 """AntBox's own scenes for frames captured on a real Xbox (abaire/nxdk_pgraph_tests_golden_results,
 CC0; tests/hw_goldens/PROVENANCE.md).
 
-The program that drew those frames is not used or copied (its repository has no licence). Each
+These scenes were written before the program that drew those frames could be used (it had no
+licence then; it is MIT now and pgraph_scenes.py ports its sources, merged at the end). Each
 scene here is written from facts only: the golden's file name (the parameters it encodes) and what
 the golden shows, measured from its pixels (rectangle extents, flat colours, corner colours). So a
 scene reproduces the picture with its own method stream; where it had to choose something the
@@ -191,3 +192,8 @@ for _ff in ('CW', 'CCW'):
     # perceptualdiff's 100-pixel allowance kept for another driver's edge rounding.
     SCENES['frontface_%s_B' % _ff] = ('Front_face/FrontFace_%s_CF_B.png' % _ff,
                                       (lambda f: lambda: front_face(f, 'B'))(_ff), {})
+
+
+# Scenes ported from the nxdk_pgraph_tests sources (MIT since; PROVENANCE.md): pgraph_scenes.py.
+import pgraph_scenes  # noqa: E402
+SCENES.update(pgraph_scenes.SCENES)

@@ -432,6 +432,229 @@ uint64_t nv2a_rt_own_hashes(void)
     return atomic_load_explicit(&s_rt_hashes, memory_order_relaxed);
 }
 
+/* ---- the zeta surface in guest memory (nv2a_backend_common.h) ---- */
+
+/* Float32 to the zeta's unsigned float words, rounded to nearest: e8m16 is
+ * a float32's bits 30:7, e4m12 bits 26:11 less 0x3C000000 (the inverses of
+ * nv2a_f24_to_float / nv2a_f16_to_float). Below e4m12's least normal
+ * (2^-7) is 0; past either's largest, the largest. */
+static uint32_t zeta_float_to_f24(float f)
+{
+    union { float f; uint32_t u; } c;
+    c.f = f;
+    if (!(f > 0.0f))
+        return 0u;
+    if (c.u >= 0x7F800000u)
+        return 0xFFFFFFu;
+    c.u = (c.u + 0x40u) >> 7;
+    return c.u > 0xFFFFFFu ? 0xFFFFFFu : c.u;
+}
+
+static uint32_t zeta_float_to_f16(float f)
+{
+    union { float f; uint32_t u; } c;
+    c.f = f;
+    if (!(f > 0.0f))
+        return 0u;
+    if (c.u < 0x3C000000u)
+        return 0u;
+    if (c.u >= 0x44000000u)
+        return 0xFFFFu;
+    c.u = (c.u - 0x3C000000u + 0x400u) >> 11;
+    return c.u > 0xFFFFu ? 0xFFFFu : c.u;
+}
+
+/* The deposit of v's low bits into mask's set bits (d3d8_swizzle.h's
+ * swizzle_deposit; this file takes no d3d headers). */
+static uint32_t zeta_deposit(uint32_t v, uint32_t mask)
+{
+    uint32_t r = 0, bit = 1;
+    while (mask) {
+        uint32_t low = mask & (~mask + 1u);
+        if (v & bit)
+            r |= low;
+        mask &= mask - 1u;
+        bit <<= 1;
+    }
+    return r;
+}
+
+static void zeta_masks(uint32_t ww, uint32_t hh, uint32_t *mx, uint32_t *my)
+{
+    uint32_t x = 0, y = 0, bit = 1, m = 1;
+    while (bit < ww || bit < hh) {
+        if (bit < ww) { x |= m; m <<= 1; }
+        if (bit < hh) { y |= m; m <<= 1; }
+        bit <<= 1;
+    }
+    *mx = x;
+    *my = y;
+}
+
+/* The layout: bytes a pixel, whether swizzled (and its extent), the pixels
+ * of w x h that lie in it. */
+struct zeta_lay {
+    uint32_t bpp, swz, ww, hh, w, h, mx, my, pitch;
+    uint64_t bytes;
+};
+
+static int zeta_layout(struct zeta_lay *L, uint32_t format, uint32_t pitch, uint32_t w,
+                       uint32_t h)
+{
+    memset(L, 0, sizeof *L);
+    L->bpp = ((format >> 4) & 0xFu) == 1u ? 2u : 4u;
+    L->swz = ((format >> 8) & 0xFu) == 2u;
+    L->w = w;
+    L->h = h;
+    L->pitch = pitch;
+    if (L->swz) {
+        L->ww = 1u << ((format >> 16) & 0x1Fu);
+        L->hh = 1u << ((format >> 24) & 0x1Fu);
+        if (L->w > L->ww) L->w = L->ww;
+        if (L->h > L->hh) L->h = L->hh;
+        zeta_masks(L->ww, L->hh, &L->mx, &L->my);
+        L->bytes = (uint64_t)L->ww * L->hh * L->bpp;
+    } else {
+        if (pitch < L->w * L->bpp)
+            L->w = pitch / L->bpp;
+        L->bytes = (uint64_t)h * pitch;
+    }
+    return L->w && L->h && L->bytes && L->bytes <= 0x08000000u;
+}
+
+static size_t zeta_at(const struct zeta_lay *L, uint32_t x, uint32_t y)
+{
+    return L->swz ? (size_t)(zeta_deposit(x, L->mx) | zeta_deposit(y, L->my)) * L->bpp
+                  : (size_t)y * L->pitch + (size_t)x * L->bpp;
+}
+
+uint32_t nv2a_zeta_bytes(uint32_t format, uint32_t pitch, uint32_t w, uint32_t h)
+{
+    struct zeta_lay L;
+    return zeta_layout(&L, format, pitch, w, h) ? (uint32_t)L.bytes : 0u;
+}
+
+void nv2a_zeta_decode(const uint8_t *mem, uint32_t format, uint32_t control0, uint32_t pitch,
+                      uint32_t w, uint32_t h, float *z, uint8_t *s)
+{
+    const int fl = (control0 & NV2A_CONTROL0_Z_FLOAT) != 0;
+    const float zmax = nv2a_zmax_c0(format, control0);
+    struct zeta_lay L;
+    uint32_t x, y;
+
+    for (size_t i = 0; i < (size_t)w * h; i++)
+        z[i] = 1.0f;
+    if (s)
+        memset(s, 0, (size_t)w * h);
+    if (!zeta_layout(&L, format, pitch, w, h))
+        return;
+    for (y = 0; y < L.h; y++)
+        for (x = 0; x < L.w; x++) {
+            const size_t i = (size_t)y * w + x, o = zeta_at(&L, x, y);
+            uint32_t v, d;
+            float f;
+            if (L.bpp == 2) {
+                uint16_t v16;
+                memcpy(&v16, mem + o, 2);
+                v = v16;
+                d = v;
+            } else {
+                memcpy(&v, mem + o, 4);
+                d = v >> 8;
+                if (s)
+                    s[i] = (uint8_t)v;
+            }
+            if (fl)
+                f = (L.bpp == 2 ? nv2a_f16_to_float(d) : nv2a_f24_to_float(d)) / zmax;
+            else
+                f = (float)d / zmax;
+            z[i] = f > 1.0f ? 1.0f : f;
+        }
+}
+
+void nv2a_zeta_encode(uint8_t *mem, uint32_t format, uint32_t control0, uint32_t pitch,
+                      uint32_t w, uint32_t h, const float *z, const uint8_t *s)
+{
+    const int fl = (control0 & NV2A_CONTROL0_Z_FLOAT) != 0;
+    const float zmax = nv2a_zmax_c0(format, control0);
+    struct zeta_lay L;
+    uint32_t x, y;
+
+    if (!zeta_layout(&L, format, pitch, w, h))
+        return;
+    for (y = 0; y < L.h; y++)
+        for (x = 0; x < L.w; x++) {
+            const size_t i = (size_t)y * w + x, o = zeta_at(&L, x, y);
+            float f = z[i];
+            uint32_t v;
+            f = f > 0.0f ? (f < 1.0f ? f : 1.0f) : 0.0f;
+            if (fl)
+                v = L.bpp == 2 ? zeta_float_to_f16(f * zmax) : zeta_float_to_f24(f * zmax);
+            else
+                v = (uint32_t)(f * zmax + 0.5f);
+            if (L.bpp == 2) {
+                const uint16_t v16 = (uint16_t)v;
+                memcpy(mem + o, &v16, 2);
+            } else {
+                v = (v << 8) | (s ? s[i] : 0u);
+                memcpy(mem + o, &v, 4);
+            }
+        }
+}
+
+/* RECOMP_DEBUG=wbuf_earlyz (nv2a_backend_common.h). */
+static atomic_int s_wbuf_latched;
+static int s_wbuf_on = -1;
+
+void nv2a_wbuf_earlyz_test_set(int on)
+{
+    s_wbuf_on = on;
+    atomic_store(&s_wbuf_latched, 0);
+}
+
+int nv2a_wbuf_earlyz_on(void)
+{
+    int on = s_wbuf_on;
+    if (on < 0) {
+        const char *e = recomp_env(RENV_WBUF_EARLYZ);
+        on = e && e[0] == '1';
+        if (on)
+            fprintf(stderr, "[GPU] wbuf_earlyz: W-buffer depth as B/w - B/clip_max, reversed"
+                    " tests, no per-pixel depth write (B %g)\n", (double)NV2A_WBUF_B);
+        s_wbuf_on = on;
+    }
+    return on && !atomic_load(&s_wbuf_latched);
+}
+
+int nv2a_wbuf_earlyz_asked(void)
+{
+    if (s_wbuf_on < 0)
+        (void)nv2a_wbuf_earlyz_on();
+    return s_wbuf_on > 0;
+}
+
+void nv2a_wbuf_earlyz_latch(const char *why)
+{
+    if (!atomic_exchange(&s_wbuf_latched, 1))
+        fprintf(stderr, "[GPU] wbuf_earlyz: %s on a depth buffer in the mode: off from its"
+                " next depth clear\n", why);
+}
+
+int nv2a_zeta_blank(const uint8_t *mem, uint32_t n)
+{
+    uint32_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t q;
+        memcpy(&q, mem + i, 8);
+        if (q)
+            return 0;
+    }
+    for (; i < n; i++)
+        if (mem[i])
+            return 0;
+    return 1;
+}
+
 size_t nv2a_tex_texels(uint32_t w, uint32_t h, uint32_t levels)
 {
     size_t n = 0;
@@ -599,6 +822,8 @@ void nv2a_stage_decode(int n, const uint32_t *r, const uint8_t *set,
     t->addr_u =  r[0x08 / 4]       & 0xF;
     t->addr_v = (r[0x08 / 4] >> 8) & 0xF;
     t->filter = r[0x14 / 4];
+    t->border_src = (int)((fmt >> 3) & 1u);
+    t->border = r[0x24 / 4];
     t->cube = (int)((fmt >> 2) & 1u);
     t->dims = (fmt >> 4) & 0xFu;
     t->depth = (from_fmt && t->dims == 3) ? 1u << ((fmt >> 28) & 0xF) : 1u;
@@ -634,6 +859,16 @@ void nv2a_stage_decode(int n, const uint32_t *r, const uint8_t *set,
         }
         t->lod_min = lmin < t->levels - 1u ? lmin : t->levels - 1u;
         t->lod_max = lmax < t->levels - 1u ? lmax : t->levels - 1u;
+    }
+    if (from_fmt && !t->border_src) {
+        /* Its own border texels (nv2a_inset_dim): the image in memory. */
+        t->inset_w = t->width;
+        t->inset_h = t->height;
+        t->inset_d = t->depth;
+        t->width = nv2a_inset_dim(t->width);
+        t->height = nv2a_inset_dim(t->height);
+        if (t->dims == 3)
+            t->depth = nv2a_inset_dim(t->depth);
     }
     t->valid = t->offset && t->width && t->height
             && (from_fmt || t->pitch)
@@ -723,16 +958,241 @@ uint32_t nv2a_prim_to_list(uint32_t prim, const uint16_t *v, uint32_t n,
         }
         break;
     case NV_PRIM_QUAD_STRIP:
+        /* Each quad split on the v1-v2 diagonal, (i, i+1, i+2) and (i+1, i+3, i+2), as a
+         * triangle strip [verified: Shade_model QuadStrip_Smooth goldens; xemu
+         * glsl/geom.c emits the same pair]. */
         *topo = NV2A_TOPO_TRIANGLES;
         for (i = 0; i + 3 < n; i += 2) {
-            PUT(v[i]); PUT(v[i + 1]); PUT(v[i + 3]);
-            PUT(v[i]); PUT(v[i + 3]); PUT(v[i + 2]);
+            PUT(v[i]); PUT(v[i + 1]); PUT(v[i + 2]);
+            PUT(v[i + 1]); PUT(v[i + 3]); PUT(v[i + 2]);
         }
         break;
     default:
         *topo = NV2A_TOPO_NONE;
         return 0;
     }
+#undef PUT
+    return k;
+}
+
+/* Whether the polygon of the m vertices at v[pos[0..m-1]] is drawn under
+ * f's culling: facing from its signed screen area (y down, > 0 clockwise),
+ * the CPU rasteriser's rule. A vertex not placed, or no area: not drawn. */
+static int outline_keep(const struct nv2a_outline_face *f, const uint16_t *v, uint32_t base,
+                        const uint32_t *pos, uint32_t m)
+{
+    float area = 0.0f;
+    uint32_t k;
+    int front;
+
+    if (!f || !f->cull)
+        return 1;
+    for (k = 0; k < m; k++) {
+        uint32_t a = v[pos[k]] - base, b = v[pos[(k + 1) % m]] - base;
+        if (!f->ok[a] || !f->ok[b])
+            return 0;
+        area += f->xy[2 * a] * f->xy[2 * b + 1] - f->xy[2 * b] * f->xy[2 * a + 1];
+    }
+    if (!(area != 0.0f) || area != area)
+        return 0;
+    front = f->cw_front ? area > 0.0f : area < 0.0f;
+    return f->cull == 1 ? front : !front;
+}
+
+uint32_t nv2a_prim_to_outline(uint32_t prim, const uint16_t *v, uint32_t n,
+                              uint32_t base, const uint8_t *edge, int edge_all,
+                              int points, const struct nv2a_outline_face *f, uint32_t *out)
+{
+    uint32_t k = 0, i, j, per = 0, m = 0, step = 0, pos[4], *pl = NULL;
+    int flags = nv2a_prim_edge_flags(prim);
+
+#define ON(i_) (!flags || (edge ? edge[i_] != 0 : edge_all != 0))
+#define PUT(x) (out[k++] = (uint32_t)(x) - base)
+    switch (prim) {
+    case NV_PRIM_TRIANGLES:      per = 3; break;
+    case NV_PRIM_QUADS:          per = 4; break;
+    case NV_PRIM_POLYGON:        per = n; break;
+    case NV_PRIM_TRIANGLE_STRIP:
+    case NV_PRIM_TRIANGLE_FAN:
+        if (n < 3)
+            return 0;
+        m = n;
+        break;
+    case NV_PRIM_QUAD_STRIP:
+        if (n < 4)
+            return 0;
+        m = n & ~1u;
+        break;
+    default:
+        return 0;
+    }
+    if (per) {                          /* independent polygons, flagged */
+        if (per < 3 || n < 3)
+            return 0;
+        m = n - n % per;
+        if (f && f->cull && per > 4 && !(pl = (uint32_t *)malloc((size_t)per * sizeof *pl)))
+            return 0;
+        for (i = 0; i < m; i += per) {
+            uint32_t *pp = pl ? pl : pos;
+            for (j = 0; j < per; j++)
+                pp[j] = i + j;
+            if (!outline_keep(f, v, base, pp, per))
+                continue;
+            for (j = 0; j < per; j++) {
+                if (!ON(i + j))
+                    continue;
+                PUT(v[i + j]);
+                if (!points)
+                    PUT(v[i + (j + 1) % per]);
+            }
+        }
+        free(pl);
+    } else if (f && f->cull) {
+        /* Culled by facing: each triangle or quad on its own, its shared
+         * edges once per primitive that keeps them. */
+        uint32_t nv = prim == NV_PRIM_QUAD_STRIP ? 4 : 3;
+        step = prim == NV_PRIM_QUAD_STRIP ? 2 : 1;
+        for (i = prim == NV_PRIM_TRIANGLE_FAN ? 1u : 0u;
+             i + (prim == NV_PRIM_TRIANGLE_FAN ? 1u : nv - 1u) < m; i += step) {
+            if (prim == NV_PRIM_TRIANGLE_STRIP) {
+                pos[0] = (i & 1) ? i + 1 : i; pos[1] = (i & 1) ? i : i + 1; pos[2] = i + 2;
+            } else if (prim == NV_PRIM_TRIANGLE_FAN) {
+                pos[0] = 0; pos[1] = i; pos[2] = i + 1;
+            } else {
+                pos[0] = i; pos[1] = i + 1; pos[2] = i + 3; pos[3] = i + 2;
+            }
+            if (!outline_keep(f, v, base, pos, nv))
+                continue;
+            for (j = 0; j < nv; j++) {
+                PUT(v[pos[j]]);
+                if (!points)
+                    PUT(v[pos[(j + 1) % nv]]);
+            }
+        }
+    } else if (points) {
+        for (i = 0; i < m; i++)
+            PUT(v[i]);
+    } else if (prim == NV_PRIM_TRIANGLE_STRIP) {
+        for (i = 0; i + 1 < m; i++) { PUT(v[i]); PUT(v[i + 1]); }
+        for (i = 0; i + 2 < m; i++) { PUT(v[i]); PUT(v[i + 2]); }
+    } else if (prim == NV_PRIM_TRIANGLE_FAN) {
+        for (i = 1; i < m; i++)     { PUT(v[0]); PUT(v[i]); }
+        for (i = 1; i + 1 < m; i++) { PUT(v[i]); PUT(v[i + 1]); }
+    } else {                            /* QUAD_STRIP: rungs and both sides */
+        for (i = 0; i + 1 < m; i += 2) { PUT(v[i]); PUT(v[i + 1]); }
+        for (i = 0; i + 2 < m; i++)     { PUT(v[i]); PUT(v[i + 2]); }
+    }
+#undef PUT
+#undef ON
+    return k;
+}
+
+int nv2a_poly_plan(const struct nv2a_pb_vsh *v, uint32_t prim, int cull, int non_solid,
+                   struct nv2a_poly_plan *p)
+{
+    int pf = nv2a_poly_mode(v->poly_mode_front), pb = nv2a_poly_mode(v->poly_mode_back);
+
+    p->points = 0;
+    p->mode = NV2A_POLY_FILL;
+    p->cull = cull;
+    p->second = -1;
+    if (!nv2a_prim_is_poly(prim) || (pf == NV2A_POLY_FILL && pb == NV2A_POLY_FILL))
+        return 0;
+    if (pf == pb && !(v->cull_enable && cull == 0)) {
+        /* One mode: the outline, culled by facing worked out on the CPU
+         * (nv2a_poly_outline) when culling is on. */
+        p->points = pf == NV2A_POLY_POINT;
+        return 1;
+    }
+    if (!non_solid)
+        return 0;
+    if (cull == 1 || (cull != 2 && pf == pb)) {
+        p->mode = pf;
+    } else if (cull == 2) {
+        p->mode = pb;
+    } else {                            /* front faces, then back faces */
+        p->mode = pf;
+        p->cull = 1;
+        p->second = pb;
+    }
+    return 2;
+}
+
+uint32_t nv2a_prim_to_list_pv(uint32_t prim, const uint16_t *v, uint32_t n,
+                              uint32_t base, uint32_t *out,
+                              enum nv2a_topology *topo, int pv)
+{
+    uint32_t k = 0, i;
+    const int first = pv == NV2A_PV_FIRST;
+
+    if (!pv)
+        return nv2a_prim_to_list(prim, v, n, base, out, topo);
+#define PUT(x) (out[k++] = (uint32_t)(v[x]) - base)
+    /* Segment a-b with p (a or b) first; triangle a, b, c rotated (which
+     * keeps the winding) to start at p, one of the three. */
+#define SEG(a, b, p) do { if ((p) == (b)) { PUT(b); PUT(a); } else { PUT(a); PUT(b); } } while (0)
+#define TRI(a, b, c, p) do {                                              \
+        if ((p) == (b))      { PUT(b); PUT(c); PUT(a); }                  \
+        else if ((p) == (c)) { PUT(c); PUT(a); PUT(b); }                  \
+        else                 { PUT(a); PUT(b); PUT(c); }                  \
+    } while (0)
+    switch (prim) {
+    case NV_PRIM_LINES:
+        *topo = NV2A_TOPO_LINES;
+        for (i = 0; i + 1 < n; i += 2)
+            SEG(i, i + 1, nv2a_provoking(prim, i, first));
+        break;
+    case NV_PRIM_LINE_LOOP:
+    case NV_PRIM_LINE_STRIP:
+        *topo = NV2A_TOPO_LINES;
+        for (i = 0; i + 1 < n; i++)
+            SEG(i, i + 1, nv2a_provoking(prim, i, first));
+        if (prim == NV_PRIM_LINE_LOOP && n > 2)   /* closing: n - 1 then 0 */
+            SEG(n - 1, 0, first ? n - 1 : 0);
+        break;
+    case NV_PRIM_TRIANGLES:
+        *topo = NV2A_TOPO_TRIANGLES;
+        for (i = 0; i + 2 < n; i += 3)
+            TRI(i, i + 1, i + 2, nv2a_provoking(prim, i, first));
+        break;
+    case NV_PRIM_TRIANGLE_STRIP:
+        /* nv2a_prim_to_list's (i, i+1, i+2) and, odd, (i+1, i, i+2) */
+        *topo = NV2A_TOPO_TRIANGLES;
+        for (i = 0; i + 2 < n; i++) {
+            if (i & 1) TRI(i + 1, i, i + 2, nv2a_provoking(prim, i, first));
+            else       TRI(i, i + 1, i + 2, nv2a_provoking(prim, i, first));
+        }
+        break;
+    case NV_PRIM_TRIANGLE_FAN:
+    case NV_PRIM_POLYGON:
+        *topo = NV2A_TOPO_TRIANGLES;
+        for (i = 1; i + 1 < n; i++)
+            TRI(0, i, i + 1, nv2a_provoking(prim, i, first));
+        break;
+    case NV_PRIM_QUADS:
+        /* The fourth vertex provokes; it is in both triangles only of the
+         * 1-3 split: (1, 2, 3) and (3, 0, 1). */
+        *topo = NV2A_TOPO_TRIANGLES;
+        for (i = 0; i + 3 < n; i += 4) {
+            TRI(i + 1, i + 2, i + 3, i + 3);
+            TRI(i + 3, i, i + 1, i + 3);
+        }
+        break;
+    case NV_PRIM_QUAD_STRIP:
+        /* The quad (i, i+1, i+3, i+2); its fourth vertex i + 3 provokes,
+         * in both triangles only of the split on i - i+3: (i, i+1, i+3) and
+         * (i+3, i+2, i). */
+        *topo = NV2A_TOPO_TRIANGLES;
+        for (i = 0; i + 3 < n; i += 2) {
+            TRI(i, i + 1, i + 3, i + 3);
+            TRI(i + 3, i + 2, i, i + 3);
+        }
+        break;
+    default:                            /* points */
+        return nv2a_prim_to_list(prim, v, n, base, out, topo);
+    }
+#undef TRI
+#undef SEG
 #undef PUT
     return k;
 }
@@ -820,12 +1280,12 @@ void nv2a_vp_consts_fill(const struct nv2a_pb_vsh *v, uint32_t surface_format,
     nv2a_aa_factor(surface_format, &fx, &fy);
     o->c[0] = 2.0f * (float)fx / (float)w;
     o->c[1] = -2.0f * (float)fy / (float)h;
-    o->c[2] = 1.0f / nv2a_zmax(surface_format);
+    o->c[2] = 1.0f / nv2a_zmax_c0(surface_format, v->control0);
     /* Polygon offset's constant part (SET_POLYGON_OFFSET_BIAS, depth units)
      * as normalised depth, added to every vertex's z by the GPU backends
      * that read it (Metal); xemu adds it to z in the same units
      * (pgraph/glsl/psh.c depthOffset). The slope part is the backend's. */
-    o->c[3] = v->poly_offset ? v->poly_bias / nv2a_zmax(surface_format) : 0.0f;
+    o->c[3] = v->poly_offset ? v->poly_bias / nv2a_zmax_c0(surface_format, v->control0) : 0.0f;
     o->c[4] = -1.0f;
     o->c[5] = 1.0f;
     /* BO-332: SET_CLIP_MIN / SET_CLIP_MAX as normalised depth (window z
@@ -835,8 +1295,8 @@ void nv2a_vp_consts_fill(const struct nv2a_pb_vsh *v, uint32_t surface_format,
      * Read by the GLSL vertex program with D3D8_GLSL_CLIP_RANGE. */
     if (v->clip_set) {
         float lo = v->clip_min, hi = v->clip_max;
-        o->c[6] = lo / nv2a_zmax(surface_format);
-        o->c[7] = hi / nv2a_zmax(surface_format);
+        o->c[6] = lo / nv2a_zmax_c0(surface_format, v->control0);
+        o->c[7] = hi / nv2a_zmax_c0(surface_format, v->control0);
     } else {
         o->c[6] = 0.0f;
         o->c[7] = 1.0f;
@@ -877,8 +1337,26 @@ void nv2a_vp_consts_fill(const struct nv2a_pb_vsh *v, uint32_t surface_format,
         memcpy(o->pp, v->point_params, sizeof o->pp);
         o->pt[0] = prog ? (size <= 0.0f ? 1.0f : size) : (size < 1.0f ? 1.0f : size);
         o->pt[2] = 1.0f;
+        /* pt.y: the oFog.x a vertex program starts with, carried from the
+         * previous program (nv2a_pb_vsh.fog_carry, nv2a_vsh_run_fog); 0 for
+         * the fixed-function and pass-through programs, as xemu's. Only x:
+         * nothing after the program reads oFog's other components. */
+        o->pt[1] = ((v->mode & 3u) == 2u && !v->ff_prog) ? v->fog_carry[0] : 0.0f;
         if (v->point_params_en)
             o->pt_ctl[0] = prog ? 1u : v->ff_prog ? 2u : 0u;
+    }
+    /* SET_ZMIN_MAX_CONTROL in the point block's free slots: pt_ctl.y bit 0
+     * CULL_NEAR_FAR; pt_ctl.z, .w SET_CLIP_MIN / MAX raw (float bits; [0,
+     * zmax] until the title sets them), for the W-buffer's clip distances
+     * and the near/far cull distances (d3d8_glsl.h D3D8_GLSL_CLIP_RANGE,
+     * D3D8_GLSL_CULL_RANGE). */
+    {
+        union { float f; uint32_t u; } lo, hi;
+        lo.f = v->clip_set ? v->clip_min : 0.0f;
+        hi.f = v->clip_set ? v->clip_max : nv2a_zmax_c0(surface_format, v->control0);
+        o->pt_ctl[1] = v->zminmax & 1u;
+        o->pt_ctl[2] = lo.u;
+        o->pt_ctl[3] = hi.u;
     }
 }
 

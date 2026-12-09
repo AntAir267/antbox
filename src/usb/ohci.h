@@ -59,4 +59,9 @@ int  xbox_OhciDirect(uint32_t xbox_va, int size, int is_write, uint32_t *val);
 /* Report counts at exit, so a run says whether the driver ever looked. */
 void xbox_OhciReport(void);
 
+/* Which host controller ports are in use, for plugging pads in live (ohci.c,
+ * s_live_plug): xbox_InputIsConnected unless a test sets its own; NULL puts
+ * it back. */
+void xbox_OhciSetPortProbe(int (*probe)(int port));
+
 #endif /* XBOX_OHCI_H */

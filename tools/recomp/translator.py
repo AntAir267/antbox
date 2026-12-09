@@ -13,6 +13,7 @@ Produces compilable C code using recomp_types.h macros.
 
 import re
 import bisect
+import collections
 import json
 import glob
 import os
@@ -23,7 +24,9 @@ import sys
 # at startup, so a by-value import would freeze the fallback layout.
 from .config import va_to_file_offset, is_code_address
 from . import config as _config
-from .disasm import Disassembler
+from .disasm import Disassembler, LOOP_JUMPS
+from . import cxx_eh
+from .function_split import split_function
 from .flag_fallbacks import FlagFallbacks
 from .mmio_lower import lower_stmts as lower_mmio_stmts
 from .lifter import (Lifter, lift_basic_block, detect_seh_helpers,
@@ -424,24 +427,45 @@ def _fixup_icall_esp_save(lines):
     caller corruption. Leaving an argument behind is the mirror image, and
     shifts the epilogue the other way.
 
-    Push and pop counts separate them. A register popped at least as often as
-    it is pushed is restored on every path out, so a push of it is a save and
-    the argument run ends there -- "at least", not "exactly", because a
-    function with several epilogues pops once per return path. A register
-    pushed more often than it is popped has a push nobody restores -- an
-    argument -- and the run absorbs it as before.
+    Push and pop counts separate them, per register:
+    - never popped: every push of it is an argument;
+    - popped at least as often as pushed: every push is a save ("at least",
+      not "exactly": a function with several epilogues pops once per return
+      path, and a shrink-wrapped one may save on more than one path);
+    - popped, but less often than pushed: the register is both. Its first
+      push in the function is the save and the later ones are arguments.
+      Burnout 2's sub_000EC240 saves esi once, passes it twice more and pops
+      it in two epilogues (3 pushes, 2 pops): reading all three as arguments
+      put the capture above the save, a failed lookup rewound past it and the
+      caller got back a corrupt esi (phobos665 91544bd3, MIT era, found with
+      RECOMP_ABI_CHECK). His fix, "popped anywhere means every push is a
+      save", would leave sub_00135265's argument push of edi (2 pushes, 1
+      pop) outside the window, so only the first push counts as the save.
 
     Where that is still ambiguous, stopping early is the safer error: it
     under-rewinds, which surfaces as the detectable "epilogue never ran" leak,
     rather than as a caller silently carrying a wrong register.
+
+    A call the caller cleans up after (cdecl: the next guest instruction is
+    `add esp, imm`; the lifter marks the line "/* caller cleans */") captures
+    below its arguments instead, right before the call line: the failure path
+    then pops only the return address and the caller's own add drops the
+    arguments. Capturing above them cleaned them twice and left esp N bytes
+    high (phobos665 ce2f1243 and vyanhursky d88cbeaf, MIT: Burnout 2's
+    sub_000E8C30, two failed calls, esp 32 high, esi popped from the wrong
+    slot). The same under-rewind argument covers the rare stdcall call
+    followed by a frame release: it leaves the arguments, which shows.
     """
     import re
-    saves = tuple(
-        "PUSH32(esp, %s)" % reg
-        for reg in ("ebx", "esi", "edi", "ebp")
-        if 0 < sum("PUSH32(esp, %s)" % reg in line for line in lines)
-        <= sum("POP32(esp, %s)" % reg in line for line in lines)
-    )
+    save_lines = set()
+    for reg in ("ebx", "esi", "edi", "ebp"):
+        push = "PUSH32(esp, %s)" % reg
+        pushes = sum(push in line for line in lines)
+        pops = sum("POP32(esp, %s)" % reg in line for line in lines)
+        if not pushes or not pops:
+            continue
+        at = [i for i, line in enumerate(lines) if line.strip().startswith(push)]
+        save_lines.update(at if pops >= pushes else at[:1])
     result = []
     # Find indices of all ICALL_SAFE lines
     icall_indices = []
@@ -475,7 +499,7 @@ def _fixup_icall_esp_save(lines):
                 break
             # A saved callee-saved register belongs to this function's frame,
             # not to the call's arguments; the run ends here.
-            if any(stripped.startswith(save) for save in saves):
+            if j in save_lines:
                 break
             # Check if this is a PUSH32 line (arg push)
             if stripped.startswith('PUSH32(esp,'):
@@ -497,7 +521,10 @@ def _fixup_icall_esp_save(lines):
             j -= 1
             continue
 
-        insert_before.add(first_push_idx)
+        if "/* caller cleans */" in lines[icall_idx]:
+            insert_before.add(icall_idx)
+        else:
+            insert_before.add(first_push_idx)
 
     # Build result with saves inserted
     for i, line in enumerate(lines):
@@ -1038,6 +1065,111 @@ def load_label_db(labels_json_path):
             label_db[int(lbl["address"], 16)] = lbl["name"]
     return label_db
 
+
+_BACK_EDGE_GOTO_RE = re.compile(r"goto loc_([0-9A-Fa-f]{8});")
+
+# A poll loop's body: reads and register arithmetic only. The destination
+# of every mnemonic here except test and cmp is written.
+_POLL_READS_ONLY = frozenset({"test", "cmp"})
+_POLL_OK = frozenset({
+    "mov", "movzx", "movsx", "test", "cmp", "and", "or", "xor", "add", "sub",
+    "inc", "dec", "neg", "not", "shl", "shr", "sar", "lea", "nop", "pause",
+})
+_FULL_REG = {}
+for _full, _parts in (("eax", "ax al ah"), ("ecx", "cx cl ch"),
+                      ("edx", "dx dl dh"), ("ebx", "bx bl bh"),
+                      ("esi", "si sil"), ("edi", "di dil"),
+                      ("ebp", "bp bpl"), ("esp", "sp spl")):
+    _FULL_REG[_full] = _full
+    for _p in _parts.split():
+        _FULL_REG[_p] = _full
+
+
+def _poll_address(bb):
+    """The C expression for the address a poll loop reads, or None.
+
+    A poll loop is one block that jumps back to its own start and only
+    reads memory, does register arithmetic and compares: no store, no call,
+    no lock, no segment override, and the registers that form the address it
+    reads are not written inside it. Under RECOMP_DEBUG=cpu=one the runtime
+    asks whether that address is a device register the model answers slowly
+    (RECOMP_POLL_EDGE). From rtaranu/xboxrecomp 8cd1aa24 (MIT; NOTICE)."""
+    insns = bb.instructions
+    if (len(insns) < 2 or not insns[-1].is_cond_jump
+            or insns[-1].jump_target != bb.start):
+        return None
+    if insns[-1].mnemonic in LOOP_JUMPS or insns[-1].mnemonic in ("jcxz", "jecxz"):
+        return None
+    first = None
+    written = set()
+    for insn in insns[:-1]:
+        if insn.mnemonic not in _POLL_OK or insn.locked:
+            return None
+        for k, op in enumerate(insn.operands):
+            if op.type != "mem":
+                continue
+            if op.mem_seg:
+                return None
+            if k == 0 and insn.mnemonic not in _POLL_READS_ONLY:
+                return None                     # a store
+            if insn.mnemonic != "lea" and first is None:
+                first = op
+        written.update(_FULL_REG.get(r, r) for r in insn.regs_written)
+    if first is None:
+        return None
+    if first.mem_base and _FULL_REG.get(first.mem_base) is None:
+        return None
+    if first.mem_index and _FULL_REG.get(first.mem_index) is None:
+        return None
+    if ({first.mem_base, first.mem_index} - {None}) & written:
+        return None
+    parts = []
+    if first.mem_base:
+        parts.append(first.mem_base)
+    if first.mem_index:
+        parts.append("%s * %du" % (first.mem_index, first.mem_scale))
+    disp = first.mem_disp & 0xFFFFFFFF
+    if disp or not parts:
+        parts.append("0x%Xu" % disp)
+    return "(uint32_t)(%s)" % " + ".join(parts)
+
+
+def _mark_back_edges(bb, stmts, poll_edges=False):
+    """The block's statements with every jump back to the block's start or
+    earlier -- a loop's back edge -- calling RECOMP_BACK_EDGE first
+    (--back-edge-yield), the one guest CPU's quantum check
+    (templates/runtime/recomp_types.h, RECOMP_DEBUG=cpu=one): a thread that
+    has run its quantum with another ready, or one a higher thread or a
+    device line waits for, hands over there, as the console's clock
+    interrupt preempted it; otherwise it is one load and a branch not taken.
+    Blocks have one entry, so a target at or before the block's start is the
+    only backward target a jump at its end can have. A lowered spin wait's
+    edge is left alone: RECOMP_SPIN_WAIT is a safe point already.
+    From rtaranu/xboxrecomp (MIT; NOTICE)."""
+    va = bb.instructions[-1].address if bb.instructions else bb.start
+    poll = _poll_address(bb) if poll_edges else None
+
+    def mark(m):
+        target = int(m.group(1), 16)
+        if target > bb.start:
+            return m.group(0)
+        if poll and target == bb.start:
+            return "{ RECOMP_POLL_EDGE(0x%08Xu, %s); goto loc_%08X; }" % (
+                va, poll, target)
+        return "{ RECOMP_BACK_EDGE(0x%08Xu); goto loc_%08X; }" % (va, target)
+
+    out = None
+    for i, stmt in enumerate(stmts):
+        if "goto loc_" not in stmt or "RECOMP_SPIN_WAIT" in stmt:
+            continue
+        new = _BACK_EDGE_GOTO_RE.sub(mark, stmt)
+        if new != stmt:
+            if out is None:
+                out = list(stmts)
+            out[i] = new
+    return stmts if out is None else out
+
+
 class FunctionTranslator:
     """Translates individual x86 functions to C source code."""
 
@@ -1067,6 +1199,12 @@ class FunctionTranslator:
         self.xbe_data = xbe_data
         self.func_db = func_db
         self.icall_sites = dict(icall_sites or {})
+        # C++ try-block registrations and _JumpToContinuation sites, scanned
+        # once per run (cxx_eh.py); the current function's catch
+        # continuations, which must stay reachable blocks.
+        self._cxx_eh = None
+        self._eh_prologs = frozenset()
+        self._eh_leaders_now = set()
         self.label_db = label_db or {}
         self.classification_db = classification_db or {}
         self.abi_db = abi_db or {}
@@ -1075,6 +1213,9 @@ class FunctionTranslator:
         # --api-fast: start va -> tools.xdk.api_fast.Hook (a native handler
         # tried first, nv2a_pb_api.h).
         self.api_fast = {}
+        # --host-overrides: start va -> tools.xdk.host_overrides.Override (a
+        # library function, by name, whose body starts with a host handler).
+        self.host_overrides = {}
         self.disasm = Disassembler()
         self.lifter = Lifter(func_db=func_db, label_db=label_db, abi_db=abi_db,
                              xbe_data=xbe_data, seh_prolog=seh_prolog,
@@ -1093,11 +1234,23 @@ class FunctionTranslator:
         # --spin-waits: a spin_waits.SpinWaitReport, or None (the matcher
         # does not run and the output is unchanged).
         self.spin_waits = None
+        # --back-edge-yield: every loop back edge calls RECOMP_BACK_EDGE,
+        # the one guest CPU's safe point (_mark_back_edges). Off: edges stay
+        # bare and the output is unchanged.
+        self.back_edge_yield = False
+        # --poll-edges (implies --back-edge-yield): a poll loop's back edge
+        # calls RECOMP_POLL_EDGE with the address it reads (_poll_address).
+        self.poll_edges = False
         # Register locals: the guest registers live in each function's own C
         # locals and meet the globals only where something else could look
         # (_localize_registers). On from the command line unless
         # --no-reg-locals; off here, where they are the globals as before.
         self.reg_locals = False
+        # --split-functions: functions over this many lines of C become
+        # chunks (function_split.py, upstream #392); 0 leaves every function
+        # whole.
+        self.split_lines = 0
+        self.split_report = collections.Counter()
         # --plain-mem: plain guest accesses in the title's own code
         # (PLAIN_MEM_DECL above). Off unless the command line asks.
         self.plain_mem = False
@@ -1610,6 +1763,8 @@ class FunctionTranslator:
 
         Run after discover_cfg_ownership, which settles translated bounds.
         """
+        self._flag_plan = None
+        self._extend_over_trailing_tables()
         sites = []
         for start, info in self.func_db.items():
             if start in self.owned_function_starts:
@@ -1688,6 +1843,104 @@ class FunctionTranslator:
             self.jump_table_entry_starts.add(target)
 
         return self.jump_table_entry_starts
+
+    def _extend_over_trailing_tables(self):
+        """Extend a function cut at its own inline jump tables.
+
+        Upstream 85d4f30d5 (NoRain211) and #347 0c1b22642 (WNBDEV), MIT.
+
+        Hand-written CRT routines (MSVC's memcpy) interleave dword tables with
+        the arms they index, tables first. The function list ends such a
+        function where decoding meets its first table, leaving the arms in an
+        unowned gap. The arms branch back into the body, so they cannot run as
+        functions of their own. Recover the CFG through the gap, up to the next
+        function start, and keep it when every path stays inside it.
+
+        A tail_jump_alias entry is a second entry into another body, so it
+        does not bound the gap.
+
+        A compiled switch is laid out the other way: the arms follow the
+        dispatch, a ret often ends the listed function before them, and the
+        table comes last, dword-aligned with filler (mov edi, edi). The
+        function list can take that filler for a weak entry of its own, which
+        ends the gap just short of the table. A weak entry less than four
+        bytes before one of the function's tables is the table's padding, so
+        it does not bound the gap either (Alter Echo froze loading a save:
+        an arm that branched back to the shared epilogue had no body).
+        """
+        bounds = sorted(
+            addr for addr, info in self.func_db.items()
+            if info.get("detection_method") != "tail_jump_alias")
+        for start in bounds:
+            if (start in self.owned_function_starts
+                    or start in self._recovered_cfg):
+                continue
+            extent = self._trailing_table_extent(start, bounds)
+            if extent is None:
+                continue
+            instructions, jump_tables = extent
+            info = self.func_db[start]
+            end = info.get("end", start)
+            new_end = max(insn.end_address for insn in instructions)
+            info["end"] = new_end
+            info["size"] = new_end - start
+            info["num_instructions"] = len(instructions)
+            self._recovered_cfg[start] = {
+                "end": new_end,
+                "instructions": instructions,
+                "jump_tables": jump_tables,
+            }
+            print(f"Extended 0x{start:08X} from 0x{end:08X} to "
+                  f"0x{new_end:08X} over its inline jump tables",
+                  file=sys.stderr)
+
+    def _trailing_table_extent(self, start, bounds):
+        """Return the CFG through start's trailing tables and arms, or None.
+
+        bounds lists the sorted non-alias starts that limit the gap.
+        """
+        end = self.func_db[start].get("end", start)
+        following = bisect.bisect_right(bounds, start)
+        if following >= len(bounds) or bounds[following] <= end:
+            return None
+        raw_bytes = self._read_func_bytes(start, end)
+        if not raw_bytes:
+            return None
+        tables = [
+            insn.operands[0].mem_disp
+            for insn in self.disasm.disassemble_function(raw_bytes, start, end)
+            if insn.mnemonic == "jmp" and insn.jump_target is None
+            and insn.operands and insn.operands[0].type == "mem"
+            and insn.operands[0].mem_index
+            and not insn.operands[0].mem_base
+        ]
+        if not tables:
+            return None
+        # Step over weak entries that are only a table's alignment filler.
+        while (following < len(bounds)
+               and any(0 <= table - bounds[following] < 4 for table in tables)
+               and not self._is_strong_entry(
+                   self.func_db[bounds[following]], bounds[following])):
+            following += 1
+        if following >= len(bounds):
+            return None
+        upper = bounds[following]
+        # The arms and tables never run into the next section.
+        for sec in _config._SECTIONS:
+            if sec.va <= start < sec.va + sec.va_size:
+                if sec.is_code:
+                    upper = min(upper, sec.va + sec.va_size)
+                break
+        if not any(start <= table < upper for table in tables):
+            return None
+        recovered = self._recover_cfg(start, upper, set(), set())
+        if recovered is None or not recovered[1]:
+            return None
+        instructions, jump_tables, _ = recovered
+        new_end = max(insn.end_address for insn in instructions)
+        if new_end <= end or not self._arm_is_whole(start, instructions):
+            return None
+        return instructions, jump_tables
 
     def _arm_is_whole(self, target, instructions):
         """Return whether a recovered arm can run as a function of its own.
@@ -1906,6 +2159,8 @@ class FunctionTranslator:
                 if offset is None or offset + 4 > len(self.xbe_data):
                     break
                 target = struct.unpack_from('<I', self.xbe_data, offset)[0]
+                if target == 0 and guard:
+                    continue    # a hole in a sized table (upstream #397)
                 if not (lower <= target < upper):
                     break
                 targets.append(target)
@@ -1998,7 +2253,7 @@ class FunctionTranslator:
                 cc = "b"
             if (cc in FunctionTranslator._CARRY_CC
                     and (last_setter in CF_TRACKED
-                         or last_setter in ("inc", "dec")
+                         or last_setter in ("inc", "dec", "rol", "ror")
                          or last_setter in BT_MODIFY
                          or last_setter == "rep-compare")):
                 return True
@@ -2378,6 +2633,7 @@ class FunctionTranslator:
             "cmpsb": {"esi", "edi"}, "cmpsw": {"esi", "edi"},
             "loop": {"ecx"}, "loope": {"ecx"}, "loopne": {"ecx"},
             "leave": {"esp", "ebp"}, "popad": set(full_registers),
+            "popal": set(full_registers), "pushal": {"esp"}, "pushad": {"esp"},
             "xlat": {"eax"}, "xlatb": {"eax"},
         }
 
@@ -2793,6 +3049,33 @@ class FunctionTranslator:
                 census.setdefault(table_va, [])
         return census
 
+    def _cxx_eh_tables(self):
+        """C++ try-block registrations and _JumpToContinuation sites, scanned
+        once per run (see cxx_eh.py)."""
+        if self._cxx_eh is None:
+            if self.xbe_data:
+                self._cxx_eh = cxx_eh.scan(self.xbe_data)
+                self._eh_prologs = cxx_eh.eh_prologs(self.xbe_data)
+            else:
+                self._cxx_eh = ({}, set())
+        return self._cxx_eh
+
+    def _eh_leaders(self, instructions, start, end):
+        """Arm the lifter for this function's try blocks and return the catch
+        continuations inside it, which need labels and must stay reachable:
+        nothing in the function jumps to them -- the catch funclet's return
+        value does (MarkPremier 3f45f572/6e9ab402, MIT)."""
+        frames, continue_sites = self._cxx_eh_tables()
+        sites = (cxx_eh.function_sites(instructions, frames, start, end,
+                                       entries=self.func_db,
+                                       prologs=self._eh_prologs)
+                 if frames else {})
+        self.lifter.eh_anchor_sites = sites
+        self.lifter.eh_continue_sites = continue_sites
+        self._eh_leaders_now = {c for conts in sites.values() for c in conts
+                                if start <= c < end}
+        return self._eh_leaders_now
+
     def _control_flow_census(self, instructions, start, end, coalesced=False,
                              jump_table_targets=None):
         """Build the shared census of computed CFG edges and entry leaders."""
@@ -2822,6 +3105,7 @@ class FunctionTranslator:
 
         switch_leaders = set(computed_entries)
         switch_leaders.update(debug_slide_bypasses.values())
+        switch_leaders.update(self._eh_leaders(instructions, start, end))
         if coalesced:
             instruction_starts = {insn.address for insn in instructions}
             switch_leaders.update(
@@ -2930,7 +3214,7 @@ class FunctionTranslator:
             # reach them by a goto the CFG could not prove (_lift_jmp).
             by_start = {block.start: block for block in blocks}
             reachable = set()
-            pending = [start, *imm_refs]
+            pending = [start, *imm_refs, *self._eh_leaders_now]
             while pending:
                 address = pending.pop()
                 if address in reachable or address not in by_start:
@@ -2973,6 +3257,20 @@ class FunctionTranslator:
         instructions = [insn for block in blocks for insn in block.instructions]
         return instructions, blocks
 
+    def _split(self, code):
+        """Apply --split-functions to one translated function and count it."""
+        if not code or not self.split_lines:
+            return code
+        code, outcome = split_function(code, self.split_lines)
+        kind, *rest = outcome.split(":")
+        if kind == "split":
+            self.split_report["split"] += 1
+            self.split_report["chunks"] += int(rest[0])
+            self.split_report["cross_jumps"] += int(rest[1])
+        elif kind == "whole":
+            self.split_report[f"whole ({rest[0]})"] += 1
+        return code
+
     def translate_function(self, func_addr, func_info):
         """
         Translate a single function to C code.
@@ -2989,6 +3287,17 @@ class FunctionTranslator:
         name = _func_ident(start, func_info.get("name", f"sub_{start:08X}"))
         size = end - start
         instructions, blocks = self.decode_function(start, end)
+        # A call followed directly by `add esp, imm` is one the caller cleans
+        # up after (cdecl); see _fixup_icall_esp_save. Read from the guest
+        # instructions, so a flag snapshot in the generated add cannot hide it.
+        self.lifter.caller_cleanup_sites = {
+            call.address
+            for call, following in zip(instructions, instructions[1:])
+            if call.is_call and call.end_address == following.address
+            and following.mnemonic == "add" and len(following.operands) == 2
+            and following.operands[0].type == "reg"
+            and following.operands[0].reg == "esp"
+            and following.operands[1].type == "imm"}
         if not blocks:
             return None
 
@@ -3020,6 +3329,15 @@ class FunctionTranslator:
         # Ensure ebp tracked if function uses 'leave' (implicit ebp)
         if any(insn.mnemonic == "leave" for insn in instructions):
             used_regs.add("ebp")
+
+        # A catch-continuation landing reloads ebp from g_ebp (cxx_eh.py).
+        if self.lifter.eh_anchor_sites:
+            used_regs.add("ebp")
+
+        # pushad/popad read or restore every register (upstream 1ba591e8).
+        if any(insn.mnemonic in ("pushal", "pushad", "popal", "popad")
+               for insn in instructions):
+            used_regs.update(("ebx", "esi", "edi", "ebp"))
 
         # Guest control leaves the bottom of this function when its last
         # instruction neither returns, jumps, nor traps. A function the lifter
@@ -3142,6 +3460,15 @@ class FunctionTranslator:
             at = next(i for i, l in enumerate(lines) if l == f"{ret_type} {name}({param_str})")
             lines.insert(at, hook.c_decl())
             lines.append(hook.c_line())
+
+        # --host-overrides (xdk/host_overrides.toml): a library function,
+        # named by the matchers, whose work host code does. The handler pops
+        # the frame and returns 1 when it took the call, else the body runs.
+        override = self.host_overrides.get(start)
+        if override is not None and ret_type == "void":
+            at = next(i for i, l in enumerate(lines) if l == f"{ret_type} {name}({param_str})")
+            lines.insert(at, override.c_decl())
+            lines.append(override.c_line())
 
         # Optional entry trace. Bring-up is mostly "which of these ten init
         # calls does it not come back from", and answering that by overriding
@@ -3320,14 +3647,15 @@ class FunctionTranslator:
         if has_fpu:
             lines.extend(FP_STACK_MACROS)
 
-        # For fpo_leaf functions that use ebp: initialize from g_seh_ebp.
-        # In x86, these functions inherit EBP from their caller (typically
-        # via a tail jump that shares the caller's frame). In our C translation,
-        # ebp is a local variable that would start uninitialized, causing
-        # crashes when the function reads MEM32(ebp + offset). The g_seh_ebp
-        # global bridges ebp across function boundaries.
-        if frame_type == "fpo_leaf" and "ebp" in used_regs and not has_prologue:
-            lines.append(f"    ebp = g_seh_ebp; /* fpo_leaf: inherit caller's frame */")
+        # fpo_leaf functions used to take ebp from g_seh_ebp here, overriding
+        # the `ebp = g_ebp` above. g_seh_ebp is written only by tail jumps and
+        # the SEH helpers, so an fpo_leaf entered by a plain call inherited
+        # whatever the last tail jump anywhere had left (Heromachine 76029039,
+        # MIT: Burnout's CRT math-error tail sub_000641AB stored [ebp-0xa2] at
+        # Xbox VA 0xFFFFFF65 on its Windows build). Every tail jump of a
+        # function that uses ebp publishes g_ebp as well (lifter _tail_pub; a
+        # tail jump puts ebp in used_regs), and a call leaves g_ebp as it
+        # found it (_narrow_ebp_publishes), so g_ebp is right both ways in.
 
         lines.append(f"")
 
@@ -3564,6 +3892,8 @@ class FunctionTranslator:
             # statements as lifted.
             stmts, n_mmio = lower_mmio_stmts(stmts)
             self.mmio_lowered += n_mmio
+            if self.back_edge_yield or self.poll_edges:
+                stmts = _mark_back_edges(bb, stmts, self.poll_edges)
             first = len(lines)
             for stmt in stmts:
                 lines.append(f"    {stmt}")
@@ -3683,7 +4013,7 @@ class FunctionTranslator:
             lines.extend(_PLAIN_MEM_GAME)
         lines.append(f"")
 
-        return "\n".join(lines)
+        return self._split("\n".join(lines))
 
     def _find_used_registers(self, instructions):
         """Find which 32-bit registers are referenced by any instruction."""
@@ -3730,8 +4060,11 @@ class BatchTranslator:
                  coalesce_json_paths=None, protected_function_starts=None,
                  icall_sites_json_path=None, spin_waits=None, patches=None,
                  mem_order=None, reg_locals=False, plain_mem=False,
-                 join_flags=False):
-        """spin_waits: a spin_waits.SpinWaitConfig (--spin-waits), or None.
+                 join_flags=False, back_edge_yield=False, poll_edges=False,
+                 split_functions=0):
+        """split_functions: functions over this many lines of C are emitted as
+        chunks (--split-functions; 0, the default, leaves them whole).
+        spin_waits: a spin_waits.SpinWaitConfig (--spin-waits), or None.
         patches: a patches.PatchConfig (--patches), or None.
         mem_order: a mem_order.MemOrderConfig (--mem-order), or None."""
         self.xbe_path = xbe_path
@@ -3809,6 +4142,9 @@ class BatchTranslator:
         self.translator.reg_locals = bool(reg_locals)
         self.translator.plain_mem = bool(plain_mem)
         self.translator.join_flags = bool(join_flags)
+        self.translator.split_lines = int(split_functions or 0)
+        self.translator.back_edge_yield = bool(back_edge_yield or poll_edges)
+        self.translator.poll_edges = bool(poll_edges)
         self.translator.protected_function_starts = set(
             protected_function_starts or ())
         for explicit_helper in (seh_prolog, seh_epilog):
@@ -3976,6 +4312,7 @@ class BatchTranslator:
 
         stats["output_file"] = output_file
         stats["output_size"] = len(output_text)
+        stats["function_split"] = dict(getattr(self.translator, "split_report", {}))
 
         return stats
 
@@ -4355,6 +4692,7 @@ class BatchTranslator:
         stats["files"] = generated_files
         stats["num_chunks"] = len(chunks)
         stats["chunk_size"] = chunk_size
+        stats["function_split"] = dict(getattr(self.translator, "split_report", {}))
         return stats
 
     def _write_dispatch_table(self, translations, output_path, header_name):

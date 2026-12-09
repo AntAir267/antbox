@@ -410,6 +410,13 @@ def scan_table(img: Image, sf: T.SigFile, res: Result) -> Tuple[Dict[str, int], 
         sig = sf.symbols.get(d.in_) or sf.anchors.get(d.in_)
         if sig is not None and d.in_ in found:
             va = img.operand(found[d.in_], sig.len, d.insn, d.imm) or 0
+            # deref: data behind a table; the operand is where the walk
+            # starts, not the answer (it used to be returned as is, so
+            # XPP_GamepadType named the table, not the record behind it).
+            for off in d.deref:
+                if not va:
+                    break
+                va = img.u32_at(va + off) or 0
         if not va and d.xtlid:
             for i, e in img.exports():
                 if i == d.xtlid:

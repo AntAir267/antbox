@@ -5,8 +5,12 @@
     https://www.gnu.org/licenses/old-licenses/lgpl-2.1.txt
 
 It applies to the files listed under "LGPL-2.1-or-later" in the top-level
-NOTICE: the MCPX APU sources in `src/apu/` and `src/nv2a/nv2a_regs.h`,
-`nv2a_core.c` and `nv2a_state.h`, taken from xemu. They remain the copyright of
+NOTICE: the MCPX APU sources taken from xemu (`src/apu/apu_core.c`,
+`apu_dsp.c`, `apu_regs.h`, `apu_state.h`, `apu_debug.h`, `fpconv.h`, `apu.h`,
+and this project's `apu_shim.h`, released under the same licence) and
+`src/nv2a/nv2a_regs.h`, `nv2a_core.c` and `nv2a_state.h`. The voice
+processor (`src/apu/apu_voice.c`, `apu_voice.h`) is this project's own, MIT;
+xemu's `apu_vp.c` is no longer here. They remain the copyright of
 espes, Jannik Vogel and Matt Borgerson.
 
 Shipping the verbatim text alongside those files is an LGPL requirement, not

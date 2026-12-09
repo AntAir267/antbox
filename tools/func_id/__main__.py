@@ -6,6 +6,8 @@ Usage:
     py -3 -m tools.func_id path/to/default.xbe --functions path/to/functions.json -v
     py -3 -m tools.func_id default.xbe --xdk-sigs          (seed with XDK names, xdk_seeds.py)
     py -3 -m tools.func_id default.xbe --xdk-names xdk.json
+    py -3 -m tools.func_id default.xbe --rw-sigs            (seed with RenderWare names, tools/rw)
+    py -3 -m tools.func_id default.xbe --rw-names rw.json   (a saved tools.rw scan --json)
 """
 
 import argparse
@@ -65,6 +67,16 @@ def main(argv=None):
              "byte matches and .XTLID)"
     )
 
+    parser.add_argument(
+        "--rw-sigs", action="store_true",
+        help="Seed with the RenderWare names the RW catalogue finds (tools/rw scan; "
+             "category rw_named), at --xdk-min-confidence or better"
+    )
+    parser.add_argument(
+        "--rw-names", metavar="JSON",
+        help="Seed with a saved tools.rw scan --json instead"
+    )
+
     args = parser.parse_args(argv)
 
     try:
@@ -81,6 +93,17 @@ def main(argv=None):
         elif args.xdk_sigs:
             with open(args.xbe_path, "rb") as f:
                 xdk_names = xdk_seeds.run_matcher(f.read(), args.xdk_build, floor)
+
+        rw_names = None
+        if args.rw_names:
+            rw_names = xdk_seeds.load(args.rw_names, floor)
+        elif args.rw_sigs:
+            rw_names = xdk_seeds.run_rw(args.xbe_path, floor)
+        if rw_names:
+            # XDK names win where both name an address
+            merged = dict(rw_names)
+            merged.update(xdk_names or {})
+            xdk_names = merged
 
         summary = run(
             xbe_path=args.xbe_path,

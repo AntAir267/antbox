@@ -1,7 +1,7 @@
 /* apu_bus_replay <recording> : a title's mix loop, recorded with
  * RECOMP_MIX_TRACE_REC while the mixer was off, summed again three ways:
  *
- *   A  the loop of apu_vp.c as written (common.h)
+ *   A  the voice processor's plain loop as written (common.h)
  *   B  the host mixer on with the neutral configuration (apu_bus.c)
  *
  * and compared: A's mixbins with the ones the game itself produced (the

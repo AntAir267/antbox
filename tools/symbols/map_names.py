@@ -114,9 +114,9 @@ def check_entry(entry, xbe):
     A MAP and an XBE sitting in the same drop are not necessarily the same
     build. Resolving the MAP's entry point and comparing it to the one in the
     XBE header is a cheap identity check: it agrees for a matched pair and
-    diverges immediately for a mismatched one. Xyanide (2003-05-07) ships a MAP
-    from 17:42 next to an XBE built 14 hours later, and without this it
-    silently yields 20,642 wrong names at 10% recall.
+    diverges immediately for a mismatched one. One title seen ships a MAP from
+    hours before its XBE, and without this it silently yields 20,642 wrong
+    names at 10% recall.
     """
     if entry is None:
         print("note: no entry point in MAP; cannot verify it matches the XBE.")

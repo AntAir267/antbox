@@ -20,8 +20,11 @@ set(KERNEL_SOURCES
     memscan.c
     guest_memscan.c
     kernel_hal.c
+    kernel_sched.c
+    kernel_cpu.c
     kernel_prof.c
     kernel_pacing.c
+    nv2a_ptimer.c
     kernel_pause.c
     present_cadence.c
     power_auto.c
@@ -52,6 +55,7 @@ set(KERNEL_SOURCES
     nv2a_pb_writers.c
     nv2a_pb_api.c
     xbox_api_d3d.c
+    xapi_fiber.c
     nv2a_pb_exec.c
     nv2a_backend_common.c
     nv2a_texrep.c

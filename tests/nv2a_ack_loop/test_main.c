@@ -130,6 +130,8 @@ static int case_tick(void)
     uint32_t t, prev, first, k;
 
     recomp_env_set(RENV_PB_EXEC, "1");
+    /* Three separate 40 ms draws: draw merging would hand the backend one. */
+    recomp_env_set(RENV_DRAW_MERGE, "0");
     if (!boot())
         return 2;
     nv2a_pb_exec_method(0, 0x0100, 0);   /* the executor's first-call setup */

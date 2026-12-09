@@ -399,10 +399,21 @@ static int make_device(void)
         f2.features.depthClamp = VK_TRUE;
         f2.features.shaderClipDistance = VK_TRUE;
         s_core.depth_clamp = 1;
+        /* And SET_ZMIN_MAX_CONTROL's CULL_NEAR_FAR, a whole primitive
+         * outside the range dropped: two cull distances. */
+        if (have2.features.shaderCullDistance) {
+            f2.features.shaderCullDistance = VK_TRUE;
+            s_core.cull_distance = 1;
+        }
     } else {
         fprintf(stderr, "[vulkan] %s: no depthClamp or shaderClipDistance; depth clips"
                 " at the near and far planes\n", s_core.name);
     }
+    /* SET_FRONT/BACK_POLYGON_MODE drawn by facing (VkPolygonMode LINE and
+     * POINT); without it such draws are filled unless nothing is culled
+     * and both faces take one mode (nv2a_prim_to_outline). */
+    f2.features.fillModeNonSolid = have2.features.fillModeNonSolid;
+    s_core.fill_non_solid = have2.features.fillModeNonSolid != 0;
     s_core.max_aniso = have2.features.samplerAnisotropy
                      ? s_core.props.limits.maxSamplerAnisotropy : 0.0f;
     if (!have12.hostQueryReset)

@@ -570,10 +570,13 @@ static void commit(guard_entry *e)
 #endif
     t_flush = now_ms() - t0;
     fault(XBOX_SAVE_FAULT_BEFORE_REPLACE);
-    if (!h_exists(e->shadow)) {
+    if (e->deleted || !h_exists(e->shadow)) {
         /* The title removed it through its handle (delete on close), or
-         * renamed it away. */
+         * renamed it away. Deleted is enough on its own: on POSIX the
+         * shadow goes when the title's handle is released, which can come
+         * after this commit runs. */
         if (e->deleted) {
+            h_unlink(e->shadow);
             h_unlink(e->real);
             pend_done(e->real);
             fprintf(stderr, LOGP LEAF_FMT ": deleted by the title\n", leaf(e->real));
@@ -807,6 +810,19 @@ void xbox_saveguard_deleted(HANDLE h)
     e = entry_of_handle(h, NULL);
     if (e)
         e->deleted = 1;
+    UNLOCK();
+}
+
+void xbox_saveguard_undeleted(HANDLE h)
+{
+    guard_entry *e;
+
+    if (!s_ready)
+        return;
+    LOCK();
+    e = entry_of_handle(h, NULL);
+    if (e)
+        e->deleted = 0;
     UNLOCK();
 }
 

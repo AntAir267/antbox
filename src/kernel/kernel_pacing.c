@@ -660,8 +660,17 @@ void xbox_IdleSplitTake(uint64_t *gwait_ns, uint64_t *grun_ns, uint32_t *va)
 void xbox_SpinWait(uint32_t va)
 {
     SpinSite *site;
-    int sample, woke = 0, immediate = 0;
+    int sample, woke = 0, immediate = 0, gave;
     uint64_t c0 = 0, now;
+
+    /* cpu=one (kernel_cpu.c): a lowered loop's pass is the owner's safe
+     * point, as a loop back edge is: a switch that is due happens here, and
+     * a posted routine or DPC runs. */
+    if (g_xbox_guest_cpu_preempt) {
+        xbox_CpuPreempt(va);
+        if (!(g_xbox_spin_sleep | g_xbox_irq_pending | g_xbox_pb_armed))
+            return;
+    }
 
     /* First the executor, if it sleeps waiting for work (pb_wake): a
      * KickOff spinning on its flush, or any lowered loop with PUT moved, is
@@ -712,6 +721,7 @@ void xbox_SpinWait(uint32_t va)
     pacing_once();
     g_xbox_spin_wait_va = va;
     __atomic_add_fetch(&g_xbox_spin_waiters, 1, __ATOMIC_RELAXED);
+    gave = xbox_GuestHostCallEnter();   /* cpu=one: not while it sleeps */
     EnterCriticalSection(&s_lock);
     if (s_gen != t_seen_gen) {
         immediate = 1;
@@ -721,6 +731,7 @@ void xbox_SpinWait(uint32_t va)
     }
     t_seen_gen = s_gen;
     LeaveCriticalSection(&s_lock);
+    xbox_GuestHostCallLeave(gave);
     __atomic_sub_fetch(&g_xbox_spin_waiters, 1, __ATOMIC_RELAXED);
 
     if (immediate)

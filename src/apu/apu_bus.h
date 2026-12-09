@@ -241,12 +241,12 @@ typedef struct {
     float crossfade_s;
 } apu_bus_audition_info;
 void apu_bus_audition_get(apu_bus_audition_info *info);
-/* Frame thread (apu_vp.c): 1 while a clip loops: the live voices are not
+/* Frame thread (apu_voice.c): 1 while a clip loops: the live voices are not
  * mixed; then the clip's frame into the mixbins. */
 int  apu_bus_audition_playing(void);
 void apu_bus_audition_mix(struct apu_bus_rt *rt, float (*mixbins)[APU_BUS_FRAME]);
 
-/* ── the mix (apu_vp.c / apu_dsp.c; frame thread) ── */
+/* ── the mix (apu_voice.c / apu_dsp.c; frame thread) ── */
 struct apu_bus_rt;
 /* Start of a VP frame: the runtime state to mix with, NULL when off. */
 struct apu_bus_rt *apu_bus_frame_begin(int channels, const int8_t spk_map[APU_BUS_BINS]);

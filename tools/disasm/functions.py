@@ -121,6 +121,15 @@ class FunctionDetector:
         # The starts it added, for reporting.
         self.harvested: Set[int] = set()
 
+        # --harvest-imm-ptrs: the same rule for a code address that is an
+        # instruction's immediate (`push imm32`, `mov r32, imm32`, `mov r/m32,
+        # imm32`) rather than a data word (_pass_harvest_code_ptrs). Off by
+        # default until measured.
+        self.harvest_imm_ptrs = False
+        # The starts only an immediate gave, for reporting (also in harvested).
+        self.imm_harvested: Set[int] = set()
+        self._imm_ptr_sites: Optional[List[Tuple[int, int]]] = None
+
     def detect_all(self, sections: Optional[List[SectionInfo]] = None) -> int:
         """
         Run all detection passes and build the function database.
@@ -976,6 +985,36 @@ class FunctionDetector:
                 and raw[i] == 0xC7 and (raw[i + 1] >> 6) != 3
                 and (raw[i + 1] >> 3) & 7 == 0)
 
+    @staticmethod
+    def _imm32_ptr_form(insn) -> bool:
+        """`push imm32` (68), `mov r32, imm32` (B8+r) or `mov r/m32, imm32`
+        (C7 /0): the forms that move an address around as a value. Not an
+        operand-size prefix (a 16-bit immediate), and not the arithmetic and
+        compare forms, whose immediates are sizes, masks and IDs far more
+        often than code."""
+        raw = bytes.fromhex(insn.bytes_hex)
+        i = 0
+        while i < len(raw) and raw[i] in (0x26, 0x2E, 0x36, 0x3E, 0x64, 0x65):
+            i += 1                      # segment override
+        if i >= len(raw):
+            return False
+        op = raw[i]
+        if op == 0x68 or 0xB8 <= op <= 0xBF:
+            return True
+        return op == 0xC7 and i + 1 < len(raw) and (raw[i + 1] >> 3) & 7 == 0
+
+    def _imm_ptr_sites_list(self) -> List[Tuple[int, int]]:
+        """(instruction address, immediate) for every instruction of the
+        sweep in an _imm32_ptr_form whose immediate is an image address.
+        Collected once: the sweep's instructions do not change between
+        harvest rounds, only which of them a function covers."""
+        if self._imm_ptr_sites is None:
+            self._imm_ptr_sites = [
+                (insn.address, insn.imm_ref)
+                for insn in self.engine.instructions.values()
+                if insn.imm_ref is not None and self._imm32_ptr_form(insn)]
+        return self._imm_ptr_sites
+
     def _on_body_stream(self, start: int, target: int,
                         max_insns: int = 65536) -> bool:
         """Is target an instruction boundary of the straight decode from
@@ -1612,9 +1651,20 @@ class FunctionDetector:
             target gets. Where the sweep came out of phase there, the stream
             is realigned (decode_at), as for a call target.
 
+        With --harvest-imm-ptrs the values also include the immediates of
+        `push imm32`, `mov r32, imm32` and `mov r/m32, imm32` inside a built
+        function (_imm_ptr_sites), under the same gates plus one: an
+        immediate must not land inside an instruction the sweep decoded.
+        _pass_imm_ref_targets already takes immediates, but wants a ret
+        within 64 straight-line instructions; BLACK's 0x001D6EF0, a callback
+        pushed at 0x001EDF4A and packed after a `ret 10h`, reaches its first
+        ret at the 75th, and was missed ("Failed to resolve VA", job
+        20261207-182807-661). The function ending right in front is the
+        corroboration the short probe stood in for.
+
         Returns whether anything was added, so the caller can rebuild.
         """
-        if not self.harvest_code_ptrs:
+        if not (self.harvest_code_ptrs or self.harvest_imm_ptrs):
             return False
         code = [sec for sec in sections if not self._data_named(sec.name)]
         code_names = {sec.name for sec in code}
@@ -1640,7 +1690,7 @@ class FunctionDetector:
         # Every value that falls in code, from data sections and from the
         # gaps of code sections.
         values = set()
-        for sec in self.image.sections:
+        for sec in (self.image.sections if self.harvest_code_ptrs else ()):
             data = self.image.get_section_data(sec)
             if not data:
                 continue
@@ -1661,12 +1711,22 @@ class FunctionDetector:
                 if in_code(v):
                     values.add(v)
 
+        # Immediates of instructions inside a built function: code the
+        # detector has, not a decode of data or of a gap.
+        imm_only = set()
+        if self.harvest_imm_ptrs:
+            for site, v in self._imm_ptr_sites_list():
+                if v not in values and in_code(v) and not in_a_gap(site):
+                    imm_only.add(v)
+            values |= imm_only
+
         # Switch arms, from every table an indexed jmp names, measured or
         # not: an arm parked after its function's last ret looks exactly like
         # a packed callback, and BLACK's 0x0002B3B0 dispatches through a
         # six-entry table resync_jump_tables did not measure.
         arms = self._switch_arms() | self._loose_switch_arms()
         found = 0
+        n_imm = 0
         added = []     # (start, end) of what this round found
         for v in sorted(values):
             if (v in self._candidates or v in self.functions
@@ -1710,14 +1770,24 @@ class FunctionDetector:
             # [ecx]`.
             if self._skip_padding(v) != v:
                 continue
+            # An immediate is any constant at all; one that lands inside an
+            # instruction the sweep decoded is an integer, not a pointer
+            # (the guard _pass_imm_ref_targets applies too).
+            if v in imm_only and \
+                    self.engine.instruction_covering(v) is not None:
+                continue
             if not self.engine.probes_as_function_body(v):
                 continue
             if v not in self.engine.instructions \
                     and not self.engine.decode_at(v):
                 continue
-            self._add_candidate(v, config.CONFIDENCE_DATA_PTR, "code_ptr")
+            self._add_candidate(v, config.CONFIDENCE_DATA_PTR,
+                                "imm_ptr" if v in imm_only else "code_ptr")
             if v in self._candidates:
                 self.harvested.add(v)
+                if v in imm_only:
+                    self.imm_harvested.add(v)
+                    n_imm += 1
                 found += 1
                 # Its end, so a callback packed straight after it is found
                 # in this round rather than the next (the values go up).
@@ -1731,7 +1801,8 @@ class FunctionDetector:
                     added.append((v, end))
 
         if found:
-            print(f"  {found} function(s) harvested from code pointers in data")
+            print(f"  {found} function(s) harvested from code pointers in data"
+                  + (f" ({n_imm} of them immediates)" if n_imm else ""))
         return found > 0
 
     def _pass_cond_branch_orphans(self, bodies, starts) -> bool:

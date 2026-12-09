@@ -145,6 +145,8 @@ py -3 -m tools.func_id game_files/default.xbe -v
 | `--xdk-sigs` | Seed with the XDK names tools/xdk finds (hk21x tables + OOVPAs) before any other stage |
 | `--xdk-names JSON` | Seed with saved names (`tools.xdk.match --json`, or a `{"0xVA": "name"}` map) |
 | `--xdk-min-confidence` | `high` (default), `medium` or `low`: the weakest match taken as a seed |
+| `--rw-sigs` | Seed with the RenderWare names the RW catalogue finds (`tools/rw`, category `rw_named`) |
+| `--rw-names JSON` | Seed with a saved `tools.rw scan --json` instead |
 
 **Classification strategies:**
 
@@ -166,6 +168,25 @@ py -3 -m tools.func_id game_files/default.xbe -v
 0x001DD910  RW      RwCameraBeginUpdate
 0x0034D530  RW      renderware_main_render (79KB!)
 ```
+
+**RenderWare catalogue (`tools/rw`, tables in `rw/`).** Every new game is checked against it:
+
+```bash
+py -3 -m tools.xbe_parser game_files/default.xbe        # "RenderWare 3.6.0.3, release libraries [verified]"
+py -3 -m tools.rw scan game_files/default.xbe --json work/rw.json --tsv work/rw_names.tsv
+py -3 -m tools.func_id game_files/default.xbe --rw-names work/rw.json -v
+```
+
+The XBE report reads the exact RW version (rwLIBRARYCURRENTVERSION as the
+library pushes and compares it) and whether the RW libraries are debug or
+release. `tools.rw scan` matches every table of `rw/catalogue.toml`, the
+title's own version first, and grades each name (tools/rw/catalogue.py:
+high only for a byte match from the title's version and library kind that a
+second title confirmed; debug and release never match each other). A
+debug-RW title is also named from RW's own name strings (`tools.rw
+debugnames`). `--tsv` writes the ports' known_names.tsv rows; `--json` is
+what func_id `--rw-names` reads. New tables: `tools.rw sign` from a title
+whose RW functions are named, then `tools.rw confirm` on other titles.
 
 **Why this matters:** Knowing which functions are CRT vs RenderWare vs game code helps you prioritize. CRT functions usually "just work" in recompiled form. RenderWare functions may need manual overrides. Game functions need the most attention.
 

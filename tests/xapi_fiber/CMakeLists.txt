@@ -1,0 +1,10 @@
+cmake_minimum_required(VERSION 3.20)
+project(xapi_fiber_test C)
+# Cross-platform: ucontext coroutines on POSIX hosts, Windows fibers on Windows.
+set(CMAKE_C_STANDARD 11)
+add_subdirectory(../.. runtime)
+add_executable(xapi_fiber_test test_main.c)
+target_include_directories(xapi_fiber_test PRIVATE ../../src/kernel ../../src)
+target_link_libraries(xapi_fiber_test PRIVATE xboxrecomp)
+enable_testing()
+add_test(NAME xapi_fiber_test COMMAND xapi_fiber_test)

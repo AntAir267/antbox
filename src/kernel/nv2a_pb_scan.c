@@ -69,6 +69,7 @@ uint32_t nv2a_pb_scan_stops(void) { return s_tot_stops; }
 /* Executing is opt-in separately from surveying: a survey is read-only, while
  * the executor writes to guest memory. */
 extern void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param);
+extern void nv2a_pb_exec_merge_flush(void);
 extern void nv2a_pb_exec_report(void);
 extern uint32_t nv2a_pb_exec_semaphore_last_value(void);
 extern uint32_t nv2a_pb_exec_semaphore_releases(void);
@@ -296,6 +297,11 @@ static const char *stop_salvage(const uint8_t *mem, uint32_t from, uint32_t to,
  * the method in progress outlives one walk. */
 static uint32_t s_left, s_subch, s_method;
 static int s_noninc;
+/* The address of the parameter word being executed, for a method whose
+ * value names where it was written (nv2a_pb_exec.c, NV044 0x0310). */
+static uint32_t s_param_va;
+
+uint32_t nv2a_pb_scan_param_va(void) { return s_param_va; }
 
 /* RECOMP_TRACE=pb_slow[=ms]: the method the executor stood in. A frame that
  * is long with little of it in draws (RECOMP_TRACE=frametime: ex_busy far
@@ -375,6 +381,8 @@ static inline void sm_reach(uint32_t va)
     uint32_t r = s_sm_r;
     while (r != __atomic_load_n(&s_sm_w, __ATOMIC_ACQUIRE)
            && s_sm[r % SM_N].va == (va & SM_MASK)) {
+        if (s_sm[r % SM_N].tag != s_sm_tag)
+            nv2a_pb_exec_merge_flush();     /* a held batch takes the tag it was sent under */
         s_sm_tag = s_sm[r % SM_N].tag;
         r++;
         s_sm_hit++;
@@ -606,7 +614,8 @@ void nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
             }
         }
         /* BO-282.12: an incrementing run of immediate-mode vertex methods
-         * (SET_VERTEX3F/4F 0x1500..0x1527, SET_VERTEX_DATA* 0x1880..0x1AFF),
+         * (SET_VERTEX3F/4F 0x1500..0x1527, the named attribute methods
+         * 0x1530..0x16CF, SET_VERTEX_DATA* 0x1880..0x1AFF),
          * as far as the executor takes it (nv2a_pb_exec_imm); the same
          * limits as above, so a stream mark is still met word by word. */
         if (s_left && s_block && !s_noninc && s_subch == 0
@@ -661,6 +670,7 @@ void nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
                 s_run_have = 1;
             }
             if (s_exec_enabled) {
+                s_param_va = at;
                 if (s_method == 0x0100u && w) {
                     /* A software method: the title's interrupt code runs
                      * and may move the subroutine state. */
@@ -715,8 +725,11 @@ void nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
         }
         /* The API fast path's marker (nv2a_pb_api.h): pre-decoded state
          * a natively run XDK function left for this place in the stream. */
-        if (w == NV2A_API_MARK && g_recomp_api_fast > 0 && nv2a_api_marker(at))
-            continue;
+        if (w == NV2A_API_MARK && g_recomp_api_fast > 0) {
+            nv2a_pb_exec_merge_flush();     /* its state lands outside the methods */
+            if (nv2a_api_marker(at))
+                continue;
+        }
         if ((w & 0xE0030003u) == 0u || (w & 0xE0030003u) == 0x40000000u) {
             s_left   = (w >> 18) & 0x7FFu;
             s_subch  = (w >> 13) & 7u;
@@ -785,8 +798,10 @@ void nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
     s_run_t0 = 0;                   /* a run the walk left open is not timed */
     if (nv2a_split)                 /* the timed header ends with the walk */
         nv2a_split_header(nv2a_split, -1, 0);
-    if (s_exec_enabled)
+    if (s_exec_enabled) {
+        nv2a_pb_exec_merge_flush();         /* a held batch is drawn by the walk's end */
         nv2a_pb_perf_scan_end();
+    }
     s_tot_words += words;
     s_all_words += words;
     s_tot_unknown += unknown;

@@ -111,10 +111,20 @@ class ReservedIdentTest(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIn(name, _FUNC_RESERVED_IDENT,
                               f"{name} is missing from the reserved set")
-                rc, _ = _compile(f"void {name}(void);\nvoid {name}(void) {{ }}")
+                # A function-like math macro may expand `void isnan(void);`
+                # to `void __builtin_isnan(void);`, which GCC accepts (glibc).
+                # The #ifdef catches that case; the redeclaration still
+                # catches ordinary libc functions (exit, abs, round, ...).
+                # Upstream #345 (Jawschamp 2271aabc9, MIT).
+                rc, _ = _compile(
+                    f"#ifdef {name}\n"
+                    f"#error \"{name} is a reserved macro\"\n"
+                    f"#endif\n"
+                    f"void {name}(void);\n"
+                    f"void {name}(void) {{ }}")
                 self.assertNotEqual(
                     rc, 0,
-                    f"`void {name}(void);` compiled clean, so it does not "
+                    f"unmangled {name} compiled clean, so it does not "
                     f"need to be in the reserved set -- or the headers this "
                     f"test includes no longer match a generated TU")
 

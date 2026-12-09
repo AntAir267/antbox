@@ -125,6 +125,20 @@ def main():
              "tables. On by default (measured on 10 XBEs, 2026-12-07); --no-harvest-code-ptrs turns it off.",
     )
 
+    parser.add_argument(
+        "--harvest-imm-ptrs",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="The --harvest-code-ptrs rule for a code address that is an "
+             "instruction's immediate (push imm32, mov r32/r/m32, imm32) "
+             "inside a function: a start when it lands right after a "
+             "function's ret or jmp (or the padding after one), on no "
+             "decoded instruction's middle, and probes as a body. Finds "
+             "callbacks passed as arguments whose first ret is too far for "
+             "the immediate pass's probe (BLACK 0x001D6EF0). Off by default "
+             "until measured.",
+    )
+
     args = parser.parse_args()
 
     try:
@@ -160,6 +174,7 @@ def main():
             xdk_sigs=args.xdk_sigs,
             xdk_build=args.xdk_build,
             harvest_code_ptrs=args.harvest_code_ptrs,
+            harvest_imm_ptrs=args.harvest_imm_ptrs,
         )
         success = disassembler.run()
         sys.exit(0 if success else 1)

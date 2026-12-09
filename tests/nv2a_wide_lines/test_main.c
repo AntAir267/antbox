@@ -114,9 +114,11 @@ static void check_pass(void)
     /* Diagonal (3, 4), length 5: half a pixel along the normal (-4, 3) / 5. */
     p = corner(out, 2, 0);
     CHECK(NEAR(p[0], -0.4f) && NEAR(p[1], 0.3f), "pass: diagonal corner 0 (%g, %g)", p[0], p[1]);
-    /* Two triangles a segment: 0 1 2, 2 1 3 from its first corner. */
-    CHECK(oidx[6] == 4 && oidx[7] == 5 && oidx[8] == 6 && oidx[9] == 6 && oidx[10] == 5
-          && oidx[11] == 7, "pass: segment 1's indices");
+    /* Two triangles a segment: 0 1 2, 1 3 2 from its first corner (the
+     * second is 2 1 3 rotated to start at an end-a corner, the provoking
+     * one under flat shading). */
+    CHECK(oidx[6] == 4 && oidx[7] == 5 && oidx[8] == 6 && oidx[9] == 5 && oidx[10] == 7
+          && oidx[11] == 6, "pass: segment 1's indices");
 }
 
 static void check_program(void)

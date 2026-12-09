@@ -155,6 +155,16 @@ int main(void)
         fcw0 = rnd(); fcw1 = rnd(); modes = rnd();
         d3d8_combiners_from_regs(cicw, aicw, cocw, aocw, control, fcw0, fcw1, modes, &st);
         st.fog_input = (int)(rnd() & 1);
+        /* W-buffer and flat colours (NV2A_RC_*) in turn, off the sequence */
+        st.wbuffer = (uint8_t)(i & 3);
+        /* The border colour, a texture's own border texels and signed
+         * channels (tex_border, tex_signed with NV2A_RC_TEX_*) on a third
+         * of the cases, off the sequence too. */
+        if (i % 3 == 0) {
+            st.tex_border = (uint8_t)(i * 37u);
+            for (k = 0; k < 4; k++)
+                st.tex_signed[k] = (uint8_t)(((unsigned)(i + k) * 37u) & 0xFFu);
+        }
         n = d3d8_combiners_generate_glsl(&st, buf, (int)sizeof buf);
         check("rc", i, NVK_STAGE_FRAGMENT, buf, n);
     }

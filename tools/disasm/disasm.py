@@ -44,7 +44,8 @@ class Disassembler:
                  store_aliases: bool = False,
                  xdk_sigs: bool = False,
                  xdk_build: Optional[int] = None,
-                 harvest_code_ptrs: bool = True):
+                 harvest_code_ptrs: bool = True,
+                 harvest_imm_ptrs: bool = True):
         self.xbe_path = xbe_path
         self.analysis_json = analysis_json
         self.output_dir = output_dir or config.DEFAULT_OUTPUT_DIR
@@ -70,6 +71,9 @@ class Disassembler:
         # become starts (FunctionDetector._pass_harvest_code_ptrs). Off by
         # default until measured.
         self.harvest_code_ptrs = harvest_code_ptrs
+        # The same for code addresses that are instruction immediates
+        # (FunctionDetector.harvest_imm_ptrs). Off by default until measured.
+        self.harvest_imm_ptrs = harvest_imm_ptrs
 
         # Components (initialized during run)
         self.image: Optional[BinaryImage] = None
@@ -109,7 +113,8 @@ class Disassembler:
                                              self.not_functions,
                                              self.store_aliases,
                                              self._xdk_key(),
-                                             self.harvest_code_ptrs):
+                                             self.harvest_code_ptrs,
+                                             self.harvest_imm_ptrs):
                 last_time = cache.get_last_run_time()
                 print(f"Cache hit - results unchanged (last run: "
                       f"{last_time:.1f}s)")
@@ -201,6 +206,7 @@ class Disassembler:
         self.func_detector.xdk_sigs = self.xdk_sigs
         self.func_detector.xdk_build = self.xdk_build
         self.func_detector.harvest_code_ptrs = self.harvest_code_ptrs
+        self.func_detector.harvest_imm_ptrs = self.harvest_imm_ptrs
 
         # Add seed functions from vtable scanner or other sources
         if self.seed_functions:
@@ -335,7 +341,8 @@ class Disassembler:
                            self.not_functions,
                            self.store_aliases,
                            self._xdk_key(),
-                           self.harvest_code_ptrs)
+                           self.harvest_code_ptrs,
+                           self.harvest_imm_ptrs)
 
             if self.verbose:
                 print(f"\n  Output written to {self.output_dir}/")

@@ -20,6 +20,7 @@ import struct
 
 from .disasm import Instruction, Operand, LOOP_JUMPS
 from .config import is_code_address, is_data_address, va_to_file_offset
+from .cxx_eh import EH_PROLOG_RECORD
 
 # Function export names of the Windows libraries the host exe links
 # (kernel32/user32/gdi32/advapi32/winmm/ws2_32/ole32/dbghelp/...). A guest
@@ -528,7 +529,7 @@ _EFLAGS_PRESERVE = frozenset({
     # pushfd READS the flags and leaves them alone, so it belongs here.
     # popfd does NOT: it replaces every flag and is its own setter (see the
     # note in _FLAGS_UNDEFINED and the popfd arm of _make_condition).
-    "pushfd", "pushal",
+    "pushfd", "pushal", "pushad", "popal", "popad",
     # cpuid writes eax..edx and no flags.
     "cpuid",
     "sgdt", "ljmp", "sfence", "wbinvd",
@@ -563,6 +564,7 @@ _EFLAGS_PRESERVE = frozenset({
     "psubb", "psubw", "psubd",
     "paddsb", "paddsw", "paddusb", "psubsb", "psubsw", "psubusb",
     "pavgb", "pavgw", "pminsw", "pmaxsw", "psadbw",
+    "pminub", "pmaxub",
     "pmullw", "pmulhw", "pmulhuw", "pmaddwd",
     "pand", "pandn", "por", "pxor",
     "pcmpeqb", "pcmpeqw", "pcmpeqd",
@@ -1205,7 +1207,9 @@ def _make_condition(jcc, flag_setter, flag_ops):
     if flag_setter in ("rol", "ror", "rcl", "rcr"):
         # rcl/rcr leave their carry-out in _cf (RC_ROT writes it back), and
         # _function_needs_cf declares _cf for any function containing them.
-        if flag_setter in ("rcl", "rcr"):
+        # rol/ror write it too when the function declares _cf for a carry
+        # reader after one (upstream #348).
+        if flag_setter in ("rcl", "rcr", "rol", "ror"):
             if jcc in ("jb", "jnae", "jc"):
                 return "_cf", desc
             if jcc in ("jae", "jnb", "jnc"):
@@ -1694,6 +1698,17 @@ class Lifter:
         # generic dispatch stays as the fallback, so an unseen target is
         # slow, never wrong. See _lift_call.
         self.icall_site_targets = {}
+        # Calls whose next guest instruction is `add esp, imm`: the caller
+        # cleans the arguments (cdecl), so a failed lookup must not clean
+        # them too. Set per function by the translator; the call line is
+        # marked and _fixup_icall_esp_save captures esp below the arguments.
+        self.caller_cleanup_sites = set()
+        # C++ exception handling (cxx_eh.py): the `mov fs:[0], esp` (or the
+        # __EH_prolog call) of each try-block registration in the current
+        # function -> its catch continuations, and the `jmp eax` sites of the
+        # CRT's _JumpToContinuation. Set per function by the translator.
+        self.eh_anchor_sites = {}
+        self.eh_continue_sites = set()
         # Addresses loaded as immediates into a register inside the current
         # function, used to resolve `jmp <reg>`. See _lift_jmp.
         self.imm_code_refs = set()
@@ -1742,6 +1757,39 @@ class Lifter:
         if (self.mem_order is not None
                 and not (m == "mov" and ops and ops[0].type == "mem")):
             self.mem_order.release_store(insn, ops)
+
+        # ── C++ exception handling (cxx_eh.py) ──
+        # A try-block registration is live from here: arm the native anchor
+        # a catch continuation longjmps back to, and branch to the
+        # continuation. The landing has the `if (_sjv) { ` shape of the
+        # setjmp landing, so --reg-locals reloads the registers there.
+        if (self.eh_anchor_sites and m in ("mov", "call")
+                and insn.address in self.eh_anchor_sites):
+            if m == "mov":
+                lines, record = self._lift_mov(insn, ops), "esp"
+            else:   # __EH_prolog linked the record and set ebp above it
+                lines = self._lift_call(insn, ops)
+                record = f"ebp - 0x{-EH_PROLOG_RECORD:X}u"
+            lines.append(f"{{ int _sjv = setjmp(*recomp_eh_anchor({record}));"
+                         " if (_sjv) { ebp = g_ebp; /* C++ catch continuation */")
+            for cont in sorted(self.eh_anchor_sites[insn.address]):
+                if self.func_start <= cont < self.func_end:
+                    lines.append(f"    if (g_eh_target == 0x{cont:08X}u)"
+                                 f" goto loc_{cont:08X};")
+                else:            # a separate piece: resume as a tail jump
+                    lines.append(f"    if (g_eh_target == 0x{cont:08X}u) {{"
+                                 f" g_ebp = ebp; g_seh_ebp = ebp;"
+                                 f" {self._call_target_name(cont)}(); return; }}")
+            lines.append("    recomp_eh_lost(g_eh_target); return; } }")
+            return lines
+        # _JumpToContinuation's `jmp eax`, after esp and ebp were reloaded for
+        # the frame in ebx: longjmp there. Falls through to the plain indirect
+        # jump only when that frame armed no anchor.
+        if (self.eh_continue_sites and m == "jmp"
+                and insn.address in self.eh_continue_sites):
+            return (["g_ebp = ebp; recomp_eh_continue(eax, ebx);"
+                     " /* C++ catch continuation */"]
+                    + self._lift_jmp(insn, ops))
 
         # ── NOP ──
         if m == "nop" or (m == "lea" and nops == 2 and
@@ -1845,9 +1893,27 @@ class Lifter:
         if m == "wait":
             return ["/* wait - FPU sync */"]
 
+        # ── pushad/popad (upstream 1ba591e8, vyanhursky; MIT) ──
+        # pushad stores the pre-push esp in the fifth slot; popad skips that
+        # slot rather than loading esp from it. Neither changes flags. Both
+        # were RECOMP_UNIMPL: a silent no-op, so a popad left esp 32 bytes
+        # low and every register as the body had left it.
+        if m in ("pushal", "pushad"):
+            return ["{ uint32_t _pa_esp = esp; PUSH32(esp, eax); PUSH32(esp, ecx);"
+                    " PUSH32(esp, edx); PUSH32(esp, ebx); PUSH32(esp, _pa_esp);"
+                    " PUSH32(esp, ebp); PUSH32(esp, esi); PUSH32(esp, edi); } /* pushal */"]
+        if m in ("popal", "popad"):
+            return ["POP32(esp, edi); POP32(esp, esi); POP32(esp, ebp); esp += 4;"
+                    " POP32(esp, ebx); POP32(esp, edx); POP32(esp, ecx); POP32(esp, eax);"
+                    " /* popal */"]
+
         # ── Misc ──
         if m == "cdq":
             return ["edx = ((int32_t)eax < 0) ? 0xFFFFFFFF : 0; /* cdq */"]
+        if m == "cwd":
+            # dx:ax = ax sign-extended; edx's top half is untouched. It had no
+            # lift, so it was RECOMP_UNIMPL: a silent no-op (upstream #348).
+            return ["SET_LO16(edx, (LO16(eax) & 0x8000u) ? 0xFFFFu : 0u); /* cwd */"]
         if m == "cwde":
             return ["eax = SX16(eax); /* cwde */"]
         if m == "cbw":
@@ -2762,17 +2828,22 @@ class Lifter:
                         f"  SET_LO16(eax, (uint16_t)(int16_t)(_d / _s)); SET_LO16(edx, (uint16_t)(int16_t)(_d % _s)); }}"]
         if m == "mul":
             return self._lift_product(ops, signed=False)
+        # The divisor is read once, before eax is written: reading it again
+        # for the remainder gave `div eax` the wrong remainder and made
+        # `div [eax+8]` read through the new quotient (upstream b4271776f).
         elif m == "div":
             return [
-                f"{{ uint64_t _dividend = ((uint64_t)edx << 32) | eax;",
-                f"  eax = (uint32_t)(_dividend / (uint32_t){src});",
-                f"  edx = (uint32_t)(_dividend % (uint32_t){src}); }}"
+                f"{{ uint64_t _dividend = ((uint64_t)edx << 32) | eax;"
+                f" uint32_t _dv = (uint32_t)({src});",
+                "  eax = (uint32_t)(_dividend / _dv);",
+                "  edx = (uint32_t)(_dividend % _dv); }"
             ]
         elif m == "idiv":
             return [
-                f"{{ int64_t _dividend = ((int64_t)(int32_t)edx << 32) | eax;",
-                f"  eax = (uint32_t)((int32_t)(_dividend / (int32_t){src}));",
-                f"  edx = (uint32_t)((int32_t)(_dividend % (int32_t){src})); }}"
+                f"{{ int64_t _dividend = ((int64_t)(int32_t)edx << 32) | eax;"
+                f" int32_t _dv = (int32_t)({src});",
+                "  eax = (uint32_t)((int32_t)(_dividend / _dv));",
+                "  edx = (uint32_t)((int32_t)(_dividend % _dv)); }"
             ]
         return self._unimplemented(insn, insn.mnemonic, f" ({m}: unhandled)")
 
@@ -2887,7 +2958,19 @@ class Lifter:
         bits = (_operand_width(ops[0]) or 4) * 8
         suffix = {8: "8", 16: "16"}.get(bits, "32")
         func = ("ROL" if m == "rol" else "ROR") + suffix
-        return [_fmt_operand_write(ops[0], f"{func}({dst}, {cnt})")]
+        if not self.needs_cf:
+            return [_fmt_operand_write(ops[0], f"{func}({dst}, {cnt})")]
+        # CF is the bit that wrapped round: bit 0 of the result after rol,
+        # the top bit after ror; a masked count of zero leaves it alone. It
+        # was never written, so `rol; jc` fell back and `rol; adc` added the
+        # carry of whatever came before (upstream #348, e91222552). Result
+        # and count are taken once, before the write, so `rol cl, cl` and a
+        # memory operand are each read one time.
+        take = ("(_rv & 1u)" if m == "rol" else f"((_rv >> {bits - 1}) & 1u)")
+        return [f"{{ uint32_t _rn = (uint32_t)({cnt}) & 31u;"
+                f" uint32_t _rv = (uint32_t){func}({dst}, _rn);",
+                "  " + _fmt_operand_write(ops[0], "_rv"),
+                f"  if (_rn) _cf = (int){take}; }} /* {m} */"]
 
     # ── Compare / Test (standalone) ──
 
@@ -3061,11 +3144,13 @@ class Lifter:
                 # is consulted on indirect calls, and without this a direct
                 # caller went straight to the generated body and bypassed the
                 # replacement silently. Contributed in #15.
+                cc_mark = (" /* caller cleans */"
+                           if insn.address in self.caller_cleanup_sites else "")
                 lines.append(
                     f"PUSH32(esp, 0x{ret_va:08X}u); "
                     f"RECOMP_ICALL_SAFE(0x{insn.call_target:08X}u, "
                     "_icall_esp); "
-                    f"/* manual call 0x{insn.call_target:08X} */")
+                    f"/* manual call 0x{insn.call_target:08X} */{cc_mark}")
             else:
                 # Routed through RECOMP_ABI_CALL so -DRECOMP_ABI_CHECK covers
                 # direct calls too. Without it the check sees only indirect
@@ -3118,6 +3203,8 @@ class Lifter:
                     f"PUSH32(esp, 0x{ret_va:08X}u); ")
             fallback = (f"RECOMP_ICALL_SAFE_AT(_icall_target, _icall_esp, "
                         f"0x{site:08X}u); }}")
+            cc_mark = (" /* caller cleans */"
+                       if site in self.caller_cleanup_sites else "")
             recorded = self.icall_site_targets.get(site)
             guards = [t for t in (recorded or [])
                       if t in self.func_db and t not in self.manual_functions]
@@ -3128,8 +3215,9 @@ class Lifter:
                     for t in sorted(set(guards)))
                 return [head + arms + " else { RECOMP_ICALL_GUARD_MISS(); "
                         + fallback + " }"
-                        + f" /* indirect call, guarded {len(set(guards))} */"]
-            return [head + fallback + " /* indirect call */"]
+                        + f" /* indirect call, guarded {len(set(guards))} */"
+                        + cc_mark]
+            return [head + fallback + " /* indirect call */" + cc_mark]
         return self._unimplemented(insn, insn.mnemonic, " (call: no target)")
 
     def _lift_ret(self, insn, ops):
@@ -3203,7 +3291,15 @@ class Lifter:
     def _read_jump_table(self, table_va, max_entries=256):
         """Read 32-bit jump table entries from the XBE at a given VA.
         Returns list of target addresses. Stops when an entry is not a
-        valid code address or max_entries is reached."""
+        valid code address or max_entries is reached.
+
+        Zero slots are holes, not the end of the table (upstream #397,
+        NoRain211 d19ff3fea): MSVC splits one dispatch over two tables when
+        several indices share an arm, and the second table has null slots
+        where the first already routed those indices. Stopping at the first
+        one dropped the live arms after it (DOA2U's lobby settings,
+        0x002B3233). The emitted switch compares the loaded word against its
+        arms, so a hole never becomes a target."""
         if not self.xbe_data:
             return []
         offset = va_to_file_offset(table_va)
@@ -3215,6 +3311,8 @@ class Lifter:
             if o + 4 > len(self.xbe_data):
                 break
             val = struct.unpack_from('<I', self.xbe_data, o)[0]
+            if val == 0:
+                continue
             if not is_code_address(val):
                 break
             targets.append(val)
@@ -3260,8 +3358,12 @@ class Lifter:
         # the table right after it. DOA2U's record lookup (0x00292970)
         # dispatches through a byte index table into [0x002929B2, 0]; lifted
         # as an indirect tail jump, its one live arm was unreachable.
+        # The lone arm must be slot 0 itself now that holes are skipped:
+        # zeros ahead of one code word are too weak to call a switch, and a
+        # neighbour's table after zero padding is cut by _leading_arms.
         if len(inside) >= 2 or (
-                len(inside) == 1 and len(targets) == 1 and
+                len(inside) == 1 and
+                self._table_word(table_va) == inside[0] and
                 (guard == 1 or self._table_word(table_va + 4) == 0)):
             return inside
         if table_va in self.jump_table_targets:
@@ -3484,6 +3586,56 @@ class Lifter:
 
     # ── String operations ──
 
+    def _lift_rep_movs(self, size, m):
+        """Forward non-overlapping copies of plain memory go through memcpy;
+        overlap, DF=1 and anything reaching the device windows copy one
+        element at a time through MEMn (see _lift_rep_string)."""
+        mem = f"MEM{size * 8}"
+        return [
+            "{ uint64_t _n = (uint64_t)ecx * %du;" % size,
+            "if (!g_df && (uint64_t)esi + _n <= 0xFD000000u"
+            " && (uint64_t)edi + _n <= 0xFD000000u) {",
+            "  uint8_t *_d = (uint8_t*)XBOX_PTR(edi), *_s = (uint8_t*)XBOX_PTR(esi);",
+            "  if ((uint64_t)edi + _n <= esi || (uint64_t)esi + _n <= edi)"
+            " memcpy(_d, _s, (size_t)_n);",
+            f"  else {{ uint32_t _i; for (_i = 0; _i < ecx; _i++)"
+            f" {mem}(edi + _i*{size}u) = {mem}(esi + _i*{size}u); }}",
+            f"  esi += ecx * {size}u; edi += ecx * {size}u; }}",
+            f"else {{ uint32_t _i; int32_t _st = RECOMP_DF_STEP({size});",
+            f"  for (_i = 0; _i < ecx; _i++) {mem}(edi + _i*_st) = {mem}(esi + _i*_st);",
+            "  esi += ecx * _st; edi += ecx * _st; }",
+            f"ecx = 0; }} /* {m} */",
+        ]
+
+    def _lift_rep_stos(self, size, m):
+        """Forward fills of plain memory go through a host pointer; the rest
+        is the element loop (see _lift_rep_string).
+
+        eax, ecx and edi are thread-local globals that the guest stores may
+        alias as far as the compiler knows, so a loop over them reloads all
+        three on every element. Copied into locals first, the fast arm
+        vectorises for any fill value, not just a repeated byte (6139ac60).
+        rep stosd/stosw were always the element loop before; rep stosb was a
+        memset with no range check.
+        """
+        bits = size * 8
+        value = {1: "LO8(eax)", 2: "LO16(eax)", 4: "eax"}[size]
+        if size == 1:
+            fill = "  memset((void*)XBOX_PTR(_e), _v, _c);"
+        else:
+            fill = (f"  {{ uint{bits}_t *_p = (uint{bits}_t*)XBOX_PTR(_e); uint32_t _i;"
+                    " for (_i = 0; _i < _c; _i++) _p[_i] = _v; }")
+        return [
+            f"{{ uint32_t _c = ecx, _e = edi; uint{bits}_t _v = {value};",
+            f"if (!g_df && (uint64_t)_e + (uint64_t)_c * {size}u <= 0xFD000000u) {{",
+            fill,
+            f"  edi = _e + _c * {size}u; }}",
+            f"else {{ uint32_t _i; int32_t _st = RECOMP_DF_STEP({size});",
+            f"  for (_i = 0; _i < _c; _i++) MEM{bits}(_e + _i*_st) = _v;",
+            "  edi = _e + _c * _st; }",
+            f"ecx = 0; }} /* {m} */",
+        ]
+
     def _lift_rep_string(self, insn, m):
         # Every one of these steps by RECOMP_DF_STEP(size) rather than a
         # literal, because EFLAGS.DF decides the direction and the block
@@ -3506,54 +3658,30 @@ class Lifter:
         #
         # memcpy is still used when the ranges provably do not overlap, which
         # is the overwhelming majority of calls.
+        #
+        # Neither block form may touch the device windows (0xFD000000 up:
+        # NV2A, APU, USB, flash). They are serviced by a fault handler that
+        # decodes ordinary moves in generated code; a libc memcpy/memset
+        # that faults there cannot be decoded, and the process dies (JSRF's
+        # DirectSound: rep movsd from the APU's GP window at 0xFE830200). So
+        # the fast arm takes only ranges that end at or below 0xFD000000,
+        # checked in 64 bits so a wrapping range fails too; everything else
+        # goes an element at a time through MEMn, at the instruction's own
+        # width, where the handler sees each access (upstream 5e1d2ed6
+        # vyanhursky, 13d515db BearddOddity, 484887b8/53647470 danillogical,
+        # 6139ac60 apexJCL; MIT).
         if "movsb" in m:
-            return ["if (!g_df) { uint8_t *_d = (uint8_t*)XBOX_PTR(edi),"
-                    " *_s = (uint8_t*)XBOX_PTR(esi); uint32_t _n = ecx;",
-                    "  if (_d + _n <= _s || _s + _n <= _d) memcpy(_d, _s, _n);",
-                    "  else { uint32_t _i; for (_i = 0; _i < _n; _i++) _d[_i] = _s[_i]; }",
-                    "  esi += ecx; edi += ecx; }",
-                    "else { uint32_t _i; for (_i = 0; _i < ecx; _i++)"
-                    " MEM8(edi - _i) = MEM8(esi - _i); esi -= ecx; edi -= ecx; }",
-                    "ecx = 0; /* rep movsb */"]
+            return self._lift_rep_movs(1, m)
         if "movsd" in m:
-            return ["if (!g_df) { uint8_t *_d = (uint8_t*)XBOX_PTR(edi),"
-                    " *_s = (uint8_t*)XBOX_PTR(esi); uint32_t _n = ecx * 4;",
-                    "  if (_d + _n <= _s || _s + _n <= _d) memcpy(_d, _s, _n);",
-                    "  else { uint32_t _i; for (_i = 0; _i < ecx; _i++)"
-                    " MEM32(edi + _i*4) = MEM32(esi + _i*4); }",
-                    "  esi += ecx * 4; edi += ecx * 4; }",
-                    "else { uint32_t _i; for (_i = 0; _i < ecx; _i++)"
-                    " MEM32(edi - _i*4) = MEM32(esi - _i*4); esi -= ecx * 4; edi -= ecx * 4; }",
-                    "ecx = 0; /* rep movsd */"]
+            return self._lift_rep_movs(4, m)
         if "movsw" in m:
-            return ["if (!g_df) { uint8_t *_d = (uint8_t*)XBOX_PTR(edi),"
-                    " *_s = (uint8_t*)XBOX_PTR(esi); uint32_t _n = ecx * 2;",
-                    "  if (_d + _n <= _s || _s + _n <= _d) memcpy(_d, _s, _n);",
-                    "  else { uint32_t _i; for (_i = 0; _i < ecx; _i++)"
-                    " MEM16(edi + _i*2) = MEM16(esi + _i*2); }",
-                    "  esi += ecx * 2; edi += ecx * 2; }",
-                    "else { uint32_t _i; for (_i = 0; _i < ecx; _i++)"
-                    " MEM16(edi - _i*2) = MEM16(esi - _i*2); esi -= ecx * 2; edi -= ecx * 2; }",
-                    "ecx = 0; /* rep movsw */"]
+            return self._lift_rep_movs(2, m)
         if "stosb" in m:
-            return ["if (!g_df) { memset((void*)XBOX_PTR(edi), (uint8_t)eax, ecx); edi += ecx; }",
-                    "else { uint32_t _i; for (_i = 0; _i < ecx; _i++)"
-                    " MEM8(edi - _i) = LO8(eax); edi -= ecx; }",
-                    "ecx = 0; /* rep stosb */"]
+            return self._lift_rep_stos(1, m)
         if "stosd" in m:
-            return [
-                "{ uint32_t _i; int32_t _st = RECOMP_DF_STEP(4);"
-                " for (_i = 0; _i < ecx; _i++) MEM32(edi + _i*_st) = eax;"
-                " edi += ecx * _st; }",
-                "ecx = 0; /* rep stosd */"
-            ]
+            return self._lift_rep_stos(4, m)
         if "stosw" in m:
-            return [
-                "{ uint32_t _i; int32_t _st = RECOMP_DF_STEP(2);"
-                " for (_i = 0; _i < ecx; _i++) MEM16(edi + _i*_st) = LO16(eax);"
-                " edi += ecx * _st; }",
-                "ecx = 0; /* rep stosw */"
-            ]
+            return self._lift_rep_stos(2, m)
         if "cmpsb" in m:
             return self._rep_compare(m, "MEM8(esi)", "MEM8(edi)", 1, True)
         if "scasb" in m:
@@ -3668,6 +3796,10 @@ class Lifter:
         "pmaddwd": "MMX_PMADDWD",
         "pavgb": "MMX_PAVGB", "pavgw": "MMX_PAVGW",
         "pminsw": "MMX_PMINSW", "pmaxsw": "MMX_PMAXSW",
+        # The Pentium III's other SSE-integer ops on mm registers (upstream
+        # #350, Jawschamp a35054843, MIT); RECOMP_UNIMPL before.
+        "pminub": "MMX_PMINUB", "pmaxub": "MMX_PMAXUB",
+        "pmulhuw": "MMX_PMULHUW",
         "pcmpeqb": "MMX_PCMPEQB", "pcmpeqw": "MMX_PCMPEQW",
         "pcmpeqd": "MMX_PCMPEQD",
         "pcmpgtb": "MMX_PCMPGTB", "pcmpgtw": "MMX_PCMPGTW",
@@ -4113,12 +4245,15 @@ class Lifter:
             return self._unimplemented(insn, insn.mnemonic, f" ({m} {insn.op_str})")
 
         # ── Reciprocal / rsqrt ──
+        # The Pentium III's ~12-bit approximations, not exact maths
+        # (recomp_sse_rcp/rsqrt in recomp_types.h, AinslieSimons 42dff518):
+        # titles refine them with a Newton step, and replays drift otherwise.
         if m == "rsqrtss":
             if nops >= 2:
-                return [_sse_write(ops[0], f"1.0f / sqrtf({_sse_read(ops[1])})") + " /* rsqrtss */"]
+                return [_sse_write(ops[0], f"recomp_sse_rsqrt({_sse_read(ops[1])})") + " /* rsqrtss */"]
         if m == "rcpss":
             if nops >= 2:
-                return [_sse_write(ops[0], f"1.0f / {_sse_read(ops[1])}") + " /* rcpss */"]
+                return [_sse_write(ops[0], f"recomp_sse_rcp({_sse_read(ops[1])})") + " /* rcpss */"]
 
         # ── Packed sqrt / reciprocal / rsqrt ──
         # The SSE model here tracks only the low lane as a single float, so
@@ -4273,13 +4408,27 @@ class Lifter:
         # FPU is complex. We translate common patterns to double operations.
         # Full accuracy would require an x87 stack emulator.
 
-        if m in ("fnsave", "fsave", "frstor") and ops and ops[0].type == "mem":
-            # Capstone reports this aggregate operand as a dword. The 66
-            # prefix, not mem_size, selects the 14-byte environment
-            # (recomp_fnsave in recomp_types.h; fsave is fnsave after a wait).
-            short_env = int(bytes.fromhex(insn.bytes_hex).split(b"\xdd", 1)[0].find(b"\x66") >= 0)
-            fn = "frstor" if m == "frstor" else "fnsave"
-            return [f"recomp_{fn}({_fmt_mem(ops[0])}, {short_env}); /* {m} {insn.op_str} */"]
+        # State save and restore (recomp_types.h, upstream #353): built from
+        # the state the model tracks; the helpers spell out what is derived
+        # (the tag word) and what is stored as zero (exception flags,
+        # pointers). Capstone splits a waiting form (9B) into `wait` and the
+        # no-wait mnemonic; the waiting names are accepted anyway.
+        if m in ("fnsave", "fsave", "frstor", "fnstenv", "fstenv", "fldenv") \
+                and ops and ops[0].type == "mem":
+            # Capstone reports these aggregate operands as a dword (the saves)
+            # or 28 bytes (the environments) either way. The 66 prefix, not
+            # mem_size, selects the 16-bit layout: a 14-byte environment and a
+            # 94-byte save. Only bytes before the opcode count, so a disp8 of
+            # 0x66 is not a prefix.
+            opcode = b"\xdd" if m in ("fnsave", "fsave", "frstor") else b"\xd9"
+            prefixes = bytes.fromhex(insn.bytes_hex or "").split(opcode, 1)[0]
+            short_env = int(b"\x66" in prefixes)
+            helper = {"fsave": "fnsave", "fstenv": "fnstenv"}.get(m, m)
+            return [f"recomp_{helper}({_fmt_mem(ops[0])}, {short_env}); /* {m} {insn.op_str} */"]
+        if m in ("fxsave", "fxrstor"):
+            if ops and ops[0].type == "mem":
+                return [f"recomp_{m}({_fmt_mem(ops[0])}); /* {m} {insn.op_str} */"]
+            return self._unimplemented(insn, m, " (no memory operand)")
 
         if m == "fld":
             if len(ops) >= 1:
@@ -4498,7 +4647,9 @@ class Lifter:
             ieee = 0 if m == "fprem" else 1
             return [f"recomp_x87_fprem(&fp_top(), fp_st1(), {ieee}, &g_fp_cc); /* {m} */"]
         if m == "fscale":
-            return [f"fp_top() = ldexp(fp_top(), (int)fp_st1()); /* fscale */"]
+            # recomp_fscale bounds the exponent and gives the x87's answers
+            # for NaN/inf operands (recomp_types.h; MarkPremier 9ddfaef5).
+            return ["fp_top() = recomp_fscale(fp_top(), fp_st1()); /* fscale */"]
         if m == "frndint":
             # Rounds under the guest's x87 RC bits, like FIST. rint() used the
             # host's rounding mode, which the guest's fldcw never reaches, so
@@ -4654,8 +4805,7 @@ class Lifter:
                     " fp_top() = (double)(_e - 1); fp_push(_s); } }"
                     " /* fxtract */"]
         if m in ("fninit", "finit"):
-            return ["g_fp_control_word = 0x037Fu; g_fp_top = 0; g_fp_cc = 0;"
-                    f" g_fp_cmp = 0; /* {m} */"]
+            return [f"recomp_fninit(); /* {m} */"]
         if m in ("fnclex", "fclex"):
             # Clears the exception flags, which are not modelled.
             return [f"(void)0; /* {m}: exception flags are not modelled */"]

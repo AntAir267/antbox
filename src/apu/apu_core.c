@@ -271,6 +271,9 @@ extern apu_guest_fn recomp_lookup(uint32_t xbox_va);
 extern int  xbox_worker_stack_alloc(void);
 extern void xbox_worker_stack_free(int slot);
 extern uint32_t xbox_GetConnectedInterrupt(uint32_t vector);
+/* The IRQL its routine runs at: 16, or under cpu=one the one the title
+ * initialized the interrupt with (kernel_bridge.c, rtaranu 626d08bb). */
+extern int xbox_InterruptIrql(uint32_t kint);
 extern uint32_t xbox_AllocThreadTib(void);
 extern int xbox_IrqlBlocksInterrupts(void);
 extern int xbox_IrqlEnterInterrupt(int level);
@@ -351,13 +354,13 @@ static int apu_call_isr(void)
     g_esp -= 4; *(uint32_t *)(g_apu_ram_ptr + g_esp) = 0xDEADBEEFu;
     if (xbox_ProfOn()) {
         void *prev = xbox_ProfBegin(XBOX_PROF_ISR_APU, routine);
-        int _irql = xbox_IrqlEnterInterrupt(16);
+        int _irql = xbox_IrqlEnterInterrupt(xbox_InterruptIrql(kint));
         long long t0 = xbox_ProfNowUs();
         fn();
         xbox_ProfEnd(prev, xbox_ProfNowUs() - t0);
         xbox_IrqlLeaveInterrupt(_irql);
     } else {
-        int _irql = xbox_IrqlEnterInterrupt(16); fn(); xbox_IrqlLeaveInterrupt(_irql);
+        int _irql = xbox_IrqlEnterInterrupt(xbox_InterruptIrql(kint)); fn(); xbox_IrqlLeaveInterrupt(_irql);
     }
     {
         static unsigned n;
@@ -485,6 +488,33 @@ static void apu_deliver_irq(MCPXAPUState *d)
  * MMIO Read / Write
  * ============================================================ */
 
+/* NV_PAPU_XGSCNT, the global sample counter: 48 kHz output samples while
+ * the sample engine runs (cdetv 144473ba6, MIT). xemu now reads it as
+ * ep_frame_div * NUM_SAMPLES_PER_FRAME, frames the pipeline produced
+ * (hw/xbox/mcpx/apu/apu.c); this was its older ns / 100, a 10 MHz tick.
+ * XACT turns the count into its clock as count * 10^7 / 48000, so that ran
+ * about 208 times fast and the 32-bit count wrapped every 7 minutes
+ * (Conker's interactive XACT music never transitioned, in cdetv's fork).
+ * DirectSound zeroes it at reset, and a title write sets it (a plain store
+ * in regs[], mcpx_apu_write's default case); xemu ignores the write
+ * [guess: writable, from DirectSound's reset store].
+ *
+ * Counted by the frame thread, a frame at a time, only for frames se_frame
+ * runs: it stands still while the APU does.
+ * RECOMP_DEBUG=apu_xgscnt_wall: the old ns / 100 read, for A/B. */
+void mcpx_apu_xgscnt_advance(MCPXAPUState *d, uint32_t samples)
+{
+    qatomic_fetch_add(&d->regs[NV_PAPU_XGSCNT], samples);
+}
+
+static int xgscnt_wall(void)
+{
+    static int on = -1;
+    if (on < 0)
+        on = recomp_env(RENV_APU_XGSCNT_WALL) != NULL;
+    return on;
+}
+
 uint64_t mcpx_apu_read(void *opaque, hwaddr addr, unsigned int size)
 {
     MCPXAPUState *d = (MCPXAPUState *)opaque;
@@ -492,8 +522,11 @@ uint64_t mcpx_apu_read(void *opaque, hwaddr addr, unsigned int size)
 
     switch (addr) {
     case NV_PAPU_XGSCNT:
-        r = (uint64_t)((qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)
-                        + (int64_t)xbox_GuestSkewNs()) / 100);
+        if (xgscnt_wall())
+            r = (uint64_t)((qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)
+                            + (int64_t)xbox_GuestSkewNs()) / 100);
+        else
+            r = qatomic_read(&d->regs[NV_PAPU_XGSCNT]);
         break;
     default:
         if (addr < 0x20000) {
@@ -571,6 +604,10 @@ void mcpx_apu_write(void *opaque, hwaddr addr, uint64_t val,
                                 " (SECTL=%08X FECTL=%08X)\n", sectl, fectl);
             }
         }
+        /* Methods the title sent while the front end was trapped run now
+         * (apu_voice.c, mcpx_apu_vp_write). */
+        if (addr == NV_PAPU_FECTL)
+            mcpx_apu_fe_resumed(d);
         qemu_cond_broadcast(&d->cond);
         break;
     case NV_PAPU_FEMEMDATA:
@@ -1396,6 +1433,7 @@ static void se_frame(MCPXAPUState *d)
 
     mcpx_apu_vp_frame(d, mixbins);
     mcpx_apu_dsp_frame(d, mixbins);
+    mcpx_apu_xgscnt_advance(d, NUM_SAMPLES_PER_FRAME);
     mcpx_apu_monitor_frame(d);
 
     d->ep_frame_div++;

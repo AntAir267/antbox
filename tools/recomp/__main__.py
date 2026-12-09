@@ -144,6 +144,18 @@ def list_categories(translator):
         print(f"{cat:<30} {count:>8} {pct:>7.1f}%")
 
 
+def _report_function_split(stats):
+    """--split-functions totals, and every function it left whole."""
+    rep = stats.get("function_split")
+    if not rep:
+        return
+    whole = ", ".join(f"{n} {k[len('whole '):]}" for k, n in sorted(rep.items())
+                      if k.startswith("whole"))
+    print(f"Split {rep.get('split', 0)} functions into {rep.get('chunks', 0)} "
+          f"chunks ({rep.get('cross_jumps', 0)} jumps between chunks)"
+          + (f"; left whole: {whole}" if whole else ""), file=sys.stderr)
+
+
 def _report_unimplemented(stats):
     """List the mnemonics that were emitted as TODO comments.
 
@@ -250,6 +262,12 @@ def main():
                              "not implement yet: the body still runs, only "
                              "the answer changes, and the emitted code is "
                              "inert unless RECOMP_FORCE_RETURN is set")
+    parser.add_argument("--host-overrides", nargs="?", const="", default=None,
+                        metavar="TABLE",
+                        help="Start the XDK functions xdk/host_overrides.toml "
+                             "(or TABLE) names with their host handler, e.g. "
+                             "XAPI's SwitchToFiber (src/kernel/xapi_fiber.c). "
+                             "Matched by name with tools.xdk's matchers")
     parser.add_argument("--api-fast", action="store_true",
                         help="Hook the XDK functions xdk/api_fast.toml lets "
                              "AntBox run natively (named here by "
@@ -314,6 +332,37 @@ def main():
                              "backward goto is a compiler barrier "
                              "(translator.py, PLAIN_MEM_DECL). Off by default: "
                              "a speed change still to be measured per game")
+
+    parser.add_argument("--split-functions", type=int, metavar="LINES",
+                        default=0,
+                        help="Emit each function longer than LINES lines of "
+                             "C as chunk functions of about LINES/2 lines "
+                             "behind a dispatcher under the original name "
+                             "(tools/recomp/function_split.py, upstream #392). "
+                             "Compile time grows much faster than a "
+                             "function's size; chunks compile faster. 0 "
+                             "(default) leaves every function whole")
+
+    parser.add_argument("--back-edge-yield", action="store_true",
+                        help="Call RECOMP_BACK_EDGE at every loop back edge: "
+                             "the one guest CPU's safe point (RECOMP_DEBUG="
+                             "cpu=one, src/kernel/kernel_cpu.c), so a thread "
+                             "that loops with no kernel call still hands over "
+                             "by priority and quantum, and posted interrupts "
+                             "and DPCs run there. Costs a load and a branch "
+                             "per edge when the one CPU is off. Off by "
+                             "default: edges stay bare and the output is "
+                             "unchanged")
+
+    parser.add_argument("--poll-edges", action="store_true",
+                        help="With --back-edge-yield (implied): a poll loop "
+                             "(one block that only reads memory and compares "
+                             "back to its own start) calls RECOMP_POLL_EDGE "
+                             "with the address it reads, so under "
+                             "RECOMP_DEBUG=cpu=one a poll of a device register "
+                             "the model answers slowly (the NV2A PFB flush, "
+                             "DMA_GET behind PUT) lets a lower thread run. "
+                             "Off by default: the output is unchanged")
 
     parser.add_argument("--join-flags", action="store_true",
                         help="A join whose incoming edges set the flags "
@@ -431,6 +480,9 @@ def main():
         reg_locals=args.reg_locals,
         plain_mem=args.plain_mem,
         join_flags=args.join_flags,
+        split_functions=args.split_functions,
+        back_edge_yield=args.back_edge_yield,
+        poll_edges=args.poll_edges,
     )
     translator.translator.reg_verify = args.reg_verify
     if args.api_fast:
@@ -440,6 +492,14 @@ def main():
         print(f"API fast path (XDK {build}): {len(hooks)} hook(s)"
               + "".join(f"\n  0x{h.va:08X} {h.name} -> {h.handler}" for h in hooks.values())
               + "".join(f"\n  not hooked: {n}" for n in notes), file=sys.stderr)
+    if args.host_overrides is not None:
+        from tools.xdk import host_overrides as HO
+        overrides, notes, build = HO.plan_xbe(args.xbe_path,
+                                              args.host_overrides or HO.TABLE)
+        translator.translator.host_overrides = overrides
+        print(f"Host overrides (XDK {build}): {len(overrides)}"
+              + "".join(f"\n  0x{o.va:08X} {o.name} -> {o.handler}" for o in overrides.values())
+              + "".join(f"\n  not overridden: {n}" for n in notes), file=sys.stderr)
     translator.observed_seeds = _load_observed_seeds(args.seeds)
 
     t_load = time.time() - t0
@@ -615,6 +675,7 @@ def main():
                   f"(addresses called but not detected as functions)",
                   file=sys.stderr)
         _report_unimplemented(stats)
+        _report_function_split(stats)
         for f_path in stats.get("files", []):
             print(f"  {f_path}", file=sys.stderr)
     else:

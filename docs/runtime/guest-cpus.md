@@ -56,3 +56,45 @@ Several `RECOMP_DEBUG` switches go in one variable, comma-separated
 (`src/platform/recomp_env.h`; `RECOMP_DEBUG=help` prints the table).
 Tests: `tests/guest_turn_posix` (the token), `tests/guest_section` (the
 section is found).
+
+# One guest CPU: `RECOMP_DEBUG=cpu=one`
+
+An opt-in second model, beside the one above (rtaranu/xboxrecomp's
+scheduler, MIT; `NOTICE`). Off by default; nothing changes without it.
+`RECOMP_CPU=one` is the older spelling and works too.
+
+With it, every guest thread has a slot in a scheduler that keeps the
+console's rules (`src/kernel/kernel_sched.c`): the highest-priority ready
+thread runs, a 20 ms quantum among equals, wake boosts that wear off,
+suspend and resume as counts. A guest thread runs guest code only while the
+scheduler names it the owner (`src/kernel/kernel_cpu.c`):
+
+- A kernel call that cannot block keeps the CPU. Waits that block, sleeps,
+  file I/O and a contended critical section give it up for their length.
+- The owner hands over at a safe point: a kernel call's entry and return, a
+  lowered spin-wait pass, and, in code generated with `--back-edge-yield`,
+  every loop back edge. Without that flag a thread that loops in guest code
+  with no kernel call keeps the CPU until it makes one.
+- Device interrupts (vblank, APU, OHCI) are posted to the CPU: on an idle
+  CPU the posting thread runs the routine; otherwise the owner does at its
+  next safe point, when the line's IRQL is above the CPU's. DPCs run where
+  the level drops below DISPATCH_LEVEL. The one-CPU gate takes no lock, the
+  wake hand-off (`kernel_wake.c`) is off, and `guest_cpus=token` is ignored
+  (the pin still applies).
+- A clock thread charges the quantum and takes the CPU from an owner that
+  has sat 3 ms in a kernel call not on the blocking list, with a `[CPU]`
+  line naming the ordinal.
+
+Switches: `cpu_settle_ms` (how long a signaller waits for the threads it
+woke; default 2), `cpu_dump=1` (every thread as the scheduler has it).
+The `[CPU]` summary line comes beside the `[NV2A] vblank` line every 600
+vblanks.
+
+A/B: run the same build with and without the switch:
+
+```
+RECOMP_DEBUG=cpu=one ./Takedawn ...
+```
+
+Tests: `tests/kernel_sched` (the scheduler alone), `tests/cpu_one` (real
+threads through the runtime's entry points), `tests/kernel_thunk_reentry`.

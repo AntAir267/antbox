@@ -511,6 +511,21 @@ int main(void)
     CHECK_F("rel y", o.o[NV2A_VSH_O_T0 + 1][1], -3);
     CHECK_F("rel w", o.o[NV2A_VSH_O_T0 + 1][3], -1);
 
+    /* oFog carried (nv2a_vsh_run_fog): a program that does not write oFog
+     * leaves the value it started with; without one it is (0, 0, 0, 1). */
+    {
+        static const float carried[4] = {0.7f, 0.25f, 0.5f, 0.125f};
+        nv2a_vsh_run_fog((const uint32_t (*)[4])prog, 0, cst, 0,
+                         (const float (*)[4])in, carried, &o);
+        CHECK_F("carried oFog.x", o.o[NV2A_VSH_O_FOG][0], 0.7f);
+        CHECK_F("carried oFog.w", o.o[NV2A_VSH_O_FOG][3], 0.125f);
+        CHECK_F("carry, oD0.x untouched", o.o[NV2A_VSH_O_D0][0], 0.0f);
+        nv2a_vsh_run((const uint32_t (*)[4])prog, 0, cst, 0,
+                     (const float (*)[4])in, &o);
+        CHECK_F("uncarried oFog.x", o.o[NV2A_VSH_O_FOG][0], 0.0f);
+        CHECK_F("uncarried oFog.w", o.o[NV2A_VSH_O_FOG][3], 1.0f);
+    }
+
     /* The fixed-function transform as a program (nv2a_vsh_ff_program): a
      * composite in c[0..3] with a real w row, the position divided into
      * pixels with the clip w kept, fog from w, colours and texcoords
@@ -541,6 +556,59 @@ int main(void)
         CHECK_F("ff d0", o.o[NV2A_VSH_O_D0][1], 0.5f);
         CHECK_F("ff d0 w", o.o[NV2A_VSH_O_D0][3], 1.0f);
         CHECK_F("ff t0", o.o[NV2A_VSH_O_T0][1], 0.875f);
+    }
+
+    /* The fog distance the fixed-function program writes under each
+     * SET_FOG_GEN_MODE (xemu vsh-ff.c; hw_goldens Fog_gen FF). Worked by
+     * hand: pos (2, 3, 4, 1) through the modelview rows (1 0 0 10) (0 1 0
+     * 20) (0 0 1 30) (0 0 0 1) is eye (12, 23, 34, 1); the fog plane (0, 0,
+     * 2, 1) gives 69, (0, 0, -2, 1) -67 (ABS_PLANAR too: the hardware takes
+     * no absolute value, Fog_eye_space_W); RADIAL |eye.xyz| =
+     * sqrt(1829); SPEC_ALPHA v4.w clamped to 0..1; FOG_X v5.x. With the
+     * modelview's last row (0 0 0 2) eye w is 2 and the eye position is
+     * halved first (hw_goldens Fog_eye_space_W): planar 2 * 17 + 1 = 35,
+     * radial sqrt(1829) / 2. */
+    {
+        static const struct { uint32_t gen; float plane_z, spec_a, ew, want; const char *what; } k[] = {
+            { 2,  2.0f, 0.5f, 1, 69.0f,  "planar" },
+            { 3, -2.0f, 0.5f, 1, -67.0f, "abs planar" },
+            { 1,  2.0f, 0.5f, 1, 42.766809f, "radial" },
+            { 0,  2.0f, 1.5f, 1, 1.0f,   "spec alpha over 1" },
+            { 0,  2.0f, -0.5f, 1, 0.0f,  "spec alpha below 0" },
+            { 0,  2.0f, 0.25f, 1, 0.25f, "spec alpha" },
+            { 6,  2.0f, 0.5f, 1, 7.0f,   "fog x" },
+            { 2,  2.0f, 0.5f, 2, 35.0f,  "planar, eye w 2" },
+            { 1,  2.0f, 0.5f, 2, 21.383404f, "radial, eye w 2" },
+        };
+        static const float mv[4][4] = {
+            { 1, 0, 0, 10 }, { 0, 1, 0, 20 }, { 0, 0, 1, 30 }, { 0, 0, 0, 1 } };
+        static const float rows[4][4] = {
+            { 10, 0, 0, 5 }, { 0, -10, 0, 7 }, { 0, 0, 100, 1 }, { 0, 0, 1, 2 } };
+        int j;
+        for (j = 0; j < (int)(sizeof k / sizeof k[0]); j++) {
+            uint32_t ff[NV2A_VSH_SLOTS][4];
+            Nv2aFfpConfig cfg;
+            uint32_t len;
+            char what[64];
+            memset(&cfg, 0, sizeof cfg);
+            cfg.fog_enable = 1;
+            cfg.fog_gen = k[j].gen;
+            len = nv2a_vsh_ff_program_cfg(ff, NV2A_VSH_SLOTS, &cfg);
+            memset(cst, 0, sizeof cst);
+            memset(in, 0, sizeof in);
+            memcpy(cst, rows, sizeof rows);
+            memcpy(&cst[8], mv, sizeof mv);
+            cst[11][3] = k[j].ew;
+            cst[0x39][2] = k[j].plane_z; cst[0x39][3] = 1;
+            in[0][0] = 2; in[0][1] = 3; in[0][2] = 4; in[0][3] = 1;
+            in[4][3] = k[j].spec_a;
+            in[5][0] = 7;
+            nv2a_vsh_run((const uint32_t (*)[4])ff, 0, cst, 0,
+                         (const float (*)[4])in, &o);
+            snprintf(what, sizeof what, "ff fog gen %s", k[j].what);
+            if (!len || !o.ok) { printf("FAIL: %s: program did not finish\n", what); failures++; }
+            CHECK_F(what, o.o[NV2A_VSH_O_FOG][0], k[j].want);
+        }
     }
 
     /* Texture coordinates made by the fixed-function program: stage 0's

@@ -599,6 +599,18 @@ const wchar_t *xbox_LastHostPath(void);
 
 BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, DWORD buf_size);
 
+/* Partition device images (<save>/Partition1-5.img). An image is only as long
+ * as what has been written to it; the partition's size comes from the
+ * synthesised partition table instead, and a read past the image's end reads
+ * zeros up to the partition's end (cdetv/xboxrecomp 702aea61, MIT).
+ * _number: 1-5 when host_path is one of those images, else 0. _bytes:
+ * partition n's size, 0 for any other n. */
+int       xbox_partition_image_number(const xbox_host_char *host_path);
+ULONGLONG xbox_partition_image_bytes(int n);
+/* The partition size behind a handle NtCreateFile opened on one of those
+ * images, 0 for any other handle (kernel_file.c). */
+ULONGLONG xbox_PartitionHandleBytes(HANDLE h);
+
 /*
  * Which tree a guest path lands in, from the same rule that translates it
  * (after the title's own drive links). Prints nothing and creates nothing,
@@ -840,6 +852,124 @@ void      xbox_FrametimeGpu(double gpu_ms, double tu_ms, double tu_pred);
 int       xbox_FrametimeOn(void);
 
 /* ============================================================================
+ * The one guest CPU (kernel_cpu.c, RECOMP_DEBUG=cpu=one or RECOMP_CPU=one;
+ * rtaranu/xboxrecomp 847b2963, adapted). Opt-in: off, every entry point
+ * below returns at once (0 or -1) and changes nothing, and the default model
+ * (the pin, the one-CPU gate, irq safe points, the wake hand-off) runs as
+ * before. On, kernel_sched.c's scheduler decides which guest thread runs
+ * guest code, by priority, quantum and suspend count; interrupt routines
+ * and DPCs run on the CPU's holder; the gate takes no lock.
+ * docs/runtime/guest-cpus.md has the A/B.
+ * ============================================================================ */
+
+/* Where the CPU is given up or offered (xbox_CpuRelease's kind). */
+enum { XBOX_GUEST_CPU_KERNEL = 0, XBOX_GUEST_CPU_PREEMPT = 1 };
+
+int      xbox_CpuOne(void);
+void     xbox_CpuReloadConfig(void);            /* tests */
+/* The creating thread makes the new thread's slot (so a resume or a
+ * priority can name it at once), binds the host handles the title may use
+ * for it, and the new thread adopts the slot before it joins. */
+int      xbox_CpuThreadCreate(int suspended);   /* the slot, -1 when off */
+void     xbox_CpuThreadBind(int id, HANDLE h);
+void     xbox_CpuThreadBindHandle(HANDLE known, HANDLE also);   /* a duplicate */
+void     xbox_CpuThreadAdopt(int id);
+void     xbox_CpuThreadDrop(int id);
+/* 1 when the handle names a guest thread and the scheduler did it. */
+int      xbox_CpuSuspend(HANDLE h, unsigned long *prev);
+int      xbox_CpuResume(HANDLE h, unsigned long *prev);
+int      xbox_CpuSetPriority(HANDLE h, int relative, int *prev);   /* the base */
+int      xbox_CpuGetPriority(HANDLE h, int *relative);             /* the base */
+int      xbox_CpuSetCurrentPriority(HANDLE h, int priority, int *prev);
+int      xbox_CpuSetNoBoost(HANDLE h, int disable, int *prev);
+int      xbox_CpuBoost(HANDLE h, int increment);
+/* The guest thread object of a slot, or of the calling thread: the
+ * scheduler's Priority, BasePriority and DisableBoost are written into it
+ * (KTHREAD +0x32, +0x70, +0x73) as they change. */
+void     xbox_CpuThreadObject(int id, uint32_t va);
+void     xbox_CpuThreadObjectSelf(uint32_t va);
+/* For a game's hand-written code on a guest thread that is about to block
+ * on the host outside a kernel call (its own lock, a sleep): the CPU goes
+ * to the next thread for that long. Leave takes what Enter returned. */
+int      xbox_GuestHostCallEnter(void);
+void     xbox_GuestHostCallLeave(int entered);
+/* A guest thread starts (Join) and ends (Part) running guest code. */
+void     xbox_CpuJoin(void);
+void     xbox_CpuPart(void);
+int      xbox_CpuHeld(void);
+/* Around a kernel call (the thunk): Release at its entry, with the ordinal
+ * as `where` (1: the caller is to call Acquire at its return), Acquire at
+ * its return. A call on the blocking list gives the CPU up; the others keep
+ * it unless they block (xbox_CpuBlocked, xbox_CpuWaitBegin). */
+int      xbox_CpuRelease(int kind, uint32_t where);
+void     xbox_CpuAcquire(void);
+void     xbox_CpuBlocked(void);
+void     xbox_CpuBlockedOn(void *key);          /* ... on a lock a leave signals */
+/* A guest wait. A wait satisfied at once, or with a zero timeout, keeps the
+ * CPU: Begin answers it (1, the result in *r). Else the CPU is given up for
+ * the wait's length (0), and the caller waits on the host as before. */
+int      xbox_CpuWaitBegin(const HANDLE *h, DWORD n, BOOL all, DWORD ms,
+                           BOOL alertable, DWORD *r);
+DWORD    xbox_CpuWait(const HANDLE *h, DWORD n, BOOL all, DWORD ms, BOOL alertable);
+int      xbox_CpuSleep(int zero);
+/* After a host signal on h (count 0: an event; else the most it wakes),
+ * with the wake's priority increment (xsched_boost). */
+void     xbox_CpuSignalled(HANDLE h, int count, int increment);
+/* A loop back edge (RECOMP_BACK_EDGE) and a lowered spin-wait pass: the
+ * owner hands over here when a switch is due, and runs what is posted. */
+extern volatile int32_t g_xbox_guest_cpu_preempt;
+void     xbox_CpuPreempt(uint32_t va);
+int      xbox_CpuEnterCallback(void);
+void     xbox_CpuLeaveCallback(int was);
+typedef struct {
+    long switches;      /* times the CPU went to another thread */
+    long preempts;      /* of those, at a loop back edge */
+    long blocks;        /* blocking calls that gave the CPU up */
+    long waits;         /* times a ready thread waited for the CPU */
+    long wait_us, max_wait_us;
+    long ready_ms;      /* milliseconds with a thread ready and not running */
+    long samples_call;  /* of those, the owner in a kernel call */
+    long samples_guest; /* and at a back edge of guest code */
+    long taken;         /* CPU taken from an owner stuck in a kernel call */
+    long settles;       /* signals that waited for the threads they woke */
+    long settle_misses; /* of those, given up after the time limit */
+    long isrs;          /* interrupt routines run on the CPU */
+    long dpc_drains;    /* DPC queue drains on the CPU */
+    long idle_holds;    /* times a device or the timer thread held the idle CPU */
+    long dev_waits;     /* device waits that gave the CPU to a ready thread */
+    long dev_wait_us;   /* their length */
+    uint32_t taken_ordinal;
+} XboxCpuStats;
+/* A poll loop on a device register the model answers slowly (code lifted
+ * with --poll-edges; rtaranu 8cd1aa24): with a thread ready at any
+ * priority, the owner gives the CPU up until the device's next change
+ * (xbox_CpuDeviceEvent, from the device model) or 1 ms. 1 if it gave the
+ * CPU up. */
+int      xbox_CpuDeviceWait(uint32_t va);
+void     xbox_CpuDeviceEvent(void);
+/* The register list (xbox_memory_layout.c): a name for a register on it,
+ * else NULL; and whether a poll of it waits on the model now. */
+const char *xbox_DevicePollName(uint32_t addr);
+int      xbox_DevicePollSlowNow(uint32_t addr);
+extern volatile int32_t g_xbox_guest_cpu_ready;
+void     xbox_CpuPoll(uint32_t va, uint32_t addr);
+/* Interrupt level, lines and DPCs on the one CPU (kernel_cpu.c). The level
+ * counts only on the CPU's holder; the rest from any thread. */
+void     xbox_CpuIrql(int irql);
+void     xbox_CpuPost(int line, int irql);      /* a device line */
+void     xbox_CpuDpcQueued(void);
+void     xbox_CpuMarkDpcThread(void);           /* the timer thread */
+void     xbox_CpuIdleDeliver(void);             /* the timer thread's pass */
+/* What the holder runs (kernel_hal.c): a posted line's routine, the DPC
+ * queue (kernel_bridge.c drains it on the calling thread). */
+void     xbox_IrqRunLine(int line);
+void     xbox_IrqRunDpcs(void);
+void     xbox_DpcDrainHere(void);
+int      xbox_DpcQueue(uint32_t dpc, uint32_t arg1, uint32_t arg2);   /* KeInsertQueueDpc */
+void     xbox_CpuStatsGet(XboxCpuStats *out, int reset);
+void     xbox_CpuReport(void);
+
+/* ============================================================================
  * Synchronization (kernel_sync.c)
  * ============================================================================ */
 
@@ -900,6 +1030,11 @@ void    xbox_IrqlLeaveInterrupt(int saved);
 int     xbox_IrqlThisThreadBlocksDpcs(void);
 /* This thread's IRQL (KPCR.Irql), for tests and reports. */
 int     xbox_IrqlCurrent(void);
+/* The KINTERRUPT a title connected on a bus level, or 0, and the IRQL its
+ * routine runs at: the one KeInitializeInterrupt was given (+12), or 16 for
+ * one at or below DISPATCH_LEVEL (kernel_bridge.c). */
+uint32_t xbox_GetConnectedInterrupt(uint32_t vector);
+int     xbox_InterruptIrql(uint32_t kint);
 
 /* Device interrupts on the one-CPU gate holder (kernel_hal.c).
  *

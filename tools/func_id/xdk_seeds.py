@@ -49,13 +49,14 @@ LIB_CALLER_CATEGORY = {
 
 def _seed(name: str, lib: str, method: str, confidence: float, source: str) -> dict:
     crt = lib.upper() in CRT_LIBS
+    rw = lib == "RenderWare"     # tools.rw scan --json (the RW catalogue)
     return {
-        "category": "crt" if crt else "xdk",
+        "category": "crt" if crt else "rw_named" if rw else "xdk",
         "subcategory": lib,
         "name": name,
         "library": lib,
         "confidence": round(float(confidence), 3),
-        "method": "xdk_" + method,
+        "method": ("rw_" if rw else "xdk_") + method,
         "source": source,
     }
 
@@ -100,6 +101,20 @@ def from_json(data, min_confidence: float = LEVELS["high"]) -> Dict[int, dict]:
 def load(path: str, min_confidence: float = LEVELS["high"]) -> Dict[int, dict]:
     with open(path, encoding="utf-8") as f:
         return from_json(json.load(f), min_confidence)
+
+
+def run_rw(xbe_path: str, min_confidence: float = LEVELS["high"]) -> Dict[int, dict]:
+    """Run the RenderWare catalogue (tools/rw) on the XBE: seeds from its
+    names, category rw_named."""
+    from tools.rw import catalogue, version
+    from tools.xdk.image import Image
+    img = Image.from_xbe(xbe_path)
+    rw = version.detect_image(img)
+    if not rw:
+        return {}
+    img.sweep()
+    out = catalogue.scan(img, rw)
+    return from_json(out, min_confidence)
 
 
 def run_matcher(xbe_data: bytes, build: Optional[int] = None,

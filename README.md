@@ -11,14 +11,38 @@ toolkit of [Takedawn](https://github.com/xenophobentx/takedawn).** GitHub doesn'
 link because this repository started fresh, so it's stated here; see
 [Credits and license](#credits-and-license) for the full line of projects.
 
-It's what these ports are built on:
+## Development stage
 
-- Wreckless: The Yakuza Missions
-- Double-S.T.E.A.L 2: Second Clash
-- MechAssault 2: Lone Wolf
+**Alpha.** AntBox is under heavy development and changes every day. No game built on it has been
+played through to the end. Use it to experiment, not to play.
 
-**AntBox contains no game.** There are no game files, executables or generated code from a
-game here. To build a port, you need your own copy of the game.
+How it's tested:
+- **Before each release,** every port that uses AntBox is built against it and its scripted smoke
+  route is run automatically: Linux, Vulkan, NVIDIA and AMD GPUs.
+- **Renderers:** about 1,600 checks compare the renderers against frames captured on a real Xbox
+  (`tests/hw_goldens`), plus unit tests for the kernel, audio, USB, the translator and the tools.
+- **Not tested:** Windows, macOS and Android builds. The xboxrecomp code for them is still here,
+  but nobody builds or tests it.
+
+## Games
+
+AntBox contains no game. Each port lives in its own repository and needs your own copy of the game.
+
+| Game | How far it gets | How it's been tested | Not yet tested or known broken |
+|---|---|---|---|
+| [Wreckless: The Yakuza Missions](https://github.com/AntAir267/wreckless-recomp) | Playable through the first missions | Missions A-1, A-2 and B-1 played by hand (NVIDIA and AMD); scripted title, demo and mission drive on every AntBox update | Not played to the end; one cutscene ends at once; rarely, sound stops |
+| [Double-S.T.E.A.L 2: Second Clash](https://github.com/AntAir267/double-steal-2-recompiled) | Menus, demo and mission 1 play | Mission 1 by hand on an AMD handheld PC and a Steam Deck; scripted mission 1 drive | Most missions untested; never finished |
+| MechAssault 2: Lone Wolf | Mission 1 plays | Scripted 4-minute run into Mission 1, NVIDIA and AMD | Later missions unseen; split-screen join broken |
+| [Test Drive: Eve of Destruction](https://github.com/AntAir267/eve-of-destruction-recomp) | Menus into a race; the car drives | Scripted drive into a race on NVIDIA and AMD | Laps never finished; not played by hand |
+| Test Drive (2002) | Menus into a Quick Race, to the results screen | Scripted race; front-end soak test | A second race can crash; not played by hand |
+| Mercenaries: Playground of Destruction | Menus into the first level; the player walks | Scripted run on AMD | NVIDIA run pending; not played by hand |
+| BLACK | Mission 1 loads and draws | Scripted 8-minute run | Moving and shooting not tried |
+| Maximum Chase | Reaches stage 1 gameplay | Scripted logos and title; gameplay by hand on one PC | Stage 1 graphics are wrong; sound unchecked |
+| [Midtown Madness 3](https://github.com/AntAir267/mm3-antbox) | Title screen | Early test runs only | Nearly everything |
+
+Each port's own README has the details. A game without a link has no public repository yet.
+
+There are no game files, executables or generated code from a game here.
 
 ## What's different from xboxrecomp
 
@@ -66,7 +90,7 @@ new project doesn't choose a backend by itself.
 ## How changes get here
 
 This repository's history starts at its first public commit. Work happens in a private
-repository, and each change is copied here after it passes the checks of the games above.
+repository, and each release is copied here after it passes the checks of the games above.
 
 ## Credits and license
 

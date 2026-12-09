@@ -58,6 +58,20 @@ void nv2a_vsh_run(const uint32_t prog[NV2A_VSH_SLOTS][4], uint32_t start,
                   float c[NV2A_VSH_CONSTANTS][4], int const_write,
                   const float v[NV2A_VSH_INPUTS][4], Nv2aVshOut *out);
 
+/* The same with oFog starting at fog_in (NULL: (0, 0, 0, 1)) instead of
+ * (0, 0, 0, 1). On the NV2A a program that does not write oFog leaves the
+ * value the previous program gave it [verified: nxdk_pgraph_tests
+ * Fog_carryover goldens (CC0), right column fogged as the left; xemu
+ * aa54c34 "nv2a: Implement vsh register carryover", pgraph/vertex.c
+ * pgraph_vsh_carryover_update, glsl/vsh.c "oFog = vshCarryFog"]. Only oFog:
+ * the temporaries R0..R11 and the other outputs start each vertex as
+ * above; the commit's hardware tests found the carry-over specific to oFog.
+ * The executor keeps the carried value (nv2a_pb_vsh.fog_carry). */
+void nv2a_vsh_run_fog(const uint32_t prog[NV2A_VSH_SLOTS][4], uint32_t start,
+                      float c[NV2A_VSH_CONSTANTS][4], int const_write,
+                      const float v[NV2A_VSH_INPUTS][4], const float fog_in[4],
+                      Nv2aVshOut *out);
+
 /* One instruction as text, for traces and tests. Returns `buf`. */
 char *nv2a_vsh_disasm(const uint32_t insn[4], char *buf, int size);
 
@@ -121,7 +135,33 @@ typedef struct {
     uint32_t light_ctl;            /* SET_LIGHT_CONTROL: bit 0 separate specular, bit 16 local eye */
     int      specular_enable;      /* SET_SPECULAR_ENABLE */
     uint32_t lrow;                 /* first constant row of the light block */
+    int      fog_enable;           /* SET_FOG_ENABLE */
+    uint32_t fog_gen;              /* SET_FOG_GEN_MODE: 0 spec alpha, 1 radial, 2 planar,
+                                    * 3 abs planar, 6 fog x */
+    int      two_side;             /* SET_LIGHT_TWO_SIDE_ENABLE: oB0/oB1 lit too (below) */
 } Nv2aFfpConfig;
+/* Two-sided lighting (SET_LIGHT_TWO_SIDE_ENABLE, lit): oB0/oB1 are the same
+ * lighting with the normal negated, the back light colours
+ * (SET_BACK_LIGHT_*_COLOR), the back scene ambient, emission, material
+ * alpha and specular factors (0x17A0, 0x17B0, 0x17AC, 0x1E28) and the back
+ * SET_COLOR_MATERIAL fields (bits 8-15), whose vertex sources are still the
+ * front diffuse and specular (v3, v4) [verified: hw goldens
+ * Lighting_Two_Sided TwoSidedLighting, BackMaterialSource(Alpha), whose
+ * descriptions say so]. Unlit, oB0/oB1 are the vertex's back colours (v7,
+ * v8). Their rows: nv2a_vsh_ff_back_row. */
+#define NV2A_FFP_BACK_SHARED 3
+/* The row, from lrow, of light i's three back colour rows (ambient,
+ * diffuse, specular) under the light mask: the 20 rows past the front
+ * block hold the three shared back rows (specular factors, scene ambient
+ * with the back alpha, emission) and lights 0-4; lights 5-7 take the block
+ * of a light the mask leaves off (three to a block). -1: no room (the
+ * caller drops lights until it fits). */
+int nv2a_vsh_ff_back_row(uint32_t lights, int i);
+/* mov oX, vX for every output register X (oPos v0, oD0 v3 .. oT3 v12):
+ * the outputs of a program already run (nv2a_vsh_run) drawn as inputs, for
+ * a renderer that draws a batch the executor has rewritten (CYLWRAP on the
+ * GPU paths, nv2a_pb_exec.c). Returns its length in slots. */
+uint32_t nv2a_vsh_passthrough_program(uint32_t prog[][4], uint32_t max_slots);
 /* The program for cfg; 0 if it does not fit max_slots. */
 uint32_t nv2a_vsh_ff_program_cfg(uint32_t prog[][4], uint32_t max_slots,
                                  const Nv2aFfpConfig *cfg);
@@ -138,6 +178,12 @@ typedef struct {
     float pos[8][3], atten[8][3];               /* SET_LIGHT_LOCAL_POSITION / _ATTENUATION */
     float scene_amb[3], emission[3], mat_alpha; /* SET_SCENE_AMBIENT_COLOR, SET_MATERIAL_EMISSION/_ALPHA */
     float spec_params[6];                       /* SET_SPECULAR_PARAMS: L, M, N used */
+    /* The back side (two-sided lighting): SET_BACK_LIGHT_{AMBIENT,DIFFUSE,
+     * SPECULAR}_COLOR (0x0C00 + 0x40 a light), SET_SCENE_AMBIENT_COLOR_BACK
+     * (0x17A0), SET_MATERIAL_EMISSION_BACK (0x17B0), SET_BACK_MATERIAL_ALPHA
+     * (0x17AC), SET_SPECULAR_PARAMS_BACK (0x1E28). */
+    float bamb[8][3], bdif[8][3], bspc[8][3];
+    float bscene_amb[3], bemission[3], bmat_alpha, bspec_params[6];
 } Nv2aFfpLights;
 /* The rows the lit program reads, NV2A_FFP_LIGHT_ROWS of them, into rows:
  * four shared ((0, 1, 10000, 0), the specular factors as (M, 1, N, L), the
@@ -146,6 +192,10 @@ typedef struct {
  * vector, position, attenuation with the range in w, ambient, diffuse,
  * specular, spot direction, spot falloff as (M, 1, N, L). */
 void nv2a_vsh_ff_light_rows(const Nv2aFfpLights *l, float rows[][4]);
+/* The back rows (nv2a_vsh_ff_back_row) for the lights in `lights`, into the
+ * same rows (from lrow; room for NV2A_VSH_CONSTANTS - lrow), after
+ * nv2a_vsh_ff_light_rows: they may take a disabled light's block. */
+void nv2a_vsh_ff_back_rows(const Nv2aFfpLights *l, uint32_t lights, float rows[][4]);
 /* xemu's reset values (pgraph.c): the spot falloffs and specular params
  * (0, -0.494592, 1.494592), the rest zero. */
 void nv2a_vsh_ff_lights_reset(Nv2aFfpLights *l);

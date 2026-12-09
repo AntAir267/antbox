@@ -1022,13 +1022,24 @@ static void print_regs(const uint32_t r[9])
  * a crash may have the memory itself in question, and the watchdog's
  * thread is not a fault handler, so it can take its time. */
 
-/* The guest RAM address a register value stands for: RAM and its mirrors
- * (the contiguous 0x80000000 view among them) wrap at the mapped size. */
+/* The guest address a register value stands for: RAM and its mirrors wrap
+ * at the mapped size; the contiguous window at 0x80000000 is its own
+ * storage here (xbox_memory_layout.c), so it is shown as itself.
+ *
+ * It was folded onto RAM like a mirror. Mercenaries' one-pad hang report
+ * then showed a game object (a vtable, 1.0f) at "ebx=8058D670 (ram
+ * 0058D670)": RAM inside the image, not the USB endpoint descriptor XPP
+ * was walking, which is in the window and was intact. It read as the
+ * descriptor overwritten. */
 static int guest_ram_addr(uint32_t v, uint32_t *pa)
 {
     uint64_t size = xbox_GetMappedSize();
     if (!g_xbox_mem_offset || !size || v >= 0xF0000000u)
         return 0;                       /* MMIO, the BIOS, the kernel's */
+    if (v >= XBOX_CONTIG_BASE && v - XBOX_CONTIG_BASE < XBOX_CONTIG_SIZE) {
+        *pa = v;
+        return 1;
+    }
     if ((size & (size - 1)) == 0)
         v &= (uint32_t)(size - 1);
     else if (v >= size)
@@ -1053,9 +1064,19 @@ static void reg_windows(const uint32_t r[9])
         if (!r[k] || !guest_ram_addr(r[k], &pa))
             continue;
         lo = (pa & ~15u) >= 0x80 ? (pa & ~15u) - 0x80 : 0;
-        if ((uint64_t)lo + 256 > size)
-            lo = (uint32_t)(size - 256);
-        xbox_crash_printf("  mem %s=%08X (ram %08X):\n", names[k], r[k], pa);
+        if (pa >= XBOX_CONTIG_BASE) {           /* the window, in its bounds */
+            if (lo < XBOX_CONTIG_BASE)
+                lo = XBOX_CONTIG_BASE;
+            if ((uint64_t)lo + 256 > (uint64_t)XBOX_CONTIG_BASE + XBOX_CONTIG_SIZE)
+                lo = XBOX_CONTIG_BASE + XBOX_CONTIG_SIZE - 256;
+            xbox_crash_printf("  mem %s=%08X (contiguous window):\n",
+                              names[k], r[k]);
+        } else {
+            if ((uint64_t)lo + 256 > size)
+                lo = (uint32_t)(size - 256);
+            xbox_crash_printf("  mem %s=%08X (ram %08X):\n", names[k], r[k],
+                              pa);
+        }
         for (a = lo; a < lo + 256; a += 16) {
             const uint8_t *b = guest_ptr(a);
             char line[96];

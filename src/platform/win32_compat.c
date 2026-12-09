@@ -678,6 +678,7 @@ typedef struct w32_object {
     struct timespec waitable_due_time;
     int             waitable_triggered;
     int             waitable_armed;
+    LONG            waitable_period_ms;   /* 0: one-shot */
 
     /* file mapping / fd-backed file handle */
     int             fd;
@@ -686,6 +687,11 @@ typedef struct w32_object {
     dev_t           fd_dev;           /* what fd was opened on (BO-221) */
     ino_t           fd_ino;
     int             fd_told;
+    /* NT delete on close (FileDispositionInformation): the file goes when
+     * its last handle closes, and until then the mark can be taken back.
+     * Kept on every open handle of the file (same fd_dev/fd_ino), so the
+     * mark is the file's, as on NT. See w32_handle_set_delete. */
+    int             delete_pending;
 } w32_object;
 
 /* pseudo handles for "current thread"/"current process" */
@@ -863,8 +869,39 @@ static void obj_release(w32_object *o)
     if (left > 0)
         return;
     if (o->kind == K_FILE) {
+        int del = 0;
         fd_disown(o);
+        if (o->delete_pending) {
+            /* Another handle on the same file still open: the file stays,
+             * delete-pending, until that one closes. A handle opened after
+             * the mark takes it over too (NT would have refused the open). */
+            int i, other = 0;
+            del = 1;
+            if (o->fd_dev || o->fd_ino) {
+                pthread_mutex_lock(&s_fd_mu);
+                for (i = 0; i < FD_OWN_MAX; i++) {
+                    w32_object *p = s_fd_owner[i];
+                    if (p && p != o && p->kind == K_FILE
+                        && p->fd_dev == o->fd_dev && p->fd_ino == o->fd_ino) {
+                        p->delete_pending = 1;
+                        other = 1;
+                    }
+                }
+                pthread_mutex_unlock(&s_fd_mu);
+            }
+            if (other)
+                del = 0;
+        }
         if (o->fd >= 0) close(o->fd);
+        if (del && o->file_path) {
+            /* Only the file this handle was opened on: if the name has since
+             * been given to another file, that one stays. */
+            struct stat st;
+            if (stat(o->file_path, &st) == 0
+                && (!(o->fd_dev || o->fd_ino)
+                    || (st.st_dev == o->fd_dev && st.st_ino == o->fd_ino)))
+                unlink(o->file_path);
+        }
         free(o->file_path);
     } else if (o->kind == K_FILEMAP) {
         if (o->fd >= 0) close(o->fd);
@@ -911,6 +948,26 @@ const char *w32_handle_path(HANDLE h)
 {
     w32_object *o = (w32_object *)h;
     return (w32_maybe_object(h) && o->kind == K_FILE) ? o->file_path : NULL;
+}
+
+int w32_handle_set_delete(HANDLE h, int on)
+{
+    w32_object *o = (w32_object *)h;
+    int i;
+
+    if (!w32_maybe_object(h) || o->kind != K_FILE)
+        return -1;
+    pthread_mutex_lock(&s_fd_mu);
+    o->delete_pending = on ? 1 : 0;
+    if (o->fd_dev || o->fd_ino)
+        for (i = 0; i < FD_OWN_MAX; i++) {
+            w32_object *p = s_fd_owner[i];
+            if (p && p != o && p->kind == K_FILE
+                && p->fd_dev == o->fd_dev && p->fd_ino == o->fd_ino)
+                p->delete_pending = o->delete_pending;
+        }
+    pthread_mutex_unlock(&s_fd_mu);
+    return 0;
 }
 
 void w32_handle_set_path(HANDLE h, const char *host_path)
@@ -1055,6 +1112,17 @@ static int waitable_due(w32_object *o)
     clock_gettime(CLOCK_REALTIME, &now);
     if (timespec_before(&now, &o->waitable_due_time)) return 0;
     o->waitable_triggered = 1;
+    /* Periodic: the next due time, past now. Ticks missed while nobody
+     * waited are not queued up, as on Win32 and NT: the timer is just
+     * signalled. */
+    if (o->waitable_period_ms > 0) {
+        long long step = (long long)o->waitable_period_ms * 1000000LL;
+        do {
+            long long ns = o->waitable_due_time.tv_nsec + step;
+            o->waitable_due_time.tv_sec  += (time_t)(ns / 1000000000LL);
+            o->waitable_due_time.tv_nsec  = (long)(ns % 1000000000LL);
+        } while (!timespec_before(&now, &o->waitable_due_time));
+    }
     return 1;
 }
 
@@ -1116,7 +1184,12 @@ static DWORD wait_single(w32_object *o, DWORD ms)
         switch (o->kind) {
         case K_EVENT: if (!o->manual_reset) o->signaled = 0; o->taker = GetCurrentThreadId(); break;
         case K_WAITABLE_TIMER:
-            if (!o->waitable_manual_reset) { o->waitable_triggered = 0; o->waitable_armed = 0; }
+            /* Auto-reset: this wait took the signal; a periodic timer stays
+             * armed for its next tick. */
+            if (!o->waitable_manual_reset) {
+                o->waitable_triggered = 0;
+                if (o->waitable_period_ms <= 0) o->waitable_armed = 0;
+            }
             break;
         case K_SEM:   o->sem_count--; break;
         case K_MUTEX: o->mtx_owner = GetCurrentThreadId(); o->mtx_recursion++; break;
@@ -1411,11 +1484,56 @@ static DWORD_PTR process_mask_capture(void)
     return mask;
 }
 
+/* Each shim thread's alternate signal stack. The games' fault handlers are
+ * installed with SA_ONSTACK, but only the main thread had a stack to run them
+ * on: a guest thread whose own stack overflowed died without a report.
+ * 256 KiB as the games give the main thread (trapped-MMIO device work runs on
+ * it too), plus a guard page; mapped NORESERVE, so untouched pages cost
+ * nothing. (Idea from sloppy-seconds/xboxrecomp 03f67b20, MIT.) */
+#define W32_ALTSTACK_BYTES ((size_t)256 << 10)
+
+static void *altstack_install(void)
+{
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    uint8_t *m = (uint8_t *)mmap(NULL, W32_ALTSTACK_BYTES + page,
+                                 PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+                                 -1, 0);
+    stack_t ss;
+    if (m == (uint8_t *)MAP_FAILED)
+        return NULL;
+    mprotect(m, page, PROT_NONE);                 /* the stack grows down to it */
+    memset(&ss, 0, sizeof ss);
+    ss.ss_sp   = m + page;
+    ss.ss_size = W32_ALTSTACK_BYTES;
+    if (sigaltstack(&ss, NULL) != 0) {
+        munmap(m, W32_ALTSTACK_BYTES + page);
+        return NULL;
+    }
+    return m;
+}
+
+static void altstack_release(void *m)
+{
+    stack_t ss;
+    if (!m)
+        return;
+    memset(&ss, 0, sizeof ss);
+    ss.ss_flags = SS_DISABLE;
+    sigaltstack(&ss, NULL);
+    munmap(m, W32_ALTSTACK_BYTES + (size_t)sysconf(_SC_PAGESIZE));
+}
+
 static void *thread_trampoline(void *arg)
 {
     w32_object *o = (w32_object *)arg;
+    void *alt;
     t_self_obj = o;
     t_tid      = o->tid;
+
+    alt = altstack_install();
+    /* Released on return and on ExitThread's pthread_exit alike. */
+    pthread_cleanup_push(altstack_release, alt);
 
 #if defined(__linux__)
     /* The process mask, not the creator's: see process_mask_capture. */
@@ -1447,6 +1565,7 @@ static void *thread_trampoline(void *arg)
     pthread_mutex_unlock(&o->lock);
 
     obj_release(o);   /* drop the trampoline's reference */
+    pthread_cleanup_pop(1);
     return NULL;
 }
 
@@ -1469,8 +1588,16 @@ HANDLE CreateThread(LPSECURITY_ATTRIBUTES sa, SIZE_T stackSize,
      * Nothing joins: waits go by ->exited. (spriteice/xboxrecomp 703b5e8,
      * MIT.) */
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    if (stackSize)
-        pthread_attr_setstacksize(&attr, stackSize < 65536 ? 65536 : stackSize);
+    /* Win32 takes stackSize as the initial commit; the reservation comes
+     * from the executable, so a thread can grow well past it. The guest asks
+     * for the Xbox default of 64 KiB, and lifted code, which calls natively
+     * and goes deep, overflowed that at the first interrupt. Reserve at
+     * least 16 MiB: Linux commits stack pages only as they are touched.
+     * (BeyondTomrrow/xboxrecomp 62057cf1, MIT.) */
+    {
+        const SIZE_T reserve = (SIZE_T)16 << 20;
+        pthread_attr_setstacksize(&attr, stackSize > reserve ? stackSize : reserve);
+    }
 
     if (pthread_create(&o->thread, &attr, thread_trampoline, o) != 0) {
         pthread_attr_destroy(&attr);
@@ -1809,8 +1936,8 @@ BOOL SetWaitableTimer(HANDLE h, const LARGE_INTEGER *dueTime, LONG period,
     if (!o || o->kind != K_WAITABLE_TIMER || !dueTime) return FALSE;
     pthread_mutex_lock(&o->lock);
     /* Win32 100ns units: negative is relative to now, positive is an absolute
-     * FILETIME. ponytail: period is ignored -- one-shot only, revisit if a
-     * title actually arms a repeating timer. */
+     * FILETIME. period, in ms, re-signals the timer every period after the
+     * first (NtSetTimerEx: a title's 50 ms stream-service tick). */
     if (dueTime->QuadPart <= 0) {
         clock_gettime(CLOCK_REALTIME, &o->waitable_due_time);
         LONGLONG ns = -dueTime->QuadPart * 100LL;
@@ -1826,7 +1953,7 @@ BOOL SetWaitableTimer(HANDLE h, const LARGE_INTEGER *dueTime, LONG period,
         o->waitable_due_time.tv_sec  = (time_t)(unix100ns / 10000000LL);
         o->waitable_due_time.tv_nsec = (long)((unix100ns % 10000000LL) * 100LL);
     }
-    (void)period;
+    o->waitable_period_ms = period > 0 ? period : 0;
     o->waitable_armed = 1;
     o->waitable_triggered = 0;
     pthread_mutex_unlock(&o->lock);

@@ -98,9 +98,9 @@ typedef enum NV2AOutputMapping {
 
 /**
  * Texture-shader mode per stage: the hardware's SET_SHADER_STAGE_PROGRAM
- * field, which is also the XDK's PS_TEXTUREMODES value. Modes above 5 (dot
- * products, bump mapping, ...) are sampled as 2D at (s, t), as the CPU path
- * does.
+ * field, which is also the XDK's PS_TEXTUREMODES value (xemu psh_regs.h);
+ * values from 19 on are the backends' own (a mode and the kind of texture
+ * bound), never the hardware's.
  *
  * A stage with no texture is not zero: xemu's psh.c gives a NONE stage
  * (0, 0, 0, 1), as GL does for an unbound sampler, and titles read its
@@ -118,12 +118,53 @@ typedef enum NV2ATextureMode {
     NV2A_TEXMODE_BUMPENVMAP = 6,     /* 2D at the coordinate + the bump matrix
                                       * times the previous stage's (b, g) */
     NV2A_TEXMODE_BUMPENVMAP_LUM = 7, /* the same, times scale * r + offset */
+    /* Stages 2-3. Not implemented: reads 0, as xemu psh.c (which reports it
+     * unimplemented). What the Texture_BRDF goldens show [verified, the
+     * three frames e0_l0, e0_l1, e1_l0 are identical]: only 614 pixels of
+     * the draw, in the bottom-right corner (x 579-639, y 460-479), colour
+     * R 190-198 G 246 B 202-226 = the stage-3 volume's texel near
+     * (48, 61, 50-56) of 64^3, whatever stages 0-1's cube maps hold; the
+     * test draws fixed-function with TEXCOORD2 never set, so the inputs are
+     * not known well enough to pin down the maths [guess: a 3D lookup at
+     * angles from stages 0-1's eye/light vectors]. Open. */
+    NV2A_TEXMODE_BRDF     = 8,
     NV2A_TEXMODE_DOT_ST   = 9,  /* 2D at (the previous stage's dot, this
                                  * stage's): xemu psh.c PS_TEXTUREMODES_DOT_ST */
+    /* Stages 2-3: this stage's dot; the register reads 0. The pixel's depth
+     * is the dot before over this one (D3D's texm3x2depth), in zeta units,
+     * truncated on a fixed-point zeta (nv2a_dotzw_depth); the GLSL writes
+     * gl_FragDepth, zmax and the fixed-point flag in the stage's unused bump
+     * matrix (pc.bump_mat[n].xy). xemu leaves it as a FIXME (#2512). */
+    NV2A_TEXMODE_DOT_ZW   = 10,
+    /* The three-dot modes. Stage 1 is DOTPRODUCT, stage 2 DOTPRODUCT or
+     * DOT_RFLCT_DIFF; n = (dot1, dot2, dot3), each dot the stage's
+     * coordinate . its input stage's mapped colour (xemu psh.c). A cube
+     * lookup at a zero direction reads texel (0, 0) of the +X face
+     * [measured: nxdk_pgraph_tests_golden_results Texture_cubemap/
+     * DotSTRCubeZeroVector, DotReflect*ZeroVector, CubemapZeroVector]. */
+    NV2A_TEXMODE_DOT_RFLCT_DIFF = 11, /* stage 2: the cube at n (dot3 from
+                                       * stage 3's coordinate and input) */
+    NV2A_TEXMODE_DOT_RFLCT_SPEC = 12, /* stage 3: the cube at n's reflection
+                                       * of the eye e = (T1.w, T2.w, T3.w):
+                                       * 2 n (n.e) / (n.n) - e, zero when
+                                       * n is [measured: the same goldens'
+                                       * "N=1,1,0 E=+Y" reads +X's centre,
+                                       * "N=0,E=+X" texel (0, 0)] */
+    NV2A_TEXMODE_DOT_STR_3D = 13,     /* stage 3: the volume at n (a 2D
+                                       * texture at n.xy, as xemu) */
+    NV2A_TEXMODE_DOT_STR_CUBE = 14,   /* stage 3: the cube at n */
     NV2A_TEXMODE_DPNDNT_AR = 15, /* 2D at the input stage's (a, r) */
     NV2A_TEXMODE_DPNDNT_GB = 16, /* 2D at the input stage's (g, b) */
     NV2A_TEXMODE_DOTPRODUCT = 17, /* no texture: the coordinate . the input
                                    * stage's mapped colour, for DOT_ST; reads 0 */
+    /* Stage 3: DOT_RFLCT_SPEC with the eye SET_EYE_VECTOR (0x181C) gives,
+     * the coordinates' w unused [verified: nxdk_pgraph_tests
+     * texture_cubemap_tests.cpp pushes the eye with NV097_SET_EYE_VECTOR
+     * for its SpecConst cases; the goldens DotReflectSpecConstZeroVector
+     * match DotReflectSpecZeroVector's]. xemu reads 0 (#2469). The
+     * backends pass the eye in pc.bump_mat[3].xyz, stage 3's bump matrix
+     * being unused in this mode. */
+    NV2A_TEXMODE_DOT_RFLCT_SPEC_CONST = 18,
     /* Not a hardware value (those end at 0x12): a CUBEMAP stage whose bound
      * texture is 2D (no CUBEMAP_ENABLE). The hardware still samples it
      * [verified: xemu #1622, fixed by PR #2472; glsl/psh.c remapCubeTo2D]:
@@ -131,7 +172,33 @@ typedef enum NV2ATextureMode {
      * not biased to [0, 1], so the texture's addressing mode decides what
      * the negative half reads. The backends choose it in fs_select. */
     NV2A_TEXMODE_CUBE_2D  = 19,
+    /* The same for the dot modes that look up a cube (xemu psh.c applies
+     * remapCubeTo2D to their directions alike), and DOT_STR_3D with a 2D
+     * texture (n.xy). Not hardware values either; fs_select picks them. */
+    NV2A_TEXMODE_DOT_RFLCT_DIFF_2D = 20,
+    NV2A_TEXMODE_DOT_RFLCT_SPEC_2D = 21,
+    NV2A_TEXMODE_DOT_STR_CUBE_2D = 22,
+    NV2A_TEXMODE_DOT_RFLCT_SPEC_CONST_2D = 23,
+    NV2A_TEXMODE_DOT_STR_3D_2D = 24,
 } NV2ATextureMode;
+
+/* The modes above that sample a cube map (samplerCube) or, in their _2D
+ * forms, a 2D texture at the direction's face coordinates. */
+static inline int nv2a_texmode_is_cube(int m)
+{
+    return m == NV2A_TEXMODE_CUBEMAP || m == NV2A_TEXMODE_DOT_RFLCT_DIFF
+        || m == NV2A_TEXMODE_DOT_RFLCT_SPEC || m == NV2A_TEXMODE_DOT_STR_CUBE
+        || m == NV2A_TEXMODE_DOT_RFLCT_SPEC_CONST;
+}
+
+/* A dot-product mode: the stage computes a dot (xemu psh.c's dot<n>). */
+static inline int nv2a_texmode_is_dot(int m)
+{
+    return m == NV2A_TEXMODE_DOT_ST || m == NV2A_TEXMODE_DOT_ZW
+        || (m >= NV2A_TEXMODE_DOT_RFLCT_DIFF && m <= NV2A_TEXMODE_DOT_STR_CUBE)
+        || m == NV2A_TEXMODE_DOTPRODUCT || m == NV2A_TEXMODE_DOT_RFLCT_SPEC_CONST
+        || (m >= NV2A_TEXMODE_DOT_RFLCT_DIFF_2D && m <= NV2A_TEXMODE_DOT_STR_3D_2D);
+}
 
 /* ================================================================
  * Combiner Stage Input / Output Descriptors
@@ -288,7 +355,8 @@ typedef struct NV2ACombinerState {
      * them as the bilinear filter would (xemu psh.c psh_append_shadowmap).
      * Bit 7: not a shadow buffer but a Z24S8 depth buffer the backend drew,
      * read as LIN_A8R8G8B8 (bits 6 and 1 set too); the shader packs its
-     * depth into the bytes the colour format reads, bit 2 filtered. */
+     * depth into the bytes the colour format reads, bit 2 filtered; bit 3
+     * read as LIN_Y16 twice as wide instead (nv2a_zcolor_kind 2). */
     uint8_t tex_shadow[NV2A_MAX_TEXTURES];
 
     /* Per stage, SET_DOT_RGBMAPPING's map of the input stage's colour for
@@ -304,12 +372,52 @@ typedef struct NV2ACombinerState {
      * them (fs_select). */
     uint8_t debug_show;
 
-    /* 1: the draw W-buffers (CONTROL0 Z_PERSPECTIVE_ENABLE, a clip range);
-     * the GLSL writes the vertex stage's W depth, i_wz, as the pixel's
-     * (D3D8_GLSL_VS_OUT). After debug_show, in what was its padding, so
+    /* Bit 0 (NV2A_RC_WBUFFER): the draw W-buffers (CONTROL0
+     * Z_PERSPECTIVE_ENABLE, a clip range); the GLSL writes the vertex
+     * stage's W depth, i_wz, as the pixel's (D3D8_GLSL_VS_OUT). Bit 1
+     * (NV2A_RC_FLAT): SET_SHADE_MODE FLAT, the colours read `flat`
+     * (D3D8_GLSL_FS_IN_FLAT). Bit 2 (NV2A_RC_AFFINE): SET_CONTROL0
+     * TEXTURE_PERSPECTIVE_ENABLE clear, the inputs `noperspective`
+     * (D3D8_GLSL_FS_IN_AFFINE). After debug_show, in what was its padding, so
      * the key lists on disk keep their layout and read 0 here. */
     uint8_t wbuffer;
+
+    /* Bit 2n: stage n's u reads the border colour, 2n + 1 its v
+     * (nv2a_stage_border_bits), at whatever coordinate the stage samples (a
+     * 2D lookup, dependent or not, a volume's, a cube face's); a volume's p
+     * is NV2A_RC_TEX_BORDER_P in tex_signed. The colour, raw A8R8G8B8, is in
+     * the bits of pc.bump_lum[n].z and pc.bump_lum[n].w is 1 for a linear
+     * filter (the border blends over half a texel of the sampled level), 0
+     * for nearest: both otherwise unused. In the last byte of padding, as
+     * wbuffer. */
+    uint8_t tex_border;
 } NV2ACombinerState;
+
+#define NV2A_RC_WBUFFER 0x01u   /* NV2ACombinerState.wbuffer bits */
+#define NV2A_RC_FLAT    0x02u
+#define NV2A_RC_AFFINE  0x04u   /* CONTROL0 bit 20 clear: D3D8_GLSL_FS_IN_AFFINE */
+/* RECOMP_DEBUG=wbuf_earlyz (nv2a_wbuf_e): a W batch with polygon offset on a
+ * depth buffer that stores E writes E of its i_wz per pixel, B / clip_max
+ * in pc.stip_ctl.w; instead of NV2A_RC_WBUFFER. */
+#define NV2A_RC_WBUF_E  0x08u
+
+/* NV2ACombinerState.tex_signed's upper bits, above the signed mask (0-3),
+ * which the struct's size (the key lists on disk) leaves no other room for:
+ * NV2A_RC_TEX_INSET, the stage's texture carries its own four texels of
+ * border (BORDER_SOURCE texture, nv2a_inset_dim): its coordinate is scaled
+ * by pc.tex_scale[n].xy (logical / stored size) and offset by .zw (4 /
+ * stored size), a volume's r by pc.bump_lum[n].x and .y (unused by a
+ * volume); NV2A_RC_TEX_BORDER_P, a volume's p axis reads the border colour
+ * (as tex_border's u and v). */
+#define NV2A_RC_TEX_INSET    0x10u
+#define NV2A_RC_TEX_BORDER_P 0x20u
+/* A cube map stage's MIN filter, for the zero direction (0, 0, 0), which
+ * the Xbox reads as face +X at s = t = 0 at the largest LOD
+ * [verified: Texture_cubemap CubemapZeroVectorFilters golden]:
+ * NV2A_RC_TEX_MIN_LIN, a tent (the four corner texels, WRAP_REPEAT);
+ * NV2A_RC_TEX_MIN_MIP, a mip mode (the last level, else level 0). */
+#define NV2A_RC_TEX_MIN_LIN  0x40u
+#define NV2A_RC_TEX_MIN_MIP  0x80u
 
 /**
  * Build combiner state from the NV2A's own registers, as the pushbuffer

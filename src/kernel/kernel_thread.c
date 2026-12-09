@@ -183,10 +183,13 @@ NTSTATUS __stdcall xbox_KeDelayExecutionThread(
         return STATUS_INVALID_PARAMETER;
 
     if (Interval->QuadPart == 0) {
-        /* Zero interval = yield the thread's time slice */
-        SwitchToThread();
+        /* Zero interval = yield the thread's time slice (cpu=one: to a ready
+         * thread of the caller's priority or above, kernel_cpu.c) */
+        if (!xbox_CpuSleep(1))
+            SwitchToThread();
         return STATUS_SUCCESS;
     }
+    xbox_CpuSleep(0);   /* cpu=one: the CPU goes to the next thread meanwhile */
 
     if (Interval->QuadPart < 0) {
         /* Negative = relative time in 100ns units. Convert to milliseconds. */
@@ -391,6 +394,17 @@ NTSTATUS __stdcall xbox_NtSuspendThread(
      * the two are not interchangeable: -1 must become an error status rather
      * than a suspend count of 0xFFFFFFFF.
      */
+    {
+        unsigned long count;
+
+        /* On the one guest CPU (cpu=one) a suspend is a count in its
+         * scheduler. */
+        if (xbox_CpuSuspend(ThreadHandle, &count)) {
+            if (PreviousSuspendCount)
+                *PreviousSuspendCount = (ULONG)count;
+            return STATUS_SUCCESS;
+        }
+    }
     prev = SuspendThread(ThreadHandle);
     if (prev == (DWORD)-1) {
         xbox_log(XBOX_LOG_ERROR, XBOX_LOG_THREAD,
@@ -414,6 +428,15 @@ NTSTATUS __stdcall xbox_NtResumeThread(
     DWORD prev;
 
     /* Mirror of NtSuspendThread: (DWORD)-1 is failure, not a count. */
+    {
+        unsigned long count;
+
+        if (xbox_CpuResume(ThreadHandle, &count)) {
+            if (PreviousSuspendCount)
+                *PreviousSuspendCount = (ULONG)count;
+            return STATUS_SUCCESS;
+        }
+    }
     prev = ResumeThread(ThreadHandle);
     if (prev == (DWORD)-1) {
         xbox_log(XBOX_LOG_ERROR, XBOX_LOG_THREAD,
@@ -774,7 +797,16 @@ void xbox_GuestThreadPin(const char *role)
     xbox_FrametimeThread(role);   /* RECOMP_TRACE=frametime samples it */
 
 #if !defined(_WIN32)
-    if (guest_cpus_token()) {
+    if (guest_cpus_token() && xbox_CpuOne()) {
+        /* Two schedulers would deadlock on each other: cpu=one decides. */
+        static int said;
+        if (!said) {
+            said = 1;
+            fprintf(stderr, "  [KERNEL] guest_cpus=token ignored: cpu=one"
+                            " schedules the guest threads\n");
+            fflush(stderr);
+        }
+    } else if (guest_cpus_token()) {
         static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
         InitOnceExecuteOnce(&once, guest_turn_setup, NULL, NULL);
         guest_turn_join();

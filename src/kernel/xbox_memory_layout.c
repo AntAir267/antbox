@@ -18,6 +18,7 @@
 #include "kernel.h"
 #include "kernel_missing.h"
 #include "kernel_pacing.h"
+#include "nv2a_ptimer.h"
 #include "memscan.h"          /* RECOMP_DEBUG=memscan */
 #include "apu/apu_wav.h"  /* the watchdog finalises the WAV dump */
 #include "xbox_crash.h"
@@ -1633,8 +1634,11 @@ static void fence_mirrors_tick(void)
  * executor, or the mirror above), so tracking it here, after the work has been
  * done, gives the same answer the hardware would. Against plain RAM the
  * register stays 0 and the wait only passes when the fence happens to be a
- * multiple of 32. The name is not confirmed; the behaviour is what the wait
- * needs. */
+ * multiple of 32. The register is PGRAPH PATT_COLOR0 (xemu nv2a_regs.h),
+ * which NV044's SET_MONOCHROME_COLOR0 latches: XDK D3D sends that method at
+ * the end of each kick with the fence in bits 2..6, and the executor now
+ * latches it whole as the GPU would (nv2a_pb_exec.c pattern_marker). This
+ * tick stays for a title that waits on the fence without that marker. */
 #define NV2A_PGRAPH_FENCE_MIRROR 0x400B10u
 
 /* The completed-fence word of the first fence-mirror device: what the title
@@ -1781,6 +1785,33 @@ static void framebuffer_probe_tick(void)
 #define NV2A_KICK_REG  0x100410u
 #define NV2A_KICK_BIT  0x00010000u
 static HANDLE g_nv2a_kick_thread;
+
+/* Device polls the NV2A model answers more slowly than the console's GPU
+ * (cpu=one device waits at RECOMP_POLL_EDGE; rtaranu 8cd1aa24). The PFB
+ * flush bit: the console clears it within microseconds (rtaranu's stress
+ * title); here the ack loop does, after the walker's segment. DMA_GET:
+ * rtaranu lists it while a flip is held; this model has no such state, so
+ * it counts while GET is behind PUT, the walker still busy [guess]. NULL:
+ * not a register on the list. */
+const char *xbox_DevicePollName(uint32_t addr)
+{
+    if (addr == XBOX_NV2A_BASE + NV2A_KICK_REG)
+        return "NV2A PFB flush";
+    if (addr == XBOX_NV2A_BASE + NV2A_USER_DMA_GET)
+        return "NV2A DMA_GET";
+    return NULL;
+}
+
+/* Whether a poll of `addr` (on the list) waits on this model now. */
+int xbox_DevicePollSlowNow(uint32_t addr)
+{
+    if (addr == XBOX_NV2A_BASE + NV2A_KICK_REG)
+        return 1;
+    if (addr == XBOX_NV2A_BASE + NV2A_USER_DMA_GET && g_nv2a_memory)
+        return *(volatile uint32_t *)((char *)g_nv2a_memory + NV2A_USER_DMA_GET)
+               != *(volatile uint32_t *)((char *)g_nv2a_memory + NV2A_USER_DMA_PUT);
+    return 0;
+}
 static int g_kick_fast;                      /* RECOMP_FAST_KICK */
 static uint64_t g_kick_seen_ns;              /* first seen set, 0 = not set */
 static uint32_t g_kick_count;
@@ -1823,6 +1854,7 @@ static void kick_nap_us(unsigned us)
 /* The bit was seen clear by whoever cleared it: account the wait. */
 static void kick_cleared(uint64_t now)
 {
+    xbox_CpuDeviceEvent();      /* cpu=one: a device wait on the flush bit */
     uint64_t seen = __atomic_exchange_n(&g_kick_seen_ns, 0, __ATOMIC_ACQ_REL);
     /* A lowered KickOff wait (the title polling the busy bit, tools.recomp
      * --spin-waits) may be sleeping on it: the ack is its wake-up. */
@@ -2218,6 +2250,12 @@ static DWORD WINAPI ke_tick_thread(LPVOID param)
     while (!InterlockedCompareExchange(&g_nv2a_ack_stop, 0, 0)) {
         uint64_t tl0;
         ke_tick_store();
+        /* PTIMER's TIME, on the clock the alarm is checked on: D3D reads it
+         * to place its alarms (nv2a_ptimer.h). Here for KeTickCount's
+         * reason: every millisecond, whatever the GPU is doing. */
+        if (g_nv2a_memory && xbox_PtimerOn())
+            xbox_PtimerPublish((volatile uint8_t *)g_nv2a_memory,
+                               xbox_GuestNowNs());
         tl0 = xbox_TlNow();
         xbox_GuestSleepNs(1000000u);
         /* RECOMP_TRACE=timeline: each wake, arg how late past its
@@ -2253,6 +2291,14 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                 else if (NV2A_ACK[i].offset == NV2A_ACK_PCRTC_INTR_0)
                     mask &= ~NV2A_ACK_PCRTC_INTR_VBLANK;
             }
+            /* The PTIMER alarm's bit, likewise, once the alarm model has
+             * raised it (kernel_bridge.c, nv2a_ptimer.h): latched until the
+             * DPC's ack, as on hardware. Cleared by a pass, the DPC would
+             * find no timer interrupt and D3D's timer callback would not be
+             * called: a title that schedules its next tick from the callback
+             * stops. */
+            if (NV2A_ACK[i].offset == NV2A_ACK_PMC_INTR_0 && xbox_PtimerOwned())
+                mask &= ~NV2A_PMC_INTR_PTIMER;
             /* Interlocked: the vblank-ack thread and the guest change other
              * bits of the same word meanwhile. */
             if (*r & mask) {
@@ -2396,6 +2442,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                         /* A lowered wait for GET to reach PUT (D3D's
                          * wait-for-idle) may be sleeping on it. */
                         xbox_SpinWake();
+                        xbox_CpuDeviceEvent();  /* cpu=one: GET moved */
                     }
                 }
                 pgraph_fence_tick(regs);
@@ -2696,9 +2743,16 @@ RECOMP_TLS int g_fp_top = 0;
  * off: a build carrying forced functions behaves normally until the
  * variable is set. */
 int g_force_return = 0;
-/* x87 control and status. The reset default masks every exception and
- * rounds to nearest, which is what the CRT expects before _control87. */
-RECOMP_TLS uint16_t g_fp_control_word = 0x037Fu;
+/* x87 control and status, as the Xbox kernel starts every thread: CW 0x027F
+ * (every exception masked, round to nearest, 53-bit precision) and MXCSR
+ * 0x1F80, written into the new thread's FXSAVE area whatever the creating
+ * thread runs with (the retail kernel: two sites store exactly that
+ * pair). Not 0x037F, FNINIT's value: the CRT's maths routines compare the
+ * control word against 0x027F to take their fast path, and _controlfp
+ * reports 53 bits. The double-backed stack computes the same under either
+ * (RECOMP_FP_PC narrows only for PC=24). Thread-local with an initialiser,
+ * so each host thread starts here, as each guest thread does. */
+RECOMP_TLS uint16_t g_fp_control_word = 0x027Fu;
 RECOMP_TLS uint32_t g_mxcsr = 0x1F80u;
 RECOMP_TLS int g_fp_cmp = 0;
 RECOMP_TLS uint16_t g_fp_cc = 0x4000;
@@ -2766,6 +2820,75 @@ int recomp_guest_longjmp(uint32_t buf_va, uint32_t value)
         longjmp(s_jmp[i].native, value ? (int)value : 1);
     }
     return 0;
+}
+
+/* ---- C++ catch continuations -------------------------------------------
+ *
+ * MarkPremier/xboxrecomp 3f45f572 (MIT). The same problem as longjmp,
+ * reached through MSVC's C++ exception handling. Once a catch funclet has
+ * run, the CRT's _JumpToContinuation reloads esp and ebp for the function
+ * that owns the try and jumps into the middle of it. The recompiled frames
+ * between the throw and that function are still on the native stack, and
+ * the continuation is not a function entry at all.
+ *
+ * So every function with a try block takes a native anchor right where it
+ * links its EH registration into fs:[0] (tools/recomp/cxx_eh.py), keyed by
+ * that registration's guest address, and the continuation becomes a longjmp
+ * back to it. The resumed function then branches to g_eh_target.
+ *
+ * Registrations live in guest stack frames, which nest. A new one at address
+ * A means every anchor below A belongs to a frame that has already returned.
+ */
+#define RECOMP_EH_ANCHORS 64
+
+typedef struct {
+    uint32_t frame_va;
+    jmp_buf  native;
+} recomp_eh_anchor_slot;
+
+static RECOMP_TLS recomp_eh_anchor_slot s_eh[RECOMP_EH_ANCHORS];
+static RECOMP_TLS int                   s_eh_used;
+RECOMP_TLS uint32_t g_eh_target;
+
+jmp_buf *recomp_eh_anchor(uint32_t frame_va)
+{
+    while (s_eh_used > 0 && s_eh[s_eh_used - 1].frame_va <= frame_va)
+        s_eh_used--;                      /* dead frames, or this one re-armed */
+    if (s_eh_used >= RECOMP_EH_ANCHORS) {
+        /* Deeper than any real try nesting: drop the outermost. */
+        memmove(&s_eh[0], &s_eh[1], sizeof(s_eh[0]) * (RECOMP_EH_ANCHORS - 1));
+        s_eh_used = RECOMP_EH_ANCHORS - 1;
+    }
+    s_eh[s_eh_used].frame_va = frame_va;
+    return &s_eh[s_eh_used++].native;
+}
+
+int (recomp_eh_continue)(uint32_t target, uint32_t frame_va)
+{
+    int i;
+
+    for (i = s_eh_used - 1; i >= 0; i--) {
+        if (s_eh[i].frame_va != frame_va)
+            continue;
+        /* g_esp was already reloaded from the frame by the lifted
+         * _JumpToContinuation (and written back); ebp is a C local, so hand
+         * it over too. */
+        g_seh_ebp   = g_ebp;
+        g_eh_target = target;
+        s_eh_used   = i + 1;
+        longjmp(s_eh[i].native, 1);
+    }
+    fprintf(stderr, "  [EH] no anchor for frame 0x%08X (continuation 0x%08X)\n",
+            frame_va, target);
+    fflush(stderr);
+    return 0;
+}
+
+void recomp_eh_lost(uint32_t target)
+{
+    fprintf(stderr, "  [EH] continuation 0x%08X is not a label in its function\n",
+            target);
+    fflush(stderr);
 }
 
 /* Watchdog: dump the guest call stack if the title stops making progress.
@@ -5868,4 +5991,42 @@ void xbox_HeapFree(uint32_t xbox_va)
 HANDLE xbox_GetMappingHandle(void)
 {
     return g_mapping_handle;
+}
+
+/* Per-fiber copies of the two native jump stacks (s_jmp, s_eh; xapi_fiber.c). A
+ * fiber runs on its own host stack, so the entries another fiber of this
+ * thread armed are not its frames: each switch stores the outgoing fiber's
+ * entries and loads the incoming one's (a new fiber starts with none). Only
+ * the used entries are copied; a jmp_buf moved out and back on the same
+ * thread is the same jmp_buf. */
+struct xbox_jmp_state {
+    int jmp_used, eh_used;
+    recomp_jmp_slot jmp[RECOMP_JMPBUF_SLOTS];
+    recomp_eh_anchor_slot eh[RECOMP_EH_ANCHORS];
+};
+
+struct xbox_jmp_state *xbox_jmp_state_new(void)
+{
+    return (struct xbox_jmp_state *)calloc(1, sizeof(struct xbox_jmp_state));
+}
+
+void xbox_jmp_state_free(struct xbox_jmp_state *st)
+{
+    free(st);
+}
+
+void xbox_jmp_state_store(struct xbox_jmp_state *st)
+{
+    st->jmp_used = s_jmp_used;
+    st->eh_used = s_eh_used;
+    memcpy(st->jmp, s_jmp, sizeof(s_jmp[0]) * (size_t)s_jmp_used);
+    memcpy(st->eh, s_eh, sizeof(s_eh[0]) * (size_t)s_eh_used);
+}
+
+void xbox_jmp_state_load(const struct xbox_jmp_state *st)
+{
+    s_jmp_used = st->jmp_used;
+    s_eh_used = st->eh_used;
+    memcpy(s_jmp, st->jmp, sizeof(s_jmp[0]) * (size_t)s_jmp_used);
+    memcpy(s_eh, st->eh, sizeof(s_eh[0]) * (size_t)s_eh_used);
 }

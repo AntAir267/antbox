@@ -103,6 +103,65 @@ static inline int nv2a_tex_depth_kind(uint32_t fmt)
     }
 }
 
+/* A float depth format (DEPTH_X8_Y24_FLOAT 0x2B, DEPTH_Y16_FLOAT 0x2D and
+ * their linear forms 0x2F, 0x31 [verified: xemu nv2a_regs.h]): a texel's
+ * depth word is read as e8m16 / e4m12 (nv2a_f24_to_float), not as an
+ * integer. */
+static inline int nv2a_tex_depth_float(uint32_t fmt)
+{
+    return nv2a_tex_depth_kind(fmt) && (fmt & 1u);
+}
+
+/* A linear colour texture over a Z24S8 depth buffer `zw` texels wide that
+ * the GPU backends drew (their dt_for_zcolor): how the stage reads the
+ * dwords. 1: LIN_A8R8G8B8 / LIN_X8R8G8B8, one texel a dword (Double-S.T.E.A.L
+ * 2's depth of field). 2: LIN_Y16 (0x35) twice as wide, two texels a dword,
+ * the even one its low half (stencil, depth bits 0-7), the odd one its high
+ * half (depth bits 8-23): Midtown Madness 3 reads its 640x480 D24S8 buffer
+ * as a 1280x480 Y16 texture (xemu issue #1771). 0: neither. A width or pitch
+ * of 0 is not checked. */
+static inline int nv2a_zcolor_kind(uint32_t color, uint32_t width, uint32_t pitch, uint32_t zw)
+{
+    if (pitch && pitch != zw * 4u)
+        return 0;
+    if (color == 0x12 || color == 0x1E)
+        return 1;
+    if (color == 0x35 && (!width || width == zw * 2u))
+        return 2;
+    return 0;
+}
+
+/* SET_TEXTURE_ADDRESS's cylinder-wrap bits (nxdk nv_regs.h
+ * NV097_SET_TEXTURE_ADDRESS_CYLWRAP_U/V/P/Q: 0xF0, 0xF000, 0xF00000,
+ * 0xF000000) as a mask, bit k for coordinate component k (u, v, p, q). A
+ * cylinder-wrapped coordinate is interpolated the short way round: each
+ * triangle's vertices take the values within half a unit of the first's
+ * (nv2a_cylwrap_near). [verified: hardware golden TextureWrapMode
+ * CylinderWrapping (nxdk_pgraph_tests texture_wrap_mode_tests.cpp): u and v
+ * 0.5 .. 1.5 across a quad, U REPEAT, V MIRROR, CYLWRAP on both: u comes
+ * out constant (the quad has no horizontal variation), v unchanged (the
+ * same mirrored ramp as without); u and v 0.9 .. 1.1 the same either way.]
+ * So an axis wraps only when its address mode is WRAP (1); q (no mode)
+ * when its bit is set. [guess: that it is the mode and not the axis that
+ * kept v; the rule for three vertices that do not fit in one unit, D3D's
+ * reference rasteriser's.] */
+static inline uint32_t nv2a_cylwrap_mask(uint32_t address)
+{
+    return ((address & 0x000000F0u) && (address & 0xFu) == 1u ? 1u : 0u)
+         | ((address & 0x0000F000u) && ((address >> 8) & 0xFu) == 1u ? 2u : 0u)
+         | ((address & 0x00F00000u) && ((address >> 16) & 0xFu) == 1u ? 4u : 0u)
+         | ((address & 0x0F000000u) ? 8u : 0u);
+}
+
+/* t moved by whole units to within half a unit of `ref` (cylinder wrap). */
+static inline float nv2a_cylwrap_near(float t, float ref)
+{
+    float d = t - ref;
+    if (d > 0.5f || d < -0.5f)
+        t -= floorf(d + 0.5f);
+    return t;
+}
+
 /* Whether the size comes from the format register (swizzled and DXT, power
  * of two, mipmapped) rather than from the image-rect register (linear). */
 static inline int nv2a_tex_size_from_format(uint32_t fmt)
@@ -183,8 +242,13 @@ static inline uint32_t nv2a_cube_face(const float c[3], float *s, float *t)
     } else {
         face = z > 0 ? 4 : 5; ma = az; sc = z > 0 ? x : -x; tc = -y;
     }
-    if (ma == 0.0f)
-        ma = 1.0f;
+    if (ma == 0.0f) {
+        /* A zero direction reads the +X face's texel (0, 0) [measured:
+         * nxdk_pgraph_tests_golden_results Texture_cubemap/CubemapZeroVector
+         * and Dot*ZeroVector, magenta]. */
+        *s = *t = 0.0f;
+        return 0;
+    }
     *s = (sc / ma + 1.0f) * 0.5f;
     *t = (tc / ma + 1.0f) * 0.5f;
     return face;
@@ -472,6 +536,27 @@ static inline void nv2a_win_clip_host(const struct nv2a_win_clip *w, uint32_t gw
     }
 }
 
+/* The polygon stipple for the Vulkan fragment shaders (D3D8_GLSL_STIPPLE):
+ * the 32 pattern words as they are, and ctl = {1 when the pattern applies
+ * (SET_STIPPLE_ENABLE and a triangle draw), gw / hw, gh / hh, 0}, the
+ * guest (stored) pixels a host pixel is, as the CPU rasteriser's x and y
+ * for nv2a_stipple_pass. */
+static inline void nv2a_stipple_host(const struct nv2a_pb_vsh *v, int triangles,
+                                     uint32_t gw, uint32_t gh, uint32_t hw, uint32_t hh,
+                                     uint32_t pat[32], float ctl[4])
+{
+    uint32_t k;
+    int on = v->stipple_en && triangles && gw && gh && hw && hh;
+    ctl[0] = on ? 1.0f : 0.0f;
+    /* the scale whether the pattern applies or not: the point rule reads
+     * it too (D3D8_GLSL_POINT_RULE) */
+    ctl[1] = gw && hw ? (float)gw / (float)hw : 0.0f;
+    ctl[2] = gh && hh ? (float)gh / (float)hh : 0.0f;
+    ctl[3] = 0.0f;
+    for (k = 0; k < 32; k++)
+        pat[k] = on ? v->stipple[k] : 0u;
+}
+
 /* What a colour clear covers, in guest pixels, box = {x0, y0, x1, y1} with
  * x1/y1 exclusive: the surface clip, bounded by the clear rect once the title
  * has set one (inclusive max, as xemu reads it), clamped to a w x h target.
@@ -729,9 +814,14 @@ static inline int nv2a_tex_decode_texel(uint32_t fmt, const uint8_t *p,
         *argb = ((t >> 8) << 24) | ((t & 0xFFu) << 16) | ((t >> 8) << 8)
               | (t & 0xFFu);
         return 1;
-    case 0x35:                                      /* LIN_Y16: top byte */
-        t = ((const uint16_t *)p)[u] >> 8;
-        *argb = 0xFF000000u | t * 0x010101u;
+    case 0x35:                                      /* LIN_Y16 */
+        /* Red and alpha 1, green the high byte, blue the low one [verified:
+         * hardware golden Texture_format TexFmt_Y16(_L) is red to white,
+         * red 255 throughout and green = blue; which byte is green is
+         * xemu's (RG8 swizzled ONE, G, R, ONE), the golden's texels have
+         * both bytes equal]. Was grey from the high byte. */
+        t = ((const uint16_t *)p)[u];
+        *argb = 0xFFFF0000u | (t & 0xFF00u) | (t & 0xFFu);
         return 1;
     case 0x37:                                      /* LIN_R6G5B5 */
         t = ((const uint16_t *)p)[u];
@@ -847,7 +937,100 @@ struct nv2a_stage {
     int      mode;      /* 0 none, 1 2D, 4 pass-through, other: sampled as 2D */
     int      raw_mode;  /* the shader program's mode before the gating */
     int      alpha_kill; /* CONTROL0 bit 2 ALPHA_KILL_ENABLE: a texel of alpha 0 kills the pixel (BO-226) */
+    int      border_src; /* FORMAT BORDER_SOURCE (bit 3): 1 the border colour, 0 the texture's own */
+    uint32_t border;    /* SET_TEXTURE_BORDER_COLOR (0x1B24), raw A8R8G8B8 */
+    /* BORDER_SOURCE texture on a swizzled or DXT texture (nv2a_stage_inset):
+     * the format's size, the logical one the coordinates are relative to;
+     * width, height and depth are then the image in memory, the logical
+     * texture at texel (4, 4, 4) of it. 0: no such border. */
+    uint32_t inset_w, inset_h, inset_d;
 };
+
+/* A texture with its own border (FORMAT BORDER_SOURCE 0, swizzled or DXT)
+ * is stored as an image of at least twice its size, 16 the least, per axis,
+ * the texture at texel 4 of it and four texels of border around it; the
+ * coordinates stay relative to the format's size, so (0, 0) is texel
+ * (4, 4) [measured: nxdk_pgraph_tests_golden_results Texture_border
+ * 2D_BorderTex_SZ (1x1 .. 32x32, 16x1, 8x2, 4x8: B1x1 shows one texel
+ * inside four of border each side) and 3D_BorderTex_SZ (r 1.0 reads the
+ * border slices after the four of the texture); a cube map's faces likewise,
+ * each face's texture its centre (Cube_BorderTex_SZ: the faces show their
+ * own w x w checker, no border). xemu's texture.c / psh.c
+ * apply_border_adjustment take the same layout]. A linear texture's is not
+ * known (xemu: unimplemented): none. */
+static inline uint32_t nv2a_inset_dim(uint32_t logical)
+{
+    return logical * 2u < 16u ? 16u : logical * 2u;
+}
+
+/* Which of stage t's axes read the border colour (nv2a_stage_border_bits):
+ * address mode 4 (BORDER, xemu nv2a_regs.h NV_PGRAPH_TEXADDRESS0_ADDRU_BORDER)
+ * with FORMAT's BORDER_SOURCE the colour. A texel outside the texture on
+ * such an axis is SET_TEXTURE_BORDER_COLOR as written, raw A8R8G8B8 whatever
+ * the texture's format or component order [measured:
+ * nxdk_pgraph_tests_golden_results Texture_border_color/TextureBorderColor,
+ * 0x33FF22CC around every format, ARGB, XRGB, ABGR, BGRA, RGBA, A8 and
+ * YB16YA16 alike], and in the filter's own domain: on a signed channel the
+ * byte is taken as the offset form, 0x00 reading -1 and 0xFF +1 [measured:
+ * Texture_signed_component_tests/BorderSigned]. Bit 0 u, 1 v, 2 the filter
+ * is linear (tent: the border blends over half a texel at the edge, as the
+ * same goldens' TENT bars); 0 when no axis borders. Bit 3: a volume's p (r)
+ * axis. The same on every stage that samples a texture, at whatever
+ * coordinate the stage computes: a dependent lookup's, a volume's, a cube
+ * face's (where only a linear filter's half texel at the face's edges can
+ * reach it) [guess: no golden draws a border colour but on 2D; the 2D rule
+ * carried over]. A mipmapped texture borders at the sampled level's size
+ * [guess: the filter's half texel is the level's]. BORDER_SOURCE 0, the
+ * texture's own border texels: nv2a_inset_dim. */
+static inline uint32_t nv2a_stage_border_bits(const struct nv2a_stage *t)
+{
+    uint32_t b = 0;
+    if (!t->border_src)
+        return 0;
+    if (t->addr_u == 4)
+        b |= 1u;
+    if (t->addr_v == 4)
+        b |= 2u;
+    if (t->dims == 3 && t->addr_p == 4)
+        b |= 8u;
+    if (b && (nv2a_tex_filter_linear(t->filter, 1) || nv2a_tex_filter_linear(t->filter, 0)))
+        b |= 4u;
+    return b;
+}
+
+/* The combiner shader's mode (NV2ATextureMode, d3d8_combiners_parse.h) for
+ * stage n in BRDF (8) or one of the dot-product modes the texture shader
+ * allows there (DOT_ZW 10 in stages 2-3, DOT_RFLCT_DIFF 11 in stage 2,
+ * DOT_RFLCT_SPEC 12, DOT_STR_3D 13, DOT_STR_CUBE 14, DOT_RFLCT_SPEC_CONST 18
+ * in stage 3: xemu psh_regs.h); -1 for any other mode or stage. A cube
+ * mode's stage with a cube map keeps its mode, one with a 2D texture (or
+ * none: the dots still feed the stages after it) takes the _2D form
+ * (20-23); DOT_STR_3D takes 24 unless `vol`, the backend binding the
+ * texture as a volume. DOTPRODUCT (17) and DOT_ST (9) are the backends'
+ * own, as before. */
+static inline int nv2a_stage_dot_mode(const struct nv2a_stage *t, int n, int vol)
+{
+    int cube = t->mode && t->cube;
+    switch (t->raw_mode) {
+    case 8:  return n >= 2 ? 8 : -1;
+    case 10: return n >= 2 ? 10 : -1;
+    case 11: return n == 2 ? (cube ? 11 : 20) : -1;
+    case 12: return n == 3 ? (cube ? 12 : 21) : -1;
+    case 13: return n == 3 ? (t->mode && vol ? 13 : 24) : -1;
+    case 14: return n == 3 ? (cube ? 14 : 22) : -1;
+    case 18: return n == 3 ? (cube ? 18 : 23) : -1;
+    default: return -1;
+    }
+}
+
+/* Stage n is bound as a cube map (samplerCube): CUBEMAP, or a cube-map dot
+ * mode, with a cube texture (nv2a_stage_dot_mode). */
+static inline int nv2a_stage_cube_bound(const struct nv2a_stage *t, int n)
+{
+    int m = nv2a_stage_dot_mode(t, n, 0);
+    return t->mode && t->cube
+        && (t->mode == 3 || m == 11 || m == 12 || m == 14 || m == 18);
+}
 
 /* The stages whose ALPHA_KILL_ENABLE applies (a sampled texture: not NONE,
  * PASSTHRU or CLIPPLANE), bit n for stage n; RECOMP_DEBUG=alpha_kill=0 none
@@ -1038,6 +1221,262 @@ uint32_t nv2a_prim_to_list(uint32_t prim, const uint16_t *v, uint32_t n,
                            uint32_t base, uint32_t *out,
                            enum nv2a_topology *topo);
 
+/* Polygon modes (SET_FRONT/BACK_POLYGON_MODE 0x038C/0x0390, nv2a_pb_vsh
+ * poly_mode_front/back): 0x1B00 point, 0x1B01 line, 0x1B02 fill
+ * [verified: xemu nv2a_regs.h NV097_SET_FRONT_POLYGON_MODE_V_*]; anything
+ * else, 0 before a title sends one included, is fill. */
+enum nv2a_poly_mode { NV2A_POLY_FILL = 0, NV2A_POLY_LINE, NV2A_POLY_POINT };
+static inline enum nv2a_poly_mode nv2a_poly_mode(uint32_t m)
+{
+    return m == 0x1B01u ? NV2A_POLY_LINE : m == 0x1B00u ? NV2A_POLY_POINT : NV2A_POLY_FILL;
+}
+
+/* Whether NV_PRIM_* is drawn as polygons (a polygon mode applies to it). */
+static inline int nv2a_prim_is_poly(uint32_t prim)
+{
+    return prim >= NV_PRIM_TRIANGLES && prim <= NV_PRIM_POLYGON;
+}
+
+/* Whether SET_EDGE_FLAG counts for a primitive: independent triangles,
+ * quads and polygons. Strips and fans draw every edge [verified:
+ * nxdk_pgraph_tests Edge_flag/Disabled golden: with the flag off Tri, Quad
+ * and Poly drawn as lines vanish, QStrip and TFan are whole; GL's rule]. */
+static inline int nv2a_prim_edge_flags(uint32_t prim)
+{
+    return prim == NV_PRIM_TRIANGLES || prim == NV_PRIM_QUADS || prim == NV_PRIM_POLYGON;
+}
+
+/* The edge flag a vertex takes when none was sent with it: SET_EDGE_FLAG's
+ * last value, on (GL's default) until a title sends one. */
+static inline int nv2a_edge_flag(const struct nv2a_pb_vsh *v)
+{
+    return !v->edge_flag_sent || v->edge_flag != 0;
+}
+
+/* ---- Kelvin's rasterisation rules (branch rasterfix) ---------------------
+ *
+ * Sub-pixel snap: the screen x and y a vertex leaves the transform with are
+ * truncated to 1/16 pixel before set-up [verified: Vertex_shader_rounding
+ * AdjacentGeometry goldens -- a quad edge at +0.5624 rasterises as one at
+ * +0.5, one at +0.5625 does not; xemu roundScreenCoords does the same].
+ * Truncated toward zero, as xemu's trunc() [guess for negative x, y].
+ * Fill: the top-left rule on the snapped edges [verified: the same goldens at
+ * +0.5000 take the left column and the top row of a quad, not the right
+ * column or the bottom row]. */
+static inline float nv2a_snap16(float v)
+{
+    return (v > -8388608.0f && v < 8388608.0f) ? truncf(v * 16.0f) / 16.0f : v;
+}
+
+/* SET_LINE_WIDTH in pixels (nv2a_pb_vsh.line_width). */
+static inline float nv2a_line_width(const struct nv2a_pb_vsh *v)
+{
+    return v->line_width_set ? (float)v->line_width / 8.0f : 1.0f;
+}
+
+/* A line's pixels [verified: fitted to the Edge_flag, Stipple_tests and
+ * nxdk_pgraph_tests Line_width goldens, widths 1/8 to 32, exact at width 1
+ * (3609 of 3609 pixels) and within 0-6 tie pixels at the others]:
+ *
+ *   with M the major axis (|dM| >= |dN|), N the minor, a pixel centre c is
+ *   on the line from a to b of width W when
+ *     0 <= (c - a).(b - a) / |b - a|^2 < 1      (caps square to the line)
+ *     -h < e <= h,  h = W * (1/2 + |dN / dM| / 4)
+ *   where e is c's minor-axis distance from the line, negated when dN < 0.
+ *
+ * So the minor-axis extent grows with the slope (a 45-degree line of width 1
+ * covers 1.5 pixels across its minor axis, not Bresenham's one), the ends are
+ * cut square to the line, and a line on an exact pixel edge takes the pixel
+ * on the side it runs towards in N (a vertical line at x = 160 lights column
+ * 160, not 159). The start is in, the end out [guess: fits within 1-3 tie
+ * pixels; the screen-order rule fits as well].
+ *
+ * nv2a_line_quad: that region as a quadrilateral a0 b0 b1 a1 (cx, cy), for a
+ * rasteriser with the top-left rule: each side is moved by eps where the
+ * rule above and top-left disagree on its ties (eps 0: not at all), then
+ * every side moved out by margin. Returns 0 for a line of no length. */
+static inline int nv2a_line_quad(float ax, float ay, float bx, float by, float width,
+                                 float eps, float margin, float cx[4], float cy[4])
+{
+    float dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy, len;
+    int xmaj = fabsf(dx) >= fabsf(dy);
+    float dM = xmaj ? dx : dy, dN = xmaj ? dy : dx;
+    float h, ox, oy, ux, uy, hp, hm, ts, te, f, k;
+
+    if (!(l2 > 0.0f) || !(width > 0.0f))
+        return 0;
+    len = sqrtf(l2);
+    h = width * (0.5f + 0.25f * fabsf(dN / dM));
+    /* o: square to the line, minor-axis distance h from it, pointing to +N. */
+    f = h * fabsf(dM) / l2;
+    ox = -dy * f; oy = dx * f;
+    if ((xmaj ? oy : ox) < 0.0f) { ox = -ox; oy = -oy; }
+    ux = dx / len; uy = dy / len;
+    hp = h; hm = h; ts = 0.0f; te = 0.0f;
+    k = len / fabsf(dM);                    /* minor-axis distance a unit square to the line */
+    if (eps > 0.0f) {
+        /* Top-left takes an edge whose inward normal n has n.x > 0, or
+         * n.x == 0 and n.y > 0. */
+#define NV2A_TL_(nx, ny) ((nx) > 0.0f || ((nx) == 0.0f && (ny) > 0.0f))
+        int want_p = dN >= 0.0f;            /* e = +h is in on the +N side when dN >= 0 */
+        int have_p = NV2A_TL_(-ox, -oy), have_m = NV2A_TL_(ox, oy);
+        int have_s = NV2A_TL_(ux, uy), have_e = NV2A_TL_(-ux, -uy);
+        if (want_p != have_p)  hp += want_p ? eps * k : -eps * k;
+        if (!want_p != have_m) hm += !want_p ? eps * k : -eps * k;
+        ts = have_s ? 0.0f : eps;           /* the start in */
+        te = have_e ? -eps : 0.0f;          /* the end out */
+#undef NV2A_TL_
+    }
+    {
+        float sp = (hp + margin * k) / h, sm = (hm + margin * k) / h;
+        float t0 = -(ts + margin), t1 = len + te + margin;
+        float a0x = ax + ux * t0, a0y = ay + uy * t0, b0x = ax + ux * t1, b0y = ay + uy * t1;
+        cx[0] = a0x - ox * sm; cy[0] = a0y - oy * sm;
+        cx[1] = b0x - ox * sm; cy[1] = b0y - oy * sm;
+        cx[2] = b0x + ox * sp; cy[2] = b0y + oy * sp;
+        cx[3] = a0x + ox * sp; cy[3] = a0y + oy * sp;
+    }
+    return 1;
+}
+
+/* The same rule as a test, exact for 1/16-snapped ends (nv2a_snap16) and
+ * widths in 1/8 pixels: the CPU rasteriser's. Positions in 1/16 pixels,
+ * lw in 1/8 pixels, c the pixel centre (16 x + 8, 16 y + 8). */
+static inline int nv2a_line_covers(int64_t ax, int64_t ay, int64_t bx, int64_t by,
+                                   int64_t lw, int64_t cx, int64_t cy)
+{
+    int64_t dx = bx - ax, dy = by - ay, dot = (cx - ax) * dx + (cy - ay) * dy;
+    int64_t l2 = dx * dx + dy * dy, dM, dN, D, H;
+    int xmaj = (dx < 0 ? -dx : dx) >= (dy < 0 ? -dy : dy);
+
+    if (!l2 || dot < 0 || dot >= l2)
+        return 0;
+    dM = xmaj ? dx : dy;
+    dN = xmaj ? dy : dx;
+    /* D = d * |dM| in 1/256 px^2 against h * |dM| = lw * (|dM| + |dN| / 2)
+     * in the same units (lw in 1/8 px, d and dM in 1/16), both doubled. */
+    D = xmaj ? (cy - ay) * dM - (cx - ax) * dN : (cx - ax) * dM - (cy - ay) * dN;
+    if (dM < 0) D = -D;
+    if (dN < 0) D = -D;
+    D *= 2;
+    H = lw * (2 * (dM < 0 ? -dM : dM) + (dN < 0 ? -dN : dN));
+    return -H < D && D <= H;
+}
+
+/* The provoking vertex of a flat-shaded primitive (SET_SHADE_MODE FLAT
+ * 0x1D00), as a position in the batch. `i` numbers the triangle or quad as
+ * the CPU rasteriser's loops do: TRIANGLES and QUADS the first vertex of
+ * the primitive, TRIANGLE_STRIP the triangle (vertices i .. i + 2),
+ * TRIANGLE_FAN the triangle (0, i, i + 1), QUAD_STRIP the quad's first
+ * vertex (i, i + 1, i + 3, i + 2), lines the segment's first end. `first`
+ * is SET_FLAT_SHADE_OP 1. The one rule for the CPU rasteriser and the GPU
+ * lists (nv2a_prim_to_list_pv) [verified: nxdk_pgraph_tests Shade_model goldens Fixed_*_Flat_First/Last,
+ * every primitive: triangles i / i + 2, strips i / i + 2, fans i / i + 1
+ * (never the hub), quads and quad strips the fourth vertex either way,
+ * polygons vertex 0 either way; xemu glsl/geom.c agrees]. */
+static inline uint32_t nv2a_provoking(uint32_t prim, uint32_t i, int first)
+{
+    switch (prim) {
+    case NV_PRIM_LINES:                       /* the segment i, i + 1 */
+    case NV_PRIM_LINE_STRIP:
+    case NV_PRIM_LINE_LOOP:      return first ? i : i + 1;
+    case NV_PRIM_TRIANGLES:
+    case NV_PRIM_TRIANGLE_STRIP: return first ? i : i + 2;
+    case NV_PRIM_TRIANGLE_FAN:   return first ? i : i + 1;
+    case NV_PRIM_QUADS:
+    case NV_PRIM_QUAD_STRIP:     return i + 3;
+    case NV_PRIM_POLYGON:        return 0;
+    default:                     return i;
+    }
+}
+
+/* A polygon primitive's outline (polygon mode LINE, NV2A_TOPO_LINES) or
+ * vertices (POINT, NV2A_TOPO_POINTS) as a list: what the console draws when
+ * front and back take the same mode. Unlike nv2a_prim_to_list's triangles,
+ * a quad or polygon has no diagonals, and for TRIANGLES / QUADS / POLYGON
+ * an edge is drawn when the flag of the vertex it starts at is on (a point
+ * when its vertex's is): edge[i] for the batch's i-th vertex, or, with
+ * edge NULL, edge_all for every vertex. f, when not NULL and f->cull is
+ * set, drops the primitives culling removes: xy holds each vertex's screen
+ * position (x, y; index v[i] - base), ok whether it has one, cull 1 keeps
+ * front faces (BACK culled), 2 back faces, cw_front FRONT_FACE CW. Without
+ * culling a strip's, fan's or quad strip's shared edges are listed once.
+ * Indices rebased by -base; room in out for 6 * n. Returns the index count
+ * (0 for a primitive that is not a polygon). */
+struct nv2a_outline_face {
+    const float *xy;
+    const uint8_t *ok;
+    int cull, cw_front;
+};
+uint32_t nv2a_prim_to_outline(uint32_t prim, const uint16_t *v, uint32_t n,
+                              uint32_t base, const uint8_t *edge, int edge_all,
+                              int points, const struct nv2a_outline_face *f, uint32_t *out);
+
+/* How a GPU renderer draws a batch under the polygon modes. cull is the
+ * draw's culling (0 none, 1 back faces, 2 front faces), non_solid whether
+ * the device draws polygons as lines and points (Vulkan fillModeNonSolid).
+ * Returns 0: filled, as with both modes FILL. 1: as nv2a_poly_outline
+ * (p->points: its POINT list), when both faces take one mode: the console's
+ * outline, edge flags and all, culled by p->cull. 2: as triangles in
+ * polygon mode p->mode (NV2A_POLY_*) with culling p->cull, and, when
+ * p->second >= 0, again in mode p->second with the front faces culled (front
+ * and back modes differ, nothing culled): a quad's or polygon's diagonals
+ * are drawn and the edge flag is not read in this case [the console draws
+ * neither; no geometry stage here to drop them]. */
+struct nv2a_poly_plan {
+    int points, mode, cull, second;
+};
+int nv2a_poly_plan(const struct nv2a_pb_vsh *v, uint32_t prim, int cull, int non_solid,
+                   struct nv2a_poly_plan *p);
+
+/* The list nv2a_poly_plan's case 1 draws: nv2a_prim_to_outline of the batch
+ * (vertices lo .. lo + count - 1, edge flags d->edge or nv2a_edge_flag),
+ * with p->cull worked out from the vertices' screen positions: the program
+ * run on the CPU (nv2a_vsh_run, as nv2a_lines_expand) or, without one, the
+ * positions as given. Room in out for 6 * d->idx_count. */
+uint32_t nv2a_poly_outline(const struct nv2a_pb_draw *d, const struct nv2a_pb_vsh *v,
+                           const struct nv2a_poly_plan *p, uint32_t lo, uint32_t count,
+                           const uint8_t *mem, uint32_t *out);
+/* Flat shading (SET_SHADE_MODE FLAT, 0x1D00; anything else is smooth): each
+ * primitive takes its colours from one vertex, the provoking one, which
+ * SET_FLAT_SHADE_OP (0x09FC, xemu SET_PROVOKING_VERTEX) picks: 1 first,
+ * 0 last [verified: xemu nv2a_regs.h NV_PGRAPH_CONTROL_3_PROVOKING_VERTEX,
+ * pgraph/glsl/geom.c]. nv2a_flat_pv: 0 smooth, else NV2A_PV_FIRST or
+ * NV2A_PV_LAST, for nv2a_prim_to_list_pv. */
+#define NV2A_PV_FIRST 1
+#define NV2A_PV_LAST  2
+static inline int nv2a_flat_pv(const struct nv2a_pb_vsh *v)
+{
+    if (v->shade_mode != 0x1D00u)
+        return 0;
+    return v->flat_first ? NV2A_PV_FIRST : NV2A_PV_LAST;
+}
+
+/* nv2a_prim_to_list with each list primitive's provoking vertex
+ * (nv2a_provoking) first, for a renderer that keeps Vulkan's default
+ * (first-vertex) convention and reads the colours `flat`. pv 0 is
+ * nv2a_prim_to_list. Which vertex of the NV2A primitive provokes, as xemu's
+ * geometry shader (pgraph/glsl/geom.c) takes it, the Shade_model hardware
+ * goldens agreeing:
+ *   lines, line strips and loops: the segment's first or last end;
+ *   triangles: the first or last;
+ *   triangle strips: triangle i's vertex i (first) or i + 2 (last);
+ *   triangle fans: triangle i's (vertices 0, i + 1, i + 2) i + 1 (first) or
+ *     i + 2 (last), never the hub;
+ *   polygons: vertex 0 either way (all one colour);
+ *   quads and quad strips: the quad's fourth vertex either way (each quad
+ *     one colour).
+ * Each triangle is rotated, which keeps its winding. A quad's fourth
+ * vertex is in only one of the two triangles of the smooth split (quads
+ * 0-2, the Fixed_Quad_Smooth golden's centre; quad strips v1-v2, the
+ * QuadStrip_Smooth goldens), so a flat quad is split on the other diagonal,
+ * the one through its fourth vertex: the same colour, but the other
+ * attributes of a quad that is not a parallelogram interpolate along that
+ * diagonal [guess: the hardware keeps one split; the CPU rasteriser does]. */
+uint32_t nv2a_prim_to_list_pv(uint32_t prim, const uint16_t *v, uint32_t n,
+                              uint32_t base, uint32_t *out,
+                              enum nv2a_topology *topo, int pv);
+
 /* BO-385, lines at a render scale above 1. The NV2A draws a line one pixel
  * wide and has no width to set; xemu draws it surface_scale_factor pixels
  * wide (glLineWidth in pgraph/gl/draw.c, a dynamic vkCmdSetLineWidth in
@@ -1051,9 +1490,13 @@ uint32_t nv2a_prim_to_list(uint32_t prim, const uint16_t *v, uint32_t n,
  * pre-transformed vertices they are.
  *
  * nv2a_wide_lines: whether a draw of this topology into a target w guest
- * pixels wide drawn hw host pixels wide is expanded (not at 1x, not with
- * RECOMP_DEBUG=wide_lines=0, not with fog on, which the pass-through stage
- * does not carry).
+ * pixels wide drawn hw host pixels wide is expanded (at 1x too since branch
+ * rasterfix: the quad is the hardware's line, nv2a_line_quad, which no host
+ * line mode draws; not with RECOMP_DEBUG=wide_lines=0, not with fog on,
+ * which Metal's pass-through stage does not carry). nv2a_wide_lines_fog:
+ * the same with fog on too (branch gpufeat, Vulkan and native): with fog on
+ * a program's fog distance rides in the position's w, which their vs_pass
+ * sends on as o_fog for the per-pixel fog function.
  *
  * nv2a_lines_expand: the n indices at lidx (line list pairs, rebased by
  * -lo, of `count` vertices from lo) into out, NV2A_WL_F4 float4s a vertex
@@ -1065,6 +1508,8 @@ uint32_t nv2a_prim_to_list(uint32_t prim, const uint16_t *v, uint32_t n,
 #define NV2A_WL_F4 7
 int nv2a_wide_lines(const struct nv2a_pb_vsh *v, enum nv2a_topology topo,
                     uint32_t w, uint32_t hw);
+int nv2a_wide_lines_fog(const struct nv2a_pb_vsh *v, enum nv2a_topology topo,
+                        uint32_t w, uint32_t hw);
 uint32_t nv2a_lines_expand(const struct nv2a_pb_draw *d, const struct nv2a_pb_vsh *v,
                            const uint32_t *lidx, uint32_t n, uint32_t lo, uint32_t count,
                            const uint8_t *mem, float *out, uint32_t *oidx);
@@ -1169,6 +1614,190 @@ static inline float nv2a_zclear_depth(uint32_t surface_format, uint32_t zclear)
     return ((surface_format >> 4) & 0xF) == 1
          ? (float)(zclear & 0xFFFFu) / 65535.0f
          : (float)(zclear >> 8) / 16777215.0f;
+}
+
+/* Float depth: SET_CONTROL0 bit 12 (Z_FORMAT) stores the zeta surface's
+ * depth as a float with no sign bit, Z24S8 as e8m16 (a float32 shifted
+ * right by 7), Z16 as e4m12 [verified: xemu pgraph/util.h
+ * convert_f24_to_float, convert_f16_to_float; nv2a_regs.h
+ * NV097_SET_CONTROL0_Z_FORMAT (1 << 12)]. Window z then runs to the
+ * format's float maximum instead of 0xFFFF / 0xFFFFFF: XDK D3D8Types.h
+ * D3DZ_MAX_F16 511.9375 and D3DZ_MAX_F24S8 1.0e30 ("back off a bit from
+ * the max"), as xemu's f16_max / f24_max. The renderers keep depth as
+ * z / zmax (the CPU path's floats, Vulkan's D32_SFLOAT where the device has
+ * it), so the float formats are a different zmax and clear value; z is not
+ * rounded to e8m16 / e4m12 [guess: a tie the rounding would make is rare]. */
+#define NV2A_CONTROL0_Z_FLOAT (1u << 12)
+#define NV2A_CONTROL0_TEX_PERSPECTIVE (1u << 20)
+
+/* SET_CONTROL0 bit 20, TEXTURE_PERSPECTIVE_ENABLE (nxdk nv_regs.h): clear,
+ * the attributes are interpolated linearly in screen space, colours as well
+ * as texture coordinates [verified: hardware goldens
+ * Texture_perspective_enable TexPerspective_Textured / _Untextured: with it
+ * clear a quad of w INF, 1, 0.98, 0 draws a plain checker and a plain
+ * Gouraud blend, with it set the perspective-correct smear]. D3D sets it
+ * (Wreckless writes CONTROL0 0x100001 / 0x110001 only). The fog distance
+ * goes with them [guess]. */
+static inline int nv2a_tex_perspective(uint32_t control0)
+{
+    return (control0 & NV2A_CONTROL0_TEX_PERSPECTIVE) != 0;
+}
+#define NV2A_ZMAX_F16 511.9375f
+#define NV2A_ZMAX_F24 1.0e30f
+
+static inline float nv2a_f24_to_float(uint32_t f24)
+{
+    union { uint32_t u; float f; } c;
+    f24 &= 0xFFFFFFu;
+    if (!f24)
+        return 0.0f;
+    c.u = f24 << 7;
+    return c.f;
+}
+
+static inline float nv2a_f16_to_float(uint32_t f16)
+{
+    union { uint32_t u; float f; } c;
+    f16 &= 0xFFFFu;
+    if (!f16)
+        return 0.0f;
+    c.u = (f16 << 11) + 0x3C000000u;
+    return c.f;
+}
+
+/* nv2a_zmax and nv2a_zclear_depth with SET_CONTROL0's Z_FORMAT. */
+static inline float nv2a_zmax_c0(uint32_t surface_format, uint32_t control0)
+{
+    if (!(control0 & NV2A_CONTROL0_Z_FLOAT))
+        return nv2a_zmax(surface_format);
+    return ((surface_format >> 4) & 0xF) == 1 ? NV2A_ZMAX_F16 : NV2A_ZMAX_F24;
+}
+
+static inline float nv2a_zclear_depth_c0(uint32_t surface_format, uint32_t control0,
+                                         uint32_t zclear)
+{
+    if (!(control0 & NV2A_CONTROL0_Z_FLOAT))
+        return nv2a_zclear_depth(surface_format, zclear);
+    return ((surface_format >> 4) & 0xF) == 1
+         ? nv2a_f16_to_float(zclear & 0xFFFFu) / NV2A_ZMAX_F16
+         : nv2a_f24_to_float(zclear >> 8) / NV2A_ZMAX_F24;
+}
+
+/* The zeta surface in guest memory (branch surfsync). The renderers keep
+ * depth as z / zmax in [0,1] and stencil as a byte; the title's memory holds
+ * Z16 or Z24S8 words (depth in bits 31:8, stencil 7:0), fixed point or, under
+ * CONTROL0's Z_FORMAT, e4m12 / e8m16, in rows at the zeta pitch
+ * (SET_SURFACE_PITCH bits 31:16) or, on a swizzled surface (format type 2), in
+ * Morton order over the format's log2 width and height. nv2a_zeta_bytes is
+ * the bytes a w x h surface covers (0 when it cannot be laid out);
+ * nv2a_zeta_decode reads them into z / s (w x h, rows of w; s may be NULL),
+ * nv2a_zeta_encode writes them (the CPU rasteriser's old zeta_write_back,
+ * moved here so the GPU renderers' write-back is the same). Pixels outside a
+ * swizzled surface's power-of-two extent decode as the far plane, stencil 0. */
+uint32_t nv2a_zeta_bytes(uint32_t format, uint32_t pitch, uint32_t w, uint32_t h);
+void nv2a_zeta_decode(const uint8_t *mem, uint32_t format, uint32_t control0, uint32_t pitch,
+                      uint32_t w, uint32_t h, float *z, uint8_t *s);
+void nv2a_zeta_encode(uint8_t *mem, uint32_t format, uint32_t control0, uint32_t pitch,
+                      uint32_t w, uint32_t h, const float *z, const uint8_t *s);
+/* Whether a zeta surface's n bytes are all zero: memory no one has written
+ * (a fresh allocation), which a new depth buffer does not take as its
+ * depths (nv2a_zeta_seed_wanted) [guess]. */
+int nv2a_zeta_blank(const uint8_t *mem, uint32_t n);
+
+/* RECOMP_DEBUG=wbuf_earlyz=1 (branch surfsync; maxiumpro ac7a552's idea,
+ * MIT): the W-buffer with early-Z kept on, Vulkan and native. Today a
+ * W-buffered draw writes gl_FragDepth = w / clip_max per pixel (a rasteriser
+ * interpolates only a + b / w exactly in screen space), which turns the
+ * host's early-Z and HiZ off. In this mode a depth buffer stores
+ *     E(f) = B / (f * cm) - B / cm,  f = w / cm, cm = SET_CLIP_MAX,
+ * B = NV2A_WBUF_B: the vertex stage writes z = B - B * w / cm with w kept
+ * (z / w is E, exact per pixel) and the fragment shader no depth. E falls as
+ * w grows, so every depth test on such a buffer is reversed
+ * (nv2a_cmp_reverse), its clears store E of the clear depth, its seeds and
+ * write-backs convert (nv2a_wbuf_e / nv2a_wbuf_f). A batch with polygon
+ * offset writes E of its offset w per pixel (the old cost). A buffer takes
+ * the mode at a depth clear while the batches are W; a plain-z depth batch
+ * on one turns the mode off for good from the next clear
+ * (nv2a_wbuf_earlyz_latch, a log line), and a buffer in the mode is not
+ * sampled on the card (its bytes are written back and decoded instead).
+ * Off by default: on only if the hardware goldens are pixel-identical. */
+#define NV2A_WBUF_B 0.0009765625f
+int  nv2a_wbuf_earlyz_on(void);        /* asked for and not latched off */
+int  nv2a_wbuf_earlyz_asked(void);     /* asked for (latched off or not) */
+void nv2a_wbuf_earlyz_latch(const char *why);
+/* Tests: 0 off, 1 on, -1 back to RECOMP_DEBUG; the latch cleared. */
+void nv2a_wbuf_earlyz_test_set(int on);
+
+static inline float nv2a_wbuf_e(float f, float cm)
+{
+    float e;
+    if (!(f > 0.0f))
+        return 1.0f;
+    e = NV2A_WBUF_B / (f * cm) - NV2A_WBUF_B / cm;
+    return e < 0.0f ? 0.0f : e > 1.0f ? 1.0f : e;
+}
+
+static inline float nv2a_wbuf_f(float e, float cm)
+{
+    float f;
+    if (!(e > 0.0f))
+        return 1.0f;
+    f = NV2A_WBUF_B / (cm * e + NV2A_WBUF_B);
+    return f > 1.0f ? 1.0f : f;
+}
+
+/* A depth compare (nv2a_cmp_from_gl: 0 NEVER .. 7 ALWAYS) on a buffer that
+ * stores E: LESS <-> GREATER, LEQUAL <-> GEQUAL. */
+static inline uint32_t nv2a_cmp_reverse(uint32_t f)
+{
+    switch (f & 7u) {
+    case 1u: return 4u;
+    case 4u: return 1u;
+    case 3u: return 6u;
+    case 6u: return 3u;
+    default: return f & 7u;
+    }
+}
+
+/* DOT_ZW (texture-shader mode 10, D3D's texm3x2depth): the pixel's depth is
+ * z / w, z the dot of the stage before (DOTPRODUCT), w this stage's, in the
+ * zeta surface's own units (not 0..1), clamped to 0..zmax and, on a
+ * fixed-point zeta, with the fraction dropped [documented, from readbacks on
+ * the console: nxdk_pgraph_tests pixel_shader_tests.cpp DotZW_Z16/Z24: 0.25/1,
+ * 0.5/1 and 1/4 store 0, 1/1 and 1.5/1 store 1, 255/1 0xFF, 65535/1 and more
+ * 0xFFFF on Z16; DotZW_Z16F/Z24F: the quotient's own float, 1/1 e4m12 0x7000,
+ * 0.25 0x5000, 4096/1 and more 0xFFFF; no golden image]. w = 0 reads the far
+ * plane [guess: D3D's texm3x2depth gives 1.0 there]; a negative or NaN
+ * quotient the near one [guess]. Returns depth / zmax, the depth buffers'
+ * form here (nv2a_zmax_c0); `fixed` is !Z_FLOAT. */
+static inline float nv2a_dotzw_depth(float z, float w, float zmax, int fixed)
+{
+    float d;
+    if (w == 0.0f)
+        return 1.0f;
+    d = z / w;
+    if (!(d > 0.0f))
+        return 0.0f;
+    if (d >= zmax)
+        return 1.0f;
+    if (fixed)
+        d = floorf(d);
+    return d / zmax;
+}
+
+/* Polygon stipple (nv2a_pb_vsh.stipple): whether the pattern keeps the
+ * fragment at surface pixel (x, y). Row y uses word 31 - (y mod 32); in the
+ * row, the word's bytes in memory order cover 8 pixels each, most
+ * significant bit first [verified: nxdk_pgraph_tests Stipple_tests goldens
+ * Border_On, Asymmetric_On, Checkered_On, Alternating_On: of 5 bit/byte
+ * orders, flipped or not, at every 32 x 32 offset, the one mapping that
+ * matches all four. 480 lines being 15 x 32, whether the flip counts from
+ * the surface's bottom is not seen]. */
+static inline int nv2a_stipple_pass(const uint32_t pat[32], uint32_t x, uint32_t y)
+{
+    uint32_t w = pat[31u - (y & 31u)];
+    x &= 31u;
+    return (int)((w >> ((x & ~7u) | (7u - (x & 7u)))) & 1u);
 }
 
 /* Blend factors (SET_BLEND_FUNC_SFACTOR / DFACTOR take GL's codes). */
@@ -1276,8 +1905,51 @@ static inline int nv2a_fog_mode(uint32_t mode, uint32_t *func, uint32_t *abs_,
     }
 }
 
-/* The fog factor for fog distance d (xemu vsh.c), with SET_FOG_PARAMS p0,
- * p1; 1 when fog is off or the mode is not set. */
+/* The fog factor for fog distance d, with SET_FOG_PARAMS p0, p1; 1 when
+ * fog is off or the mode is not set. The hardware evaluates it per pixel,
+ * on the distance interpolated across the primitive (see the CPU
+ * rasteriser and the GLSL fragment shaders).
+ *
+ * LINEAR: p0 + d p1 - 1, LINEAR_ABS the same of |d| [verified: hw_goldens
+ * Fog/AFF-linear_abs-planar.png equals the LINEAR one pixel for pixel; with
+ * abs(factor) the factor past the fog end, below 0, came back up].
+ *
+ * The EXP forms take the bias inside the exponent: with x = p0 - 1.5 +
+ * d p1, EXP is 2^(16 x), EXP_ABS 2^(-16 |x|), EXP2 and EXP2_ABS 2^(-32 x^2)
+ * [verified: hw_goldens Fog_param: FogZeroBias-exp* sweep p0 at p1 0 (EXP2
+ * peaks at p0 1.5 and falls off on both sides, EXP_ABS too, EXP stays 1
+ * past it); FogParam+-1.00-exp_abs are mirror images (|x|, not |d|)].
+ * xemu's p0 + 2^(16 d p1) - 1.5 and its abs(factor) agree with these only
+ * at D3D's p0 = 1.5 with d p1 <= 0; Fog_gen's spec_alpha scenes (p0 0.5,
+ * p1 > 0) are fog colour for EXP on the hardware, as here. EXP2_ABS = EXP2
+ * is all the goldens can tell (x squared). */
+/* A vertex's fog distance as the interpolators take it: a finite one past
+ * +-2^100 held there, so interpolating it cannot overflow to infinity
+ * between the vertices (the hardware draws a quad at oFog FLT_MAX in one
+ * colour, hw_goldens FogExc Max / -Max; xemu clamps the factor to
+ * +-FLT_MAX for the same reason). Infinities and NaN go through. */
+static inline float nv2a_fog_dist_clamp(float d)
+{
+    const float big = 1.2676506e30f;                 /* 2^100 */
+    if (d > big && !isinf(d))
+        return big;
+    if (d < -big && !isinf(d))
+        return -big;
+    return d;
+}
+
+/* The fog distance at barycentric weights pa, pb, pc of the vertices' a,
+ * b, c: a vertex of weight 0 adds nothing, so an infinite distance stays
+ * infinite up to the edge instead of 0 * inf making NaN there. */
+static inline float nv2a_fog_interp(float pa, float a, float pb, float b, float pc, float c)
+{
+    float d = 0.0f;
+    if (pa != 0.0f) d += pa * a;
+    if (pb != 0.0f) d += pb * b;
+    if (pc != 0.0f) d += pc * c;
+    return d;
+}
+
 static inline float nv2a_fog_factor(int enable, uint32_t mode, float p0,
                                     float p1, float d)
 {
@@ -1288,18 +1960,29 @@ static inline float nv2a_fog_factor(int enable, uint32_t mode, float p0,
     if (!enable)
         return 1.0f;
     known = nv2a_fog_mode(mode, &func, &abs_, &edge_one);
-    if (isinf(d))
-        return edge_one ? 1.0f : 0.0f;
+    /* An infinite distance gives the mode's edge value, except that the
+     * EXP forms take it times a zero multiplier as 0 [verified: hw_goldens
+     * INF-FogExc-exp*: the p1 0 quads show 2^(16 (p0 - 1.5)) and the like;
+     * LINEAR keeps the edge value there]. */
+    if (isinf(d)) {
+        if (func != 0 && p1 == 0.0f && known)
+            d = 0.0f;
+        else
+            return edge_one ? 1.0f : 0.0f;
+    }
     if (!known)
         return 1.0f;
-    if (func == 0)
+    if (func == 0) {
+        if (abs_)
+            d = fabsf(d);
         f = p0 + d * p1 - 1.0f;
-    else if (func == 1)
-        f = p0 + exp2f(d * p1 * 16.0f) - 1.5f;
-    else
-        f = p0 + exp2f(-d * d * p1 * p1 * 32.0f) - 1.5f;
-    if (abs_)
-        f = fabsf(f);
+    } else {
+        float x = p0 - 1.5f + d * p1;
+        if (func == 2)
+            f = exp2f(-32.0f * x * x);
+        else
+            f = exp2f(abs_ ? -16.0f * fabsf(x) : 16.0f * x);
+    }
     if (isnan(f))
         return edge_one ? 1.0f : 0.0f;
     return f;
@@ -1348,7 +2031,9 @@ struct nv2a_vp_consts {
      * when no formula applies, pt.z the host render scale (the backend's:
      * 1 from the fill); pt_ctl.x 0 that size, 1 the program's oPts.x,
      * 2 SET_POINT_PARAMS' formula on oPts.x as the eye distance (the
-     * fixed-function program, NV2A_FFP_EYE_DIST); pp the eight params. */
+     * fixed-function program, NV2A_FFP_EYE_DIST); pp the eight params.
+     * pt.y is not a point value: the carried oFog.x a vertex program
+     * starts with (nv2a_pb_vsh.fog_carry), in a free slot of this block. */
     float    pt[4];
     uint32_t pt_ctl[4];
     float    pp[8];

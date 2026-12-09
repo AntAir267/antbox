@@ -620,6 +620,9 @@ VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
         xbox_guest_backtrace(10);
         fflush(stderr);
     }
+    /* cpu=one: the holder needs the CPU to leave it; the leave looks for
+     * this thread (kernel_cpu.c). */
+    xbox_CpuBlockedOn(cs);
     EnterCriticalSection(cs);
     xbox_cs_note_owner(cs);
     xbox_cs_done(cs);
@@ -641,6 +644,7 @@ VOID __stdcall xbox_RtlLeaveCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
         xbox_cs_clear_owner(cs);
         LeaveCriticalSection(cs);
         xbox_cs_done(cs);
+        xbox_CpuSignalled((HANDLE)cs, 1, 1);   /* cpu=one; EVENT_INCREMENT, assumed */
     }
 }
 

@@ -36,7 +36,17 @@
  *
  * Not matched: the ILU's own approximations of 2^x, log2 and 1/sqrt (EXPP.z,
  * LOGP.z, LIT.z, RSQ of a non-power of two) are within 2.4e-3 of hardware,
- * not bit-exact; too few measurements to model them.
+ * not bit-exact; too few measurements to model them. What the measurements
+ * (here and tools/hw_goldens/pgraph_tests/vsh_exceptional.json) do show:
+ * EXPP.z is exact at f = 0 and integers, its fraction's 2^f errs by about
+ * +-1e-4 in a sawtooth (just below f = 0.5 -724 ulps, at 0.5 +269, just
+ * below 1 -1909: a table of segments, the slope low within each); LOGP.z of
+ * 1.5 and of FLT_MAX are whole multiples of 2^-17 (+15 and -13 of them off
+ * log2); RSQ(14) is 2 ulps below 1/sqrt(14); LIT's N.H^p is 2^(p log2 N.H)
+ * through the same two, the product kept below 128 (N.H 2, power 128 gives
+ * 0x7F7FF88A, 2^127 times EXPP's value just below 1). Some 15 points in
+ * all: any table fitted to them would only be a guess between them; a
+ * sweep on hardware (EXPP over f, LOGP over the mantissa) would settle it.
  *
  * Nothing here may be built with -ffast-math (isnan, signed zeros).
  */
@@ -464,11 +474,15 @@ static inline int nv2a_vsh_alu_mac(uint32_t op, const float *a, const float *b,
     return 1;
 }
 
-/* ARL's a0 from x: floor(x + 0.001); NaN, inf and anything too big to be an
- * index (FLT_MAX [verified]) address outside the constants, which reads 0. */
+/* ARL's a0 from x: floor(x), no bias: the XDK's rule; xemu's floor(x + 0.001)
+ * turns Midtown Madness 3's 58.999996 into 59 (xemu #2362; the cases are
+ * tests/nv2a_vsh/hw/hw_programs.h k_arl_rule). x is flushed first: -denormal
+ * gives c[0], not c[-1] [verified, the hardware records]. NaN, inf and
+ * anything too big to be an index (FLT_MAX [verified]) address outside the
+ * constants, which reads 0. */
 static inline int nv2a_vsh_arl(float x)
 {
-    float f = floorf(x + 0.001f);
+    float f = floorf(nv2a_vsh_ftz(x));
     return f >= -4096.0f && f <= 4096.0f ? (int)f : 0x40000000;
 }
 

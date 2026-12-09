@@ -69,7 +69,12 @@ static DWORD xbox_nt_timeout_to_ms(PLARGE_INTEGER Timeout)
 static DWORD wait_one(HANDLE h, DWORD ms, BOOL alertable)
 {
     uint64_t deadline;
+    DWORD r0;
 
+    /* cpu=one: a wait satisfied at once keeps the CPU; one that blocks
+     * gives it up for its length (kernel_cpu.c). */
+    if (xbox_CpuWaitBegin(&h, 1, FALSE, ms, alertable, &r0))
+        return r0;
     if (!xbox_TimeWarpOn() || ms == 0 || ms == INFINITE)
         return WaitForSingleObjectEx(h, ms, alertable);
     deadline = xbox_GuestNowNs() + (uint64_t)ms * 1000000u;
@@ -83,7 +88,10 @@ static DWORD wait_one(HANDLE h, DWORD ms, BOOL alertable)
 static DWORD wait_many(DWORD count, const HANDLE *h, BOOL all, DWORD ms, BOOL alertable)
 {
     uint64_t deadline;
+    DWORD r0;
 
+    if (xbox_CpuWaitBegin(h, count, all, ms, alertable, &r0))
+        return r0;
     if (!xbox_TimeWarpOn() || ms == 0 || ms == INFINITE)
         return WaitForMultipleObjectsEx(count, h, all, ms, alertable);
     deadline = xbox_GuestNowNs() + (uint64_t)ms * 1000000u;

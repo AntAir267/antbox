@@ -72,6 +72,9 @@ static void irql_publish(void)
     if (g_fs_base)
         *(volatile uint8_t *)((uintptr_t)g_xbox_mem_offset + g_fs_base
                               + 0x24) = (uint8_t)g_current_irql;
+    /* Under cpu=one the holder's level is the CPU's (kernel_cpu.c). */
+    if (xbox_CpuOne())
+        xbox_CpuIrql((int)g_current_irql);
     if (t_release_due)
         irql_release_due();
 }
@@ -238,8 +241,15 @@ static void gate_entered(void)
         InterlockedExchange(&s_gate_owner, (LONG)GetCurrentThreadId());
 }
 
+/* Under cpu=one the one guest CPU orders routines, DPCs and raised code
+ * itself (kernel_cpu.c): the gate keeps its depth and owner for the rest of
+ * this file and takes no lock. */
 static int gate_try(void)
 {
+    if (xbox_CpuOne()) {
+        gate_entered();
+        return 1;
+    }
     dispatch_gate_once();
     if (!TryEnterCriticalSection(&s_dispatch_gate))
         return 0;
@@ -249,6 +259,10 @@ static int gate_try(void)
 
 static void gate_enter(void)
 {
+    if (xbox_CpuOne()) {
+        gate_entered();
+        return;
+    }
     dispatch_gate_once();
     if (xbox_ProfOn()) {
         long long t0 = xbox_ProfNowUs();
@@ -264,7 +278,8 @@ static void gate_leave_raw(void)
 {
     if (--t_gate_depth == 0)
         InterlockedExchange(&s_gate_owner, 0);
-    LeaveCriticalSection(&s_dispatch_gate);
+    if (!xbox_CpuOne())
+        LeaveCriticalSection(&s_dispatch_gate);
 }
 
 unsigned long xbox_DispatchGateOwner(void)
@@ -366,6 +381,15 @@ static uint64_t s_irq_last_log_ns;
 
 static void irq_config(void)
 {
+    if (xbox_CpuOne()) {
+        /* Every device line is posted to the one guest CPU (kernel_cpu.c):
+         * the models take the safe-point path, never the hold-off or a
+         * forced delivery beside the holder. */
+        s_irq_mode = 1;
+        s_irq_force = 0;
+        s_irq_wait_ns = 250000000ull;
+        return;
+    }
     s_irq_mode = recomp_env(RENV_IRQ_SAFE_POINTS)
                  ? (int)recomp_env_int(RENV_IRQ_SAFE_POINTS, 1) != 0 : 1;
     s_irq_force = recomp_env_on(RENV_IRQ_SAFE_FORCE);
@@ -476,13 +500,26 @@ static void irq_regs_restore(const IrqRegs *r)
     g_mm4 = r->mm[4]; g_mm5 = r->mm[5]; g_mm6 = r->mm[6]; g_mm7 = r->mm[7];
 }
 
+/* The IRQL a line's routine runs at: 16 as always, or under cpu=one the one
+ * its KINTERRUPT was initialized with (xbox_InterruptIrql), so a higher
+ * line nests over a lower one as on the console. The bus level behind each
+ * line is the device models' own number (NV2A 3, APU 5, OHCI 1). */
+static const uint8_t s_line_bus[XBOX_IRQ_LINES] = { 3, 5, 1 };
+
+static int irq_line_irql(int line)
+{
+    if (!xbox_CpuOne())
+        return 16;
+    return xbox_InterruptIrql(xbox_GetConnectedInterrupt(s_line_bus[line]));
+}
+
 /* Run one posted line here, on the holder. 0 when no worker stack was free
  * (the caller puts the bit back). */
 static int irq_run_line(int line)
 {
     void (*run)(void) = s_irq_run[line];
     IrqRegs saved;
-    int slot, irql;
+    int slot, irql, was_in_isr;
 
     if (!run)
         return 1;                       /* nothing to run it with: dropped */
@@ -500,15 +537,49 @@ static int irq_run_line(int line)
     irq_regs_save(&saved);
     g_esp = XBOX_WORKER_STACK_TOP(slot);
     g_eax = g_ecx = g_edx = g_ebx = g_esi = g_edi = 0;
+    was_in_isr = t_in_isr;          /* a higher line nests (cpu=one) */
     t_in_isr = 1;
-    irql = xbox_IrqlEnterInterrupt(16);
+    irql = xbox_IrqlEnterInterrupt(irq_line_irql(line));
     run();
     xbox_IrqlLeaveInterrupt(irql);
-    t_in_isr = 0;
+    t_in_isr = was_in_isr;
     irq_regs_restore(&saved);
     xbox_worker_stack_free(slot);
     InterlockedIncrement(&s_irq.on_holder[line]);
     return 1;
+}
+
+/* ── cpu=one: what the CPU's holder runs (kernel_cpu.c) ── */
+
+/* A line the scheduler handed the holder. With no worker stack free it is
+ * dropped, and said once (irq_run_line). */
+void xbox_IrqRunLine(int line)
+{
+    if (line >= 0 && line < XBOX_IRQ_LINES)
+        irq_run_line(line);
+}
+
+/* The DPC queue, on this thread's stack, the registers kept as around a
+ * routine: the holder may be at a kernel call's entry or a back edge. */
+void xbox_IrqRunDpcs(void)
+{
+    IrqRegs saved;
+
+    irq_regs_save(&saved);
+    xbox_DpcDrainHere();
+    irq_regs_restore(&saved);
+}
+
+static int irq_post_cpu(int line)
+{
+    uint64_t now = xbox_HostNowNs();
+
+    if (s_irq_post_hook)
+        s_irq_post_hook(line);
+    s_irq_post_ns[line] = now;
+    InterlockedIncrement(&s_irq.posted[line]);
+    xbox_CpuPost(line, irq_line_irql(line));
+    return XBOX_IRQ_POSTED;
 }
 
 static void irq_run_pending(void)
@@ -708,6 +779,9 @@ int xbox_IrqPost(int line)
 {
     LONG bit = 1L << line, was;
     uint64_t now;
+
+    if (xbox_CpuOne())
+        return irq_post_cpu(line);      /* run already, or by the holder */
 
     if (gate_try())
         goto gated;
@@ -1224,21 +1298,53 @@ VOID __stdcall xbox_KeStallExecutionProcessor(ULONG MicroSeconds)
 /* ============================================================================
  * Floating Point State
  *
- * Xbox kernel requires saving/restoring FP state when kernel code uses
- * floating point. On Windows user-mode this is handled automatically by
- * the OS, so these are no-ops.
+ * The guest's x87 control word and MXCSR are guest state (g_fp_control_word,
+ * g_mxcsr); the host's own FPU is never changed, so nothing here touches it.
+ *
+ * On the console (the retail kernel) KeSaveFloatingPointState, below
+ * DISPATCH_LEVEL, stores the caller's CW at +8 and MXCSR at +0xC of the
+ * KFLOATING_SAVE and then hands out a clean unit: FNINIT, CW 0x027F, MXCSR
+ * 0x1F80. KeRestoreFloatingPointState does FNINIT and loads the two back. At
+ * DISPATCH_LEVEL it saves the whole FXSAVE image instead, because a DPC may
+ * have interrupted a thread mid-sequence; here a DPC or interrupt routine
+ * already runs with the holder's registers saved around it (irq_regs_save),
+ * so the control state is all these need to carry.
+ *
+ * D3D brackets its own transform code with the pair. They were no-ops, so
+ * under a title that sets PC=24 (Burnout 3 runs that way) D3D's arithmetic
+ * narrowed to float where the console's ran at 53 bits, and a CW or MXCSR
+ * the bracketed code loaded stayed loaded in the title. The register stack
+ * and C0-C3 are left alone: below DISPATCH_LEVEL the stack is empty at a
+ * call, and the FNINIT that empties it is not observable past that.
  * ============================================================================ */
 
 NTSTATUS __stdcall xbox_KeSaveFloatingPointState(PVOID FloatingPointState)
 {
-    (void)FloatingPointState;
-    /* No-op: Windows user-mode preserves FP state across context switches */
+    uint8_t *save = (uint8_t *)FloatingPointState;
+    uint16_t cw = g_fp_control_word;
+    uint32_t mxcsr = g_mxcsr;
+
+    if (save) {
+        memcpy(save + 8, &cw, sizeof cw);
+        memcpy(save + 12, &mxcsr, sizeof mxcsr);
+    }
+    g_fp_control_word = 0x027Fu;
+    g_mxcsr = 0x1F80u;
     return STATUS_SUCCESS;
 }
 
 NTSTATUS __stdcall xbox_KeRestoreFloatingPointState(PVOID FloatingPointState)
 {
-    (void)FloatingPointState;
+    const uint8_t *save = (const uint8_t *)FloatingPointState;
+    uint16_t cw;
+    uint32_t mxcsr;
+
+    if (!save)
+        return STATUS_SUCCESS;
+    memcpy(&cw, save + 8, sizeof cw);
+    memcpy(&mxcsr, save + 12, sizeof mxcsr);
+    g_fp_control_word = cw;
+    g_mxcsr = mxcsr;
     return STATUS_SUCCESS;
 }
 
@@ -1411,7 +1517,12 @@ VOID __stdcall xbox_HalDisableSystemInterrupt(ULONG BusInterruptLevel, KIRQL Irq
 
 ULONG __stdcall xbox_HalGetInterruptVector(ULONG BusInterruptLevel, PKIRQL Irql)
 {
-    (void)BusInterruptLevel;
+    /* cpu=one: as the bridge answers (kernel_bridge.c). */
+    if (xbox_CpuOne()) {
+        if (Irql)
+            *Irql = (KIRQL)(BusInterruptLevel <= 26 ? 26 - BusInterruptLevel : 0);
+        return 0x30 + BusInterruptLevel;
+    }
     if (Irql)
         *Irql = PASSIVE_LEVEL;
     return 0;

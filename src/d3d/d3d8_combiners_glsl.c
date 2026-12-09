@@ -45,6 +45,106 @@ static const char s_cube_2d[] =
     "    return f.z > 0.0 ? f.xy / f.z : vec2(0.0);\n"
     "}\n";
 
+/* A cube map at direction d (samplerCube): a zero direction reads texel
+ * (0, 0) of the +X face, as the hardware does [measured:
+ * nxdk_pgraph_tests_golden_results Texture_cubemap/CubemapZeroVector and the
+ * Dot*ZeroVector cases: magenta, +X's texel (0, 0)]; Vulkan leaves a zero
+ * direction's face undefined. (1, 0.9999, 0.9999) is that texel's corner on
+ * +X (s = -z, t = -y, as the CPU path's nv2a_cube_face). */
+static const char s_cube_dir[] =
+    "vec3 rc_cube_dir(vec3 d) {\n"
+    "    return d == vec3(0.0) ? vec3(1.0, 0.9999, 0.9999) : d;\n"
+    "}\n";
+
+/* DOT_RFLCT_SPEC(_CONST): the eye e reflected about n, 2 n (n.e) / (n.n) - e
+ * (xemu psh.c); a zero n gives the zero direction [measured: Texture_cubemap/
+ * DotReflectSpecZeroVector "N=0,E=+X" reads +X's texel (0, 0), where xemu's
+ * 0 / 0 is undefined]. */
+static const char s_reflect[] =
+    "vec3 rc_reflect(vec3 n, vec3 e) {\n"
+    "    float nn = dot(n, n);\n"
+    "    return nn > 0.0 ? 2.0 * n * dot(n, e) / nn - e : vec3(0.0);\n"
+    "}\n";
+
+/* The stage a dependent stage i reads (state->input_tex), as xemu psh.c's
+ * ps.input_tex: stage 1 reads 0; an input not before i reads i - 1. */
+static int stage_input(const NV2ACombinerState *state, int i)
+{
+    return i == 1 ? 0 : state->input_tex[i] < i ? state->input_tex[i] : i - 1;
+}
+
+/* A cube direction's coordinates on its face, 0..1, as nv2a_cube_face (the
+ * CPU path's); for the border colour of a cube stage (border_code). */
+static const char s_cube_st[] =
+    "vec2 rc_cube_st(vec3 d) {\n"
+    "    vec3 a = abs(d);\n"
+    "    float ma; vec2 sc;\n"
+    "    if (a.x >= a.y && a.x >= a.z) { ma = a.x; sc = vec2(d.x > 0.0 ? -d.z : d.z, -d.y); }\n"
+    "    else if (a.y >= a.z) { ma = a.y; sc = vec2(d.x, d.y > 0.0 ? d.z : -d.z); }\n"
+    "    else { ma = a.z; sc = vec2(d.z > 0.0 ? d.x : -d.x, -d.y); }\n"
+    "    return ma > 0.0 ? (sc / ma + 1.0) * 0.5 : vec2(0.0);\n"
+    "}\n";
+
+/* Stage i's coordinate `c` with its texture's own border (NV2A_RC_TEX_INSET:
+ * scaled and offset into the stored image), else `c` as it is: dims 2 a
+ * vec2 already times pc.tex_scale[i].xy, 3 a volume's vec3. */
+static const char *inset_coord(const NV2ACombinerState *st, int i, const char *c,
+                               int dims, char *o, size_t n)
+{
+    if (!(st->tex_signed[i] & NV2A_RC_TEX_INSET))
+        return c;
+    if (dims == 3)
+        snprintf(o, n, "(%s) * vec3(pc.tex_scale[%d].xy, pc.bump_lum[%d].x)"
+                 " + vec3(pc.tex_scale[%d].zw, pc.bump_lum[%d].y)", c, i, i, i, i);
+    else
+        snprintf(o, n, "(%s) + pc.tex_scale[%d].zw", c, i);
+    return o;
+}
+
+/* The border colour (tex_border, NV2A_RC_TEX_BORDER_P; nv2a_stage_border_bits)
+ * for stage i sampled at `c`: kind 0 a normalised 2D coordinate, 1 a
+ * volume's (vec3), 2 a cube direction (the face's coordinates). The sampler
+ * clamps to the edge; the share of the filter's footprint outside the
+ * texture on a border axis (half a texel's ramp, linear; all or nothing,
+ * nearest) takes the colour, raw A8R8G8B8, before any signed channel is
+ * taken back. At the size of the level the stage samples (its LOD with the
+ * stage's bias, nearest level). Empty when the stage does not border. */
+static void border_code(const NV2ACombinerState *st, int i, const char *c, int kind,
+                        char *o, size_t n)
+{
+    unsigned bb = (st->tex_border >> (2 * i)) & 3u;
+    int bp = kind == 1 && (st->tex_signed[i] & NV2A_RC_TEX_BORDER_P);
+    const char *vt = kind == 1 ? "vec3" : "vec2";
+    char f[48];
+
+    if (kind == 2 && !bb)
+        bp = 0;
+    if (!bb && !bp) {
+        o[0] = 0;
+        return;
+    }
+    snprintf(f, sizeof f, "%s%s%s%s%s", bb & 1u ? "cov.x" : "",
+             (bb & 1u) && (bb & 2u) ? " * " : "", bb & 2u ? "cov.y" : "",
+             bp && bb ? " * " : "", bp ? "cov.z" : "");
+    snprintf(o, n,
+             "    {\n"
+             "        float blv = clamp(floor(textureQueryLod(tex%d, %s).x + pc.tex_bias[%d] + 0.5),"
+             " 0.0, float(textureQueryLevels(tex%d) - 1));\n"
+             "        %s ts = %s(textureSize(tex%d, int(blv)));\n"
+             "        %s bt = %s%s%s * ts;\n"
+             "        %s cov = pc.bump_lum[%d].w > 0.5\n"
+             "            ? clamp(bt + 0.5, 0.0, 1.0) * clamp(ts - bt + 0.5, 0.0, 1.0)\n"
+             "            : %s(greaterThanEqual(bt, %s(0.0))) * %s(lessThan(bt, ts));\n"
+             "        x%d = mix(unpackUnorm4x8(floatBitsToUint(pc.bump_lum[%d].z)).zyxw, x%d, %s);\n"
+             "    }\n",
+             i, c, i, i,
+             vt, vt, i,
+             vt, kind == 2 ? "rc_cube_st(" : "(", c, ")",
+             vt, i,
+             vt, vt, vt,
+             8 + i, i, 8 + i, f);
+}
+
 static const char s_rc_helpers[] =
     "float rc_map(float x, int m) {\n"
     "    if (m == 0) return max(x, 0.0);\n"
@@ -118,6 +218,8 @@ static const char s_rc_helpers_hdr[] =
     "    vec4 bump_mat[4]; vec4 bump_lum[4];\n" \
     "    vec4 hdr; uvec4 sprite;\n" \
     "    vec4 win[8]; uvec4 win_ctl;\n" \
+    "    uvec4 stip[8]; vec4 stip_ctl;\n" \
+    "    vec4 fog_fn; uvec4 fog_fctl;\n" \
     "} pc;\n"
 
 static int generate(const NV2ACombinerState *state, char *buf, int bufsize, int hdr);
@@ -138,7 +240,7 @@ static int generate(const NV2ACombinerState *state, char *buf, int bufsize, int 
 {
     const char *OPHI = hdr ? ", hi" : "", *OPHA = hdr ? ", 1.0" : "";
     static const char *const in_name[4] = { "A", "B", "C", "D" };
-    char src[32];
+    char src[32], cs[96], ci[256], bc[1024];
     int off = 0;
     int i, s, k;
 
@@ -146,7 +248,11 @@ static int generate(const NV2ACombinerState *state, char *buf, int bufsize, int 
          "/* Auto-generated NV2A register combiners (GLSL, Vulkan) */\n");
     EMIT("%s", D3D8_GLSL_SATURATE);
     EMIT("%s", hdr ? D3D8_GLSL_PSCONSTS_HDR : D3D8_GLSL_PSCONSTS);
-    EMIT("%s", D3D8_GLSL_FS_IN);
+    if (state->wbuffer & NV2A_RC_AFFINE)
+        EMIT("%s", state->wbuffer & NV2A_RC_FLAT ? D3D8_GLSL_FS_IN_AFFINE_FLAT
+                                                : D3D8_GLSL_FS_IN_AFFINE);
+    else
+        EMIT("%s", state->wbuffer & NV2A_RC_FLAT ? D3D8_GLSL_FS_IN_FLAT : D3D8_GLSL_FS_IN);
     /* A point sprite (SET_POINT_SMOOTH_ENABLE on a point list, pc.sprite.x):
      * stage 3 reads the point coordinate [verified: xemu glsl/psh.c, pT3 =
      * vec4(gl_PointCoord, 1.0, 1.0)]. A uniform branch, so one shader
@@ -156,8 +262,12 @@ static int generate(const NV2ACombinerState *state, char *buf, int bufsize, int 
      * its renderers, though its GL one gets the opposite t (lower-left
      * framebuffer origin, origin UPPER_LEFT): which way the hardware runs is
      * not settled, so this is left as xemu has it. */
+    /* Under the point rule (D3D8_GLSL_POINT_RULE) the host point is larger
+     * than the hardware's square: its coordinate, D3D8_GLSL_POINT_COORD. */
     EMIT("vec4 i_t3_sprite() {\n"
-         "    return pc.sprite.x != 0u ? vec4(gl_PointCoord, 1.0, 1.0) : i_t3;\n"
+         "    if (pc.sprite.x == 0u) return i_t3;\n"
+         "    return (pc.sprite.z & 1u) != 0u ? vec4(" D3D8_GLSL_POINT_COORD ", 1.0, 1.0)\n"
+         "                                    : vec4(gl_PointCoord, 1.0, 1.0);\n"
          "}\n"
          "#define i_t3 i_t3_sprite()\n");
     EMIT("layout(location = 0) out vec4 o_color;\n");
@@ -167,17 +277,62 @@ static int generate(const NV2ACombinerState *state, char *buf, int bufsize, int 
                 || m == NV2A_TEXMODE_CLIPPLANE)
             continue;
         EMIT("layout(set = 1, binding = %d) uniform %s tex%d;\n", i,
-             m == NV2A_TEXMODE_3D ? "sampler3D" :
-             m == NV2A_TEXMODE_CUBEMAP ? "samplerCube" : "sampler2D", i);
+             /* a dot mode in stage 0 (never chosen) samples as 2D */
+             m == NV2A_TEXMODE_3D || (m == NV2A_TEXMODE_DOT_STR_3D && i > 0) ? "sampler3D" :
+             m == NV2A_TEXMODE_CUBEMAP || (nv2a_texmode_is_cube(m) && i > 0)
+             ? "samplerCube" : "sampler2D", i);
     }
     EMIT("%s", hdr ? s_rc_helpers_hdr : s_rc_helpers);
-    for (i = 0; i < NV2A_MAX_TEXTURES; i++)
-        if (state->tex_mode[i] == NV2A_TEXMODE_CUBE_2D) {
-            EMIT("%s", s_cube_2d);
-            break;
+    {
+        int cube2d = 0, cube = 0, refl = 0;
+        for (i = 0; i < NV2A_MAX_TEXTURES; i++) {
+            int m = (int)state->tex_mode[i];
+            cube2d |= m == NV2A_TEXMODE_CUBE_2D || m == NV2A_TEXMODE_DOT_RFLCT_DIFF_2D
+                   || m == NV2A_TEXMODE_DOT_RFLCT_SPEC_2D || m == NV2A_TEXMODE_DOT_STR_CUBE_2D
+                   || m == NV2A_TEXMODE_DOT_RFLCT_SPEC_CONST_2D;
+            cube |= nv2a_texmode_is_cube(m);
+            refl |= m == NV2A_TEXMODE_DOT_RFLCT_SPEC || m == NV2A_TEXMODE_DOT_RFLCT_SPEC_2D
+                 || m == NV2A_TEXMODE_DOT_RFLCT_SPEC_CONST
+                 || m == NV2A_TEXMODE_DOT_RFLCT_SPEC_CONST_2D;
         }
+        if (cube2d)
+            EMIT("%s", s_cube_2d);
+        if (cube)
+            EMIT("%s", s_cube_dir);
+        for (i = 0; i < NV2A_MAX_TEXTURES; i++)
+            if (nv2a_texmode_is_cube((int)state->tex_mode[i]) && ((state->tex_border >> (2 * i)) & 3u))
+                break;
+        if (i < NV2A_MAX_TEXTURES)
+            EMIT("%s", s_cube_st);
+        if (refl)
+            EMIT("%s", s_reflect);
+    }
     for (i = 0; i < NV2A_MAX_TEXTURES; i++)
-        if (state->tex_mode[i] == NV2A_TEXMODE_DOTPRODUCT || state->tex_mode[i] == NV2A_TEXMODE_DOT_ST)
+        if (state->tex_shadow[i])
+            break;
+    if (i < NV2A_MAX_TEXTURES)
+        /* A depth word in the zeta surface's own float form (SET_CONTROL0
+         * Z_FORMAT; nv2a_f24_to_float, nv2a_f16_to_float) from a depth in
+         * depth units, rounded to nearest (the depth image's z / zmax comes
+         * back an ulp or so off), and back. */
+        EMIT("uint zf_enc24(float z) {\n"
+             "    uint b = floatBitsToUint(max(z, 0.0));\n"
+             "    return b == 0u ? 0u : min((b + 0x40u) >> 7, 0xFFFFFFu);\n"
+             "}\n"
+             "uint zf_enc16(float z) {\n"
+             "    uint b = floatBitsToUint(max(z, 0.0));\n"
+             "    return b < 0x3C000000u ? 0u : min((b - 0x3C000000u + 0x400u) >> 11, 0xFFFFu);\n"
+             "}\n"
+             "float zf_dec24(uint w) {\n"
+             "    w &= 0xFFFFFFu;\n"
+             "    return w == 0u ? 0.0 : uintBitsToFloat(w << 7);\n"
+             "}\n"
+             "float zf_dec16(uint w) {\n"
+             "    w &= 0xFFFFu;\n"
+             "    return w == 0u ? 0.0 : uintBitsToFloat((w << 11) + 0x3C000000u);\n"
+             "}\n");
+    for (i = 0; i < NV2A_MAX_TEXTURES; i++)
+        if (nv2a_texmode_is_dot((int)state->tex_mode[i]))
             break;
     if (i < NV2A_MAX_TEXTURES)
         /* xemu psh.c's dot mappings: [0, 1] bytes to signed. */
@@ -196,21 +351,33 @@ static int generate(const NV2ACombinerState *state, char *buf, int bufsize, int 
              "    return c.rgb;\n"
              "}\n");
 
+    if (state->fog_input)
+        EMIT("%s", D3D8_GLSL_FOG);
     EMIT("void main() {\n");
     EMIT("%s", D3D8_GLSL_WINCLIP);           /* the window clip, before anything */
-    if (state->wbuffer)
+    if (state->wbuffer & NV2A_RC_WBUFFER)
         EMIT("    gl_FragDepth = clamp(i_wz, 0.0, 1.0);\n");
+    else if (state->wbuffer & NV2A_RC_WBUF_E)
+        EMIT("    gl_FragDepth = i_wz > 0.0 ? clamp(pc.stip_ctl.w * (1.0 / i_wz - 1.0), 0.0, 1.0)"
+             " : 1.0;\n");
     if (hdr)
         EMIT("    float hi = pc.hdr.x;\n"
              "    float hlod = 1.0;\n");   /* BO-195: how much of a draw's gain its texture's mip keeps */
     for (k = 0; k < 16; k++)
         EMIT("    vec4 x%d = vec4(0.0);\n", k);
     if (state->fog_input)
-        EMIT("    x3 = vec4(pc.fog_color.rgb, saturate(i_fog));\n");
+        EMIT("    x3 = vec4(pc.fog_color.rgb, saturate(nv_fog(i_fog)));\n");
     else
         EMIT("    x3 = pc.fog_color;\n");
-    EMIT("    x4 = i_d0;\n");
-    EMIT("    x5 = i_d1;\n");
+    EMIT("    x4 = " D3D8_GLSL_D0 ";\n");      /* two-sided lighting's back colours */
+    EMIT("    x5 = " D3D8_GLSL_D1 ";\n");
+    for (i = 0; i < NV2A_MAX_TEXTURES; i++)
+        if (nv2a_texmode_is_dot((int)state->tex_mode[i])) {
+            /* Each dot stage's dot (xemu psh.c dot<n>); 0 for a stage that
+             * is not one, which a three-dot stage reads all the same. */
+            EMIT("    float dot1 = 0.0, dot2 = 0.0, dot3 = 0.0;\n");
+            break;
+        }
 
     /* ---- Texture stages ---- */
     for (i = 0; i < NV2A_MAX_TEXTURES; i++) {
@@ -233,48 +400,174 @@ static int generate(const NV2ACombinerState *state, char *buf, int bufsize, int 
             EMIT("    x%d = saturate(i_t%d);\n", 8 + i, i);
             continue;
         }
-        if (m == NV2A_TEXMODE_DOTPRODUCT || m == NV2A_TEXMODE_DOT_ST) {
+        if (m == NV2A_TEXMODE_BRDF) {
+            /* Not implemented (NV2ATextureMode): 0, as xemu. */
+            EMIT("    x%d = vec4(0.0);\n", 8 + i);
+        } else if (nv2a_texmode_is_dot(m) && i > 0) {
             /* xemu psh.c: dot = this stage's coordinate . the input stage's
              * colour, mapped; DOTPRODUCT reads 0 and leaves its dot for the
-             * DOT_ST after it, which samples at (that dot, its own). */
-            int in = i == 1 ? 0 : state->input_tex[i] < i ? state->input_tex[i] : i - 1;
-            EMIT("    float dot%d = dot(i_t%d.xyz, dotmap(x%d, %uu));\n", i, i, 8 + in,
+             * DOT_ST after it, which samples at (that dot, its own). The
+             * three-dot modes look up n = (dot1, dot2, dot3) or its
+             * reflection: NV2ATextureMode. */
+            int in = stage_input(state, i), dir = 0;
+            EMIT("    dot%d = dot(i_t%d.xyz, dotmap(x%d, %uu));\n", i, i, 8 + in,
                  (unsigned)(state->dot_map[i] & 7u));   /* all eight; & 3 sent HILO to the signed forms */
-            if (m == NV2A_TEXMODE_DOTPRODUCT)
+            switch (m) {
+            case NV2A_TEXMODE_DOT_ST:
+                if (state->tex_mode[i - 1] == NV2A_TEXMODE_DOTPRODUCT)
+                    snprintf(cs, sizeof cs, "vec2(dot%d, dot%d) * pc.tex_scale[%d].xy", i - 1, i, i);
+                else
+                    snprintf(cs, sizeof cs, "vec2(0.0, dot%d) * pc.tex_scale[%d].xy", i, i);
+                EMIT("    x%d = texture(tex%d, %s);\n", 8 + i, i,
+                     inset_coord(state, i, cs, 2, ci, sizeof ci));
+                border_code(state, i, cs, 0, bc, sizeof bc);
+                EMIT("%s", bc);
+                break;
+            case NV2A_TEXMODE_DOT_RFLCT_DIFF:
+            case NV2A_TEXMODE_DOT_RFLCT_DIFF_2D: {
+                /* Stage 2: the third dot from stage 3's coordinate, input
+                 * and map (xemu psh.c dot2_n); an input not yet sampled
+                 * (stage 2 or later) reads stage 0. */
+                int in3 = stage_input(state, 3);
+                if (in3 >= i)
+                    in3 = 0;
+                EMIT("    vec3 n%d = vec3(dot1, dot2, dot(i_t3.xyz, dotmap(x%d, %uu)));\n",
+                     i, 8 + in3, (unsigned)(state->dot_map[3] & 7u));
+                dir = 1;
+                break;
+            }
+            case NV2A_TEXMODE_DOT_RFLCT_SPEC:
+            case NV2A_TEXMODE_DOT_RFLCT_SPEC_2D:
+                EMIT("    vec3 n%d = rc_reflect(vec3(dot1, dot2, dot3),"
+                     " vec3(i_t1.w, i_t2.w, i_t3.w));\n", i);
+                dir = 1;
+                break;
+            case NV2A_TEXMODE_DOT_RFLCT_SPEC_CONST:
+            case NV2A_TEXMODE_DOT_RFLCT_SPEC_CONST_2D:
+                EMIT("    vec3 n%d = rc_reflect(vec3(dot1, dot2, dot3), pc.bump_mat[3].xyz);\n", i);
+                dir = 1;
+                break;
+            case NV2A_TEXMODE_DOT_STR_CUBE:
+            case NV2A_TEXMODE_DOT_STR_CUBE_2D:
+                EMIT("    vec3 n%d = vec3(dot1, dot2, dot3);\n", i);
+                dir = 1;
+                break;
+            case NV2A_TEXMODE_DOT_STR_3D:
+                EMIT("    x%d = texture(tex%d, %s, pc.tex_bias[%d]);\n", 8 + i, i,
+                     inset_coord(state, i, "vec3(dot1, dot2, dot3)", 3, ci, sizeof ci), i);
+                border_code(state, i, "vec3(dot1, dot2, dot3)", 1, bc, sizeof bc);
+                EMIT("%s", bc);
+                break;
+            case NV2A_TEXMODE_DOT_STR_3D_2D:
+                snprintf(cs, sizeof cs, "vec2(dot1, dot2) * pc.tex_scale[%d].xy", i);
+                EMIT("    x%d = texture(tex%d, %s, pc.tex_bias[%d]);\n", 8 + i, i,
+                     inset_coord(state, i, cs, 2, ci, sizeof ci), i);
+                border_code(state, i, cs, 0, bc, sizeof bc);
+                EMIT("%s", bc);
+                break;
+            case NV2A_TEXMODE_DOT_ZW:
+                /* No texture, 0; the pixel's depth is the dot before over
+                 * this one, in zeta units, as nv2a_dotzw_depth: zmax in
+                 * pc.bump_mat[i].x, .y 1 for a fixed-point zeta (the
+                 * fraction dropped); the stage's bump matrix is unused in
+                 * this mode (the backends fill it so). */
                 EMIT("    x%d = vec4(0.0);\n", 8 + i);
-            else if (i > 0 && state->tex_mode[i - 1] == NV2A_TEXMODE_DOTPRODUCT)
-                EMIT("    x%d = texture(tex%d, vec2(dot%d, dot%d) * pc.tex_scale[%d].xy);\n",
-                     8 + i, i, i - 1, i, i);
-            else
-                EMIT("    x%d = texture(tex%d, vec2(0.0, dot%d) * pc.tex_scale[%d].xy);\n",
-                     8 + i, i, i, i);
+                if (i >= 2)     /* the hardware's stages 2-3 (fs_select's) */
+                EMIT("    {\n"
+                     "        float zm = pc.bump_mat[%d].x;\n"
+                     "        float zd = dot%d == 0.0 ? zm : dot%d / dot%d;\n"
+                     "        zd = zd > 0.0 ? min(zd, zm) : 0.0;\n"
+                     "        if (pc.bump_mat[%d].y != 0.0 && zd < zm) zd = floor(zd);\n"
+                     "        gl_FragDepth = zd / zm;\n"
+                     "    }\n", i, i, i - 1, i, i);
+                break;
+            default:            /* DOTPRODUCT: no texture, 0 */
+                EMIT("    x%d = vec4(0.0);\n", 8 + i);
+                break;
+            }
+            if (dir && nv2a_texmode_is_cube(m)) {
+                snprintf(cs, sizeof cs, "rc_cube_dir(n%d)", i);
+                EMIT("    x%d = texture(tex%d, %s, pc.tex_bias[%d]);\n", 8 + i, i, cs, i);
+                border_code(state, i, cs, 2, bc, sizeof bc);
+                EMIT("%s", bc);
+            } else if (dir) {   /* a 2D texture at the face coordinates */
+                snprintf(cs, sizeof cs, "rc_cube_2d(n%d) * pc.tex_scale[%d].xy", i, i);
+                EMIT("    x%d = texture(tex%d, %s, pc.tex_bias[%d]);\n", 8 + i, i,
+                     inset_coord(state, i, cs, 2, ci, sizeof ci), i);
+                border_code(state, i, cs, 0, bc, sizeof bc);
+                EMIT("%s", bc);
+            }
         } else if (m == NV2A_TEXMODE_DPNDNT_AR || m == NV2A_TEXMODE_DPNDNT_GB) {
             int in = i == 1 ? 0 : state->input_tex[i] < i ? state->input_tex[i] : i - 1;
-            EMIT("    x%d = texture(tex%d, x%d.%s * pc.tex_scale[%d].xy);\n", 8 + i, i, 8 + in,
+            EMIT("    {\n");
+            EMIT("    vec2 dc%d = x%d.%s * pc.tex_scale[%d].xy;\n", i, 8 + in,
                  m == NV2A_TEXMODE_DPNDNT_AR ? "ar" : "gb", i);
+            snprintf(cs, sizeof cs, "dc%d", i);
+            EMIT("    x%d = texture(tex%d, %s);\n", 8 + i, i, inset_coord(state, i, cs, 2, ci, sizeof ci));
+            border_code(state, i, cs, 0, bc, sizeof bc);
+            EMIT("%s", bc);
+            EMIT("    }\n");
         } else if (state->tex_shadow[i] & 0x80) {
             /* A depth buffer read as LIN_A8R8G8B8 (tex_shadow 0x80): the
              * depth image's value as the Z24S8 dword's bytes, alpha depth
              * bits 16-23, red 8-15, green 0-7, blue the stencil (read as 0);
-             * filtered per byte as the texture unit would (0x04). */
+             * filtered per byte as the texture unit would (0x04). A depth
+             * image drawn with float Z (pc.win_ctl.z bit i) holds the word in
+             * e8m16, as the console's zeta memory does [verified: Depth_buffer
+             * DepthFmt_z24_Cn_FZy_*_ZB goldens, the raw surface: the clear
+             * M05502e reads back as the word 0x05502E00]. */
             int lin = state->tex_shadow[i] & 0x04;
-            EMIT("    {\n");
-            EMIT("        vec2 uv = i_t%d.xy;\n", i);
-            EMIT("        if (i_t%d.w != 0.0 && i_t%d.w != 1.0) uv /= i_t%d.w;\n", i, i, i);
-            EMIT("        vec2 ts = vec2(textureSize(tex%d, 0));\n", i);
-            EMIT("        vec2 tc = uv * pc.tex_scale[%d].xy * ts%s;\n", i, lin ? " - 0.5" : "");
-            EMIT("        ivec2 i0 = ivec2(floor(tc));\n");
-            EMIT("        vec2 f = %s;\n", lin ? "tc - floor(tc)" : "vec2(0.0)");
-            EMIT("        x%d = vec4(0.0);\n", 8 + i);
-            EMIT("        for (int k = 0; k < %d; k++) {\n", lin ? 4 : 1);
-            EMIT("            ivec2 o = ivec2(k & 1, k >> 1);\n");
-            EMIT("            uint d = uint(round(texelFetch(tex%d, clamp(i0 + o, ivec2(0), ivec2(ts) - 1), 0).r"
-                 " * 16777215.0));\n", i);
-            EMIT("            float w = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y);\n");
-            EMIT("            x%d += vec4(float((d >> 8) & 255u), float(d & 255u), 0.0, float(d >> 16))"
-                 " * (w / 255.0);\n", 8 + i);
-            EMIT("        }\n");
-            EMIT("    }\n");
+            if (state->tex_shadow[i] & 0x08) {
+                /* Read as LIN_Y16 (0x08), twice the depth image's width
+                 * (pc.tex_scale.zw the Y16 size): texel x is half of dword
+                 * x / 2, the even one the low half (depth bits 0-7 over the
+                 * stencil, read as 0), the odd one the high half (depth bits
+                 * 8-23); a Y16 texel is (r 1, g high byte, b low byte, a 1),
+                 * as nv2a_tex_decode_texel. Filtered per byte over Y16
+                 * texels as the texture unit would (0x04). */
+                EMIT("    {\n");
+                EMIT("        vec2 uv = i_t%d.xy;\n", i);
+                EMIT("        if (i_t%d.w != 0.0 && i_t%d.w != 1.0) uv /= i_t%d.w;\n", i, i, i);
+                EMIT("        vec2 ts = vec2(textureSize(tex%d, 0));\n", i);
+                EMIT("        vec2 gs = pc.tex_scale[%d].zw;\n", i);
+                EMIT("        vec2 tc = uv * pc.tex_scale[%d].xy * gs%s;\n", i, lin ? " - 0.5" : "");
+                EMIT("        ivec2 i0 = ivec2(floor(tc));\n");
+                EMIT("        vec2 f = %s;\n", lin ? "tc - floor(tc)" : "vec2(0.0)");
+                EMIT("        x%d = vec4(0.0);\n", 8 + i);
+                EMIT("        for (int k = 0; k < %d; k++) {\n", lin ? 4 : 1);
+                EMIT("            ivec2 o = ivec2(k & 1, k >> 1);\n");
+                EMIT("            ivec2 g = clamp(i0 + o, ivec2(0), ivec2(gs) - 1);\n");
+                EMIT("            ivec2 hp = ivec2((vec2(float(g.x >> 1), float(g.y)) + 0.5) * ts"
+                     " / vec2(gs.x * 0.5, gs.y));\n");
+                EMIT("            float zr = texelFetch(tex%d, clamp(hp, ivec2(0), ivec2(ts) - 1), 0).r;\n", i);
+                EMIT("            uint d = (pc.win_ctl.z & %uu) != 0u ? zf_enc24(zr * 1.0e30)"
+                     " : uint(round(zr * 16777215.0));\n", 1u << i);
+                EMIT("            uint y = (g.x & 1) != 0 ? d >> 8 : (d & 255u) << 8;\n");
+                EMIT("            float w = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y);\n");
+                EMIT("            x%d += vec4(255.0, float(y >> 8), float(y & 255u), 255.0)"
+                     " * (w / 255.0);\n", 8 + i);
+                EMIT("        }\n");
+                EMIT("    }\n");
+            } else {
+                EMIT("    {\n");
+                EMIT("        vec2 uv = i_t%d.xy;\n", i);
+                EMIT("        if (i_t%d.w != 0.0 && i_t%d.w != 1.0) uv /= i_t%d.w;\n", i, i, i);
+                EMIT("        vec2 ts = vec2(textureSize(tex%d, 0));\n", i);
+                EMIT("        vec2 tc = uv * pc.tex_scale[%d].xy * ts%s;\n", i, lin ? " - 0.5" : "");
+                EMIT("        ivec2 i0 = ivec2(floor(tc));\n");
+                EMIT("        vec2 f = %s;\n", lin ? "tc - floor(tc)" : "vec2(0.0)");
+                EMIT("        x%d = vec4(0.0);\n", 8 + i);
+                EMIT("        for (int k = 0; k < %d; k++) {\n", lin ? 4 : 1);
+                EMIT("            ivec2 o = ivec2(k & 1, k >> 1);\n");
+                EMIT("            float zr = texelFetch(tex%d, clamp(i0 + o, ivec2(0), ivec2(ts) - 1), 0).r;\n", i);
+                EMIT("            uint d = (pc.win_ctl.z & %uu) != 0u ? zf_enc24(zr * 1.0e30)"
+                     " : uint(round(zr * 16777215.0));\n", 1u << i);
+                EMIT("            float w = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y);\n");
+                EMIT("            x%d += vec4(float((d >> 8) & 255u), float(d & 255u), 0.0, float(d >> 16))"
+                     " * (w / 255.0);\n", 8 + i);
+                EMIT("        }\n");
+                EMIT("    }\n");
+            }
         } else if (state->tex_shadow[i]) {
             static const char *const op[8] = { "", "<", "==", "<=", ">", "!=", ">=", "" };
             int sh = state->tex_shadow[i], kind = sh & 3, func = (sh >> 2) & 7;
@@ -285,23 +578,49 @@ static int generate(const NV2ACombinerState *state, char *buf, int bufsize, int 
                 EMIT("        vec4 pt = i_t%d;\n", i);
                 EMIT("        float q = pt.w != 0.0 ? pt.w : 1.0;\n");
                 EMIT("        vec2 ts = vec2(textureSize(tex%d, 0));\n", i);
-                EMIT("        vec2 tc = pt.xy / q * pc.tex_scale[%d].xy * ts - 0.5;\n", i);
+                /* An own border (NV2A_RC_TEX_INSET): 4 texels in, as inset_coord. */
+                if (state->tex_signed[i] & NV2A_RC_TEX_INSET)
+                    EMIT("        vec2 tc = pt.xy / q * pc.tex_scale[%d].xy * ts - 0.5"
+                         " + pc.tex_scale[%d].zw * ts;\n", i, i);
+                else
+                    EMIT("        vec2 tc = pt.xy / q * pc.tex_scale[%d].xy * ts - 0.5;\n", i);
                 EMIT("        ivec2 i0 = ivec2(floor(tc));\n");
                 EMIT("        vec2 f = tc - floor(tc);\n");
-                EMIT("        float ref = %s;\n", (sh & 0x20)
-                     ? (kind == 2 ? "clamp(pt.z / q, 0.0, 16777215.0)" : "clamp(pt.z / q, 0.0, 65535.0)")
-                     : "0.0");
+                /* pc.win_ctl.z bit i: the depth image was drawn with float
+                 * Z; bit 4 + i: the texture is a float depth format, its
+                 * words read as e8m16 / e4m12 and compared in depth units
+                 * (nv2a_tex_depth_float) [guess: the hardware's float
+                 * compare; xemu compares FLOAT Y16 against 511.9375 too]. */
+                const char *zmaxf = kind == 2 ? "1.0e30" : "511.9375";
+                const char *zmaxi = kind == 2 ? "16777215.0" : "65535.0";
+                const char *enc = kind == 2 ? "zf_enc24" : "zf_enc16";
+                const char *dec = kind == 2 ? "zf_dec24" : "zf_dec16";
+                const unsigned zbit = 1u << i, tbit = 16u << i;
+                if (sh & 0x20)
+                    EMIT("        float ref = clamp(pt.z / q, 0.0, (pc.win_ctl.z & %uu) != 0u ? %s : %s);\n",
+                         tbit, zmaxf, zmaxi);
+                else
+                    EMIT("        float ref = 0.0;\n");
                 EMIT("        float lit = 0.0;\n");
                 EMIT("        for (int k = 0; k < 4; k++) {\n");
                 EMIT("            ivec2 o = ivec2(k & 1, k >> 1);\n");
                 EMIT("            vec4 c = texelFetch(tex%d, clamp(i0 + o, ivec2(0), ivec2(ts) - 1), 0);\n", i);
-                if (sh & 0x40)
-                    EMIT("            float d = c.r * %s;\n", kind == 2 ? "16777215.0" : "65535.0");
-                else if (kind == 2)
-                    EMIT("            float d = round(c.r * 255.0) * 65536.0 + round(c.g * 255.0) * 256.0"
-                         " + round(c.b * 255.0);\n");
-                else
-                    EMIT("            float d = round(c.r * 255.0) * 256.0 + round(c.g * 255.0);\n");
+                if (sh & 0x40) {
+                    EMIT("            float d = c.r * %s;\n", zmaxi);
+                    EMIT("            if ((pc.win_ctl.z & %uu) != 0u) {\n", zbit | tbit);
+                    EMIT("                uint zw = (pc.win_ctl.z & %uu) != 0u ? %s(c.r * %s) : uint(round(d));\n",
+                         zbit, enc, zmaxf);
+                    EMIT("                d = (pc.win_ctl.z & %uu) != 0u ? %s(zw) : float(zw);\n",
+                         tbit, dec);
+                    EMIT("            }\n");
+                } else {
+                    if (kind == 2)
+                        EMIT("            float d = round(c.r * 255.0) * 65536.0 + round(c.g * 255.0) * 256.0"
+                             " + round(c.b * 255.0);\n");
+                    else
+                        EMIT("            float d = round(c.r * 255.0) * 256.0 + round(c.g * 255.0);\n");
+                    EMIT("            if ((pc.win_ctl.z & %uu) != 0u) d = %s(uint(d));\n", tbit, dec);
+                }
                 EMIT("            float w = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y);\n");
                 EMIT("            lit += (d %s ref ? 1.0 : 0.0) * w;\n", op[func]);
                 EMIT("        }\n");
@@ -315,10 +634,36 @@ static int generate(const NV2ACombinerState *state, char *buf, int bufsize, int 
             EMIT("    {\n");
             EMIT("        vec3 uvw = i_t%d.xyz;\n", i);
             EMIT("        if (i_t%d.w != 0.0 && i_t%d.w != 1.0) uvw /= i_t%d.w;\n", i, i, i);
-            EMIT("        x%d = texture(tex%d, uvw, pc.tex_bias[%d]);\n", 8 + i, i, i);
+            EMIT("        x%d = texture(tex%d, %s, pc.tex_bias[%d]);\n", 8 + i, i,
+                 inset_coord(state, i, "uvw", 3, ci, sizeof ci), i);
+            border_code(state, i, "uvw", 1, bc, sizeof bc);
+            EMIT("%s", bc);
             EMIT("    }\n");
         } else if (m == NV2A_TEXMODE_CUBEMAP) {
-            EMIT("    x%d = texture(tex%d, i_t%d.xyz, pc.tex_bias[%d]);\n", 8 + i, i, i, i);
+            int zf = state->tex_signed[i];
+            snprintf(cs, sizeof cs, "rc_cube_dir(i_t%d.xyz)", i);
+            /* The zero direction: face +X at s = t = 0, at the last level
+             * for a mip MIN filter, texel (0, 0) for a box, a quarter of each
+             * corner texel for a tent (NV2A_RC_TEX_MIN_LIN; WRAP_REPEAT's
+             * neighbours [guess for the other wrap modes]). Fetched at texel
+             * centres: +X's (x, y) is the direction (1, 1 - 2t, 1 - 2s). */
+            EMIT("    if (i_t%d.xyz == vec3(0.0)) {\n", i);
+            if (zf & NV2A_RC_TEX_MIN_MIP)
+                EMIT("        int zl = textureQueryLevels(tex%d) - 1;\n", i);
+            else
+                EMIT("        int zl = 0;\n");
+            EMIT("        float zn = float(textureSize(tex%d, zl).x);\n", i);
+            EMIT("        x%d = vec4(0.0);\n", 8 + i);
+            EMIT("        for (int k = 0; k < %d; k++) {\n", (zf & NV2A_RC_TEX_MIN_LIN) ? 4 : 1);
+            EMIT("            vec2 zt = (vec2(float(k & 1), float(k >> 1)) * (zn - 1.0) + 0.5) / zn;\n");
+            EMIT("            x%d += textureLod(tex%d, vec3(1.0, 1.0 - 2.0 * zt.y, 1.0 - 2.0 * zt.x),"
+                 " float(zl));\n", 8 + i, i);
+            EMIT("        }\n");
+            EMIT("        x%d *= %s;\n", 8 + i, (zf & NV2A_RC_TEX_MIN_LIN) ? "0.25" : "1.0");
+            EMIT("    } else\n");
+            EMIT("    x%d = texture(tex%d, %s, pc.tex_bias[%d]);\n", 8 + i, i, cs, i);
+            border_code(state, i, cs, 2, bc, sizeof bc);
+            EMIT("%s", bc);
         } else if ((m == NV2A_TEXMODE_BUMPENVMAP || m == NV2A_TEXMODE_BUMPENVMAP_LUM)
                    && i > 0) {
             /* As d3d8_combiners_msl.c (xemu psh.c PS_TEXTUREMODES_BUMPENVMAP):
@@ -336,8 +681,11 @@ static int generate(const NV2ACombinerState *state, char *buf, int bufsize, int 
             EMIT("        vec4 bm = pc.bump_mat[%d];\n", i);
             EMIT("        dsdt = vec2(bm.x * dsdt.x + bm.z * dsdt.y,"
                  " bm.y * dsdt.x + bm.w * dsdt.y);\n");
-            EMIT("        x%d = texture(tex%d, (i_t%d.xy + dsdt) * pc.tex_scale[%d].xy,"
-                 " pc.tex_bias[%d]);\n", 8 + i, i, i, i, i);
+            snprintf(cs, sizeof cs, "(i_t%d.xy + dsdt) * pc.tex_scale[%d].xy", i, i);
+            EMIT("        x%d = texture(tex%d, %s, pc.tex_bias[%d]);\n", 8 + i, i,
+                 inset_coord(state, i, cs, 2, ci, sizeof ci), i);
+            border_code(state, i, cs, 0, bc, sizeof bc);
+            EMIT("%s", bc);
             if (m == NV2A_TEXMODE_BUMPENVMAP_LUM) {
                 if (sg & 4u)
                     EMIT("        float l = x%d.r >= 0.0 ? x%d.r * 0.5 : 1.0 + x%d.r * 0.5;\n",
@@ -356,8 +704,11 @@ static int generate(const NV2ACombinerState *state, char *buf, int bufsize, int 
                      " uv /= i_t%d.w;\n", i, i, i, i);
             else if (m == NV2A_TEXMODE_CUBE_2D)
                 EMIT("        uv = rc_cube_2d(i_t%d.xyz);\n", i);
-            EMIT("        x%d = texture(tex%d, uv * pc.tex_scale[%d].xy, pc.tex_bias[%d]);\n",
-                 8 + i, i, i, i);
+            snprintf(cs, sizeof cs, "uv * pc.tex_scale[%d].xy", i);
+            EMIT("        x%d = texture(tex%d, %s, pc.tex_bias[%d]);\n", 8 + i, i,
+                 inset_coord(state, i, cs, 2, ci, sizeof ci), i);
+            border_code(state, i, cs, 0, bc, sizeof bc);
+            EMIT("%s", bc);
             if (hdr && i == 0 && m == NV2A_TEXMODE_2D)
                 /* BO-195 P3: pc.hdr.w is the span in mip levels over which a gained draw's
                  * gain fades out (0: no fade); the unclamped LOD, the texture may have one level */

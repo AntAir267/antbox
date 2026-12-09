@@ -99,6 +99,8 @@ void xbox_saveguard_wrote(HANDLE h, unsigned bytes);
 /* The title deleted the file through this handle (delete on close): the
  * file of the real name goes with it. */
 void xbox_saveguard_deleted(HANDLE h);
+/* ...and took that back (DeleteFile=FALSE): the file stays. */
+void xbox_saveguard_undeleted(HANDLE h);
 
 /* Before the handle is closed. On a guarded file's last handle this hands
  * the new file to the guard's thread and returns at once. */

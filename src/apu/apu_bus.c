@@ -1380,7 +1380,7 @@ void apu_bus_mix_voice(struct apu_bus_rt *r, int bus,
         }
     } else if (!r->route[bus]) {
         /* The title's own bins and volumes. With eff 1 and the trims at
-         * 0 dB this is the loop of apu_vp.c, operation for operation. */
+         * 0 dB this is the plain mix loop of the voice processor (apu_voice.c). */
         const float *trim = r->trim[bus];
         const int plain = r->plain[bus];
         for (int b = 0; b < 8; b++) {

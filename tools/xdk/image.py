@@ -171,6 +171,13 @@ class Image:
     def u32(self, off: int) -> int:
         return struct.unpack_from("<I", self.data, off)[0]
 
+    def u32_at(self, va: int) -> Optional[int]:
+        """The dword at an image address, None where the file has no bytes."""
+        s = self.section_at(va)
+        if s is None or va + 4 > s.va + min(s.rsize, s.vsize):
+            return None
+        return self.u32(s.raw + va - s.va)
+
     def section_at(self, va: int) -> Optional[Section]:
         for s in self.sections:
             if s.va <= va < s.va + s.vsize:

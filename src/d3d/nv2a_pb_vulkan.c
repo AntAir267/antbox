@@ -128,12 +128,19 @@ typedef struct {
     float hdr[4];           /* BO-110: x the colour bound of the HDR combiners (unread by SDR ones) */
     uint32_t sprite[4];     /* x: a point sprite, stage 3 reads gl_PointCoord (d3d8_combiners_glsl.c) */
     float win[8][4];        /* the window clip in host pixels (D3D8_GLSL_WINCLIP) */
-    uint32_t win_ctl[4];    /* x its mode (0 off), y the windows */
+    uint32_t win_ctl[4];    /* x its mode (0 off), y the windows; z bit n stage n's
+                             * depth image holds float Z, 4 + n its format is a
+                             * float depth one (d3d8_combiners_glsl.c zf_*) */
+    uint32_t stip[32];      /* the polygon stipple (D3D8_GLSL_STIPPLE, nv2a_stipple_host) */
+    float stip_ctl[4];      /* x on, yz guest pixels a host pixel */
+    float fog_fn[4];        /* the per-pixel fog (D3D8_GLSL_FOG): bias, multiplier */
+    uint32_t fog_fctl[4];   /* on, func, abs, an infinite distance's factor 1 */
 } VkPsConsts;
 _Static_assert(offsetof(VkPsConsts, tex_bias) == 416 && offsetof(VkPsConsts, bump_mat) == 432
                && offsetof(VkPsConsts, bump_lum) == 496 && offsetof(VkPsConsts, hdr) == 560
                && offsetof(VkPsConsts, sprite) == 576 && offsetof(VkPsConsts, win) == 592
-               && sizeof(VkPsConsts) == 736,
+               && offsetof(VkPsConsts, stip) == 736 && offsetof(VkPsConsts, fog_fn) == 880
+               && sizeof(VkPsConsts) == 912,
                "VkPsConsts tail moved (D3D8_GLSL_PSCONSTS)");
 
 #define VS_C_BYTES  (NV2A_VS_MAX_CONSTANTS * 16)
@@ -147,7 +154,7 @@ static const int s_vtx_attr[VTX_F4] = {0, 3, 4, 9, 10, 11, 12};
 
 static const char s_vs_pass_glsl[] =
     "#version 450\n"
-    "layout(set = 0, binding = 1, std140) uniform VpC { vec4 c[3]; uvec4 u[2]; vec4 pt; } vp;\n"
+    "layout(set = 0, binding = 1, std140) uniform VpC { vec4 c[3]; uvec4 u[2]; vec4 pt; uvec4 pt_ctl; } vp;\n"
     "layout(location = 0) in vec4 a_pos;\n"
     "layout(location = 1) in vec4 a_d0;\n"
     "layout(location = 2) in vec4 a_d1;\n"
@@ -159,50 +166,64 @@ static const char s_vs_pass_glsl[] =
     /* Attribute 0 is already in surface pixels (x, y, z, rhw): c[0] is
      * (2/w, -2/h, 1/zmax, 0) and c[1] (-1, 1, 0, 0), as Metal's vs_pass. */
     "void main() {\n"
-    "    gl_Position = vec4(a_pos.xy * vp.c[0].xy + vp.c[1].xy,\n"
+    /* Screen x, y to 1/16 pixel (nv2a_snap16), but not the corners of a
+     * line drawn as a quad (pt.w 1, nv2a_lines_expand: its ends are
+     * snapped already). */
+    "    vec2 p = vp.pt.w != 0.0 ? a_pos.xy : trunc(a_pos.xy * 16.0) / 16.0;\n"
+    "    gl_Position = vec4(p * vp.c[0].xy + vp.c[1].xy,\n"
     "                       clamp(a_pos.z * vp.c[0].z + vp.c[0].w, 0.0, 1.0), 1.0);\n"
-    "    o_d0 = a_d0; o_d1 = a_d1;\n"
+    "    o_d0 = a_d0; o_d1 = a_d1; o_b0 = a_d0; o_b1 = a_d1;\n"
     "    o_t0 = a_t0; o_t1 = a_t1; o_t2 = a_t2; o_t3 = a_t3;\n"
-    "    o_fog = 1.0;\n"
+    /* a line drawn as a quad carries its program's fog distance in w
+     * (nv2a_lines_expand); otherwise the factor 1 */
+    "    o_fog = vp.pt.w != 0.0 && vp.u[0].x != 0u ? a_pos.w : 1.0;\n"
     "    o_wz = gl_Position.z;\n"
     /* A pre-transformed point: SET_POINT_SIZE at the render scale
-     * (nv2a_vp_consts_fill's pt). */
-    "    gl_PointSize = max(vp.pt.x * vp.pt.z, 1.0);\n"
+     * (nv2a_vp_consts_fill's pt), the hardware's square
+     * (D3D8_GLSL_POINT_RULE). */
+    D3D8_GLSL_POINT_VS("p", "vp.pt.x")
     "}\n";
 
 /* Metal's fs_basic: MODULATE, then the alpha test. */
-static const char s_fs_basic_glsl[] =
-    "#version 450\n"
-    D3D8_GLSL_PSCONSTS
-    D3D8_GLSL_FS_IN
-    "layout(set = 1, binding = 0) uniform sampler2D tex0;\n"
-    "layout(location = 0) out vec4 o_color;\n"
-    "void main() {\n"
-    D3D8_GLSL_WINCLIP
-    "    vec4 c = i_d0;\n"
-    "    if (pc.tex_mode.x == 4u) {\n"
-    "        c *= clamp(i_t0, 0.0, 1.0);\n"
-    "    } else if (pc.tex_mode.x != 0u) {\n"
-    "        vec2 uv = i_t0.xy;\n"
-    "        if (pc.tex_mode.x == 1u && i_t0.w != 0.0 && i_t0.w != 1.0) uv /= i_t0.w;\n"
-    "        c *= texture(tex0, uv * pc.tex_scale[0].xy, pc.tex_bias.x);\n"
-    "    }\n"
-    "    if (pc.atest.z != 0u) {\n"
-    "        float ref = uintBitsToFloat(pc.atest.x);\n"
-    "        uint a = uint(clamp(c.a, 0.0, 1.0) * 255.0 + 0.5), r = uint(ref * 255.0 + 0.5);\n"
-    "        bool ok = true;\n"
-    "        uint f = pc.atest.y;\n"
-    "        if      (f == 1u) ok = false;\n"
-    "        else if (f == 2u) ok = a <  r;\n"
-    "        else if (f == 3u) ok = a == r;\n"
-    "        else if (f == 4u) ok = a <= r;\n"
-    "        else if (f == 5u) ok = a >  r;\n"
-    "        else if (f == 6u) ok = a != r;\n"
-    "        else if (f == 7u) ok = a >= r;\n"
-    "        if (!ok) discard;\n"
-    "    }\n"
-    "    o_color = c;\n"
-    "}\n";
+#define FS_BASIC_GLSL(fs_in) \
+    "#version 450\n" \
+    D3D8_GLSL_PSCONSTS \
+    fs_in \
+    "layout(set = 1, binding = 0) uniform sampler2D tex0;\n" \
+    "layout(location = 0) out vec4 o_color;\n" \
+    "void main() {\n" \
+    D3D8_GLSL_WINCLIP \
+    "    vec4 c = " D3D8_GLSL_D0 ";\n" \
+    "    if (pc.tex_mode.x == 4u) {\n" \
+    "        c *= clamp(i_t0, 0.0, 1.0);\n" \
+    "    } else if (pc.tex_mode.x != 0u) {\n" \
+    "        vec2 uv = i_t0.xy;\n" \
+    "        if (pc.tex_mode.x == 1u && i_t0.w != 0.0 && i_t0.w != 1.0) uv /= i_t0.w;\n" \
+    "        c *= texture(tex0, uv * pc.tex_scale[0].xy, pc.tex_bias.x);\n" \
+    "    }\n" \
+    "    if (pc.atest.z != 0u) {\n" \
+    "        float ref = uintBitsToFloat(pc.atest.x);\n" \
+    "        uint a = uint(clamp(c.a, 0.0, 1.0) * 255.0 + 0.5), r = uint(ref * 255.0 + 0.5);\n" \
+    "        bool ok = true;\n" \
+    "        uint f = pc.atest.y;\n" \
+    "        if      (f == 1u) ok = false;\n" \
+    "        else if (f == 2u) ok = a <  r;\n" \
+    "        else if (f == 3u) ok = a == r;\n" \
+    "        else if (f == 4u) ok = a <= r;\n" \
+    "        else if (f == 5u) ok = a >  r;\n" \
+    "        else if (f == 6u) ok = a != r;\n" \
+    "        else if (f == 7u) ok = a >= r;\n" \
+    "        if (!ok) discard;\n" \
+    "    }\n" \
+    "    o_color = c;\n" \
+    "}\n"
+static const char s_fs_basic_glsl[] = FS_BASIC_GLSL(D3D8_GLSL_FS_IN);
+/* The same with the colours flat (SET_SHADE_MODE FLAT, nv2a_flat_pv). */
+static const char s_fs_basic_flat_glsl[] = FS_BASIC_GLSL(D3D8_GLSL_FS_IN_FLAT);
+/* Both with SET_CONTROL0 bit 20 clear (nv2a_tex_perspective): screen-linear
+ * inputs (D3D8_GLSL_FS_IN_AFFINE), as the combiners' NV2A_RC_AFFINE. */
+static const char s_fs_basic_aff_glsl[] = FS_BASIC_GLSL(D3D8_GLSL_FS_IN_AFFINE);
+static const char s_fs_basic_aff_flat_glsl[] = FS_BASIC_GLSL(D3D8_GLSL_FS_IN_AFFINE_FLAT);
 
 /* ---- device ---------------------------------------------------------------- */
 
@@ -272,7 +293,12 @@ static VkPipelineLayout       s_playout;
 static VkDescriptorPool       s_set0_pool;
 static VkDescriptorSet        s_set0;
 static VkPipelineCache        s_pcache;
-static VkShaderModule         s_vs_pass, s_fs_basic;
+static VkShaderModule         s_vs_pass, s_fs_basic, s_fs_basic_flat;
+static VkShaderModule         s_fs_basic_aff, s_fs_basic_aff_flat;
+/* The basic fragment shader, smooth or flat, perspective or screen-linear:
+ * no combiners, MODULATE. */
+#define FS_IS_BASIC(m) ((m) == s_fs_basic || (m) == s_fs_basic_flat \
+                        || (m) == s_fs_basic_aff || (m) == s_fs_basic_aff_flat)
 static VkQueryPool            s_vkq;
 static int                    s_qprecise;
 
@@ -903,10 +929,21 @@ struct DepthTarget {
     struct nvk_image im;
     VkImageView      sview;      /* its depth aspect, sampled by a shadow stage */
     uint32_t         zfmt;       /* SET_SURFACE_FORMAT's zeta format: 1 Z16, 2 Z24S8 */
+    int              zfloat;     /* last cleared or drawn with float Z (NV2A_CONTROL0_Z_FLOAT) */
     uint64_t         last_use;
     uint64_t         gen;        /* s_rt_seq at its last depth clear or depth draw */
     int              fresh;      /* contents undefined: the next pass clears */
     uint64_t         pass_flip;  /* vk_frame: s_presents + 1 at its last pass */
+    /* surfsync: the zeta surface in guest memory under it (nv2a_zeta_*):
+     * resolved address, bytes, and the layout it is read and written as. */
+    uint32_t         base, bytes, format, control0, pitch;
+    int              seed;       /* take the guest bytes as its depths at its next load */
+    int              dirty;      /* cleared or drawn since guest memory had its depths */
+    struct nv2a_rt_own own;      /* the bytes as of their last seed or write-back */
+    /* RECOMP_DEBUG=wbuf_earlyz: it stores E (nv2a_wbuf_e) against clip max
+     * ez_cm, from its last depth clear under a W state (dt_clear_depth). */
+    int              ez;
+    float            ez_cm;
 };
 
 /* As Metal: 32 slots hold any frame Burnout 3 draws (14 surfaces in Crash
@@ -1014,7 +1051,175 @@ static void rt_free(RenderTarget *rt)
     memset(rt, 0, sizeof *rt);
 }
 
+static DepthTarget *depth_target_get(uint32_t w, uint32_t h);
+static int dt_write_back(DepthTarget *d);
+static void dt_write_back_range(uint32_t lo, uint32_t n, int drawing);
+static uint64_t s_dt_seeds, s_dt_reseeds, s_dt_wbs;
+
+/* surfsync: a depth buffer is the title's zeta memory, as on the console and
+ * as the cpu path keeps it. A depth target made over guest bytes that some
+ * other buffer of ours does not hold newer depths for -- written back first
+ * (dt_write_back), or a colour target drawn there (rt_sync) -- takes them
+ * as its depths and stencils at its first load (a title that wrote depths
+ * with the CPU or through a colour pass and binds them as zeta: OutRun 2's
+ * tyre smoke, rtaranu 5830e9b, whose zeta.frag does it on the card). Bytes
+ * all zero are taken as never written: far plane, stencil 0, as before
+ * [guess]. A depth target whose bytes the title rewrote (nv2a_rt_own: not
+ * drawn or cleared this flip), or that a colour target drew over since its
+ * own last depth, is seeded again at its next load. dt_* below. */
+static int dt_overlaps(const DepthTarget *d, uint32_t lo, uint32_t n)
+{
+    return d->im.img && d->bytes && n
+        && nv2a_rt_overlap(d->base & 0x07FFFFFFu, d->bytes, lo & 0x07FFFFFFu, n);
+}
+
+/* The colour targets over d's bytes drawn since d's depth was: written
+ * back (their pixels are the bytes now); 1 when there was one. */
+static int dt_sync_colour(DepthTarget *d, RenderTarget *skip)
+{
+    int i, any = 0;
+    for (i = 0; i < RT_MAX; i++) {
+        RenderTarget *rt = &s_rt[i];
+        if (rt == skip || !rt->im.img || !rt->pitch || rt->gen <= d->gen
+                || !nv2a_rt_overlap(rt->addr & 0x07FFFFFFu, rt->pitch * rt->h,
+                                    d->base & 0x07FFFFFFu, d->bytes))
+            continue;
+        if (rt->dirty && !rt_drop_if_stale(rt, "zeta seed"))
+            rt_sync(rt, rt->pitch);
+        any = 1;
+    }
+    return any;
+}
+
+/* d's depths and stencils from the guest bytes, nearest to host size,
+ * recorded in s_cmd (outside a pass); d ends a depth attachment. */
+static void dt_seed_upload(DepthTarget *d)
+{
+    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset() + d->base;
+    const int f32 = C->depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+    size_t n = (size_t)d->w * d->h, hn = (size_t)d->hw * d->hh;
+    float *z = (float *)malloc(n * sizeof(float));
+    uint8_t *st = (uint8_t *)malloc(n);
+    VkDeviceSize zoff = 0, soff = 0;
+    uint32_t *zd = NULL;
+    uint8_t *sd = NULL;
+    uint32_t x, y;
+
+    if (z && st)
+        zd = (uint32_t *)ring_alloc(RING_UP, (VkDeviceSize)hn * 5u + 16u, 16, &zoff);
+    if (zd) {
+        soff = zoff + (((VkDeviceSize)hn * 4u + 15u) & ~(VkDeviceSize)15u);
+        sd = (uint8_t *)zd + (soff - zoff);
+    }
+    if (!sd) {
+        free(z);
+        free(st);
+        d->fresh = 1;          /* as before: cleared at its load */
+        return;
+    }
+    nv2a_zeta_decode(mem, d->format, d->control0, d->pitch, d->w, d->h, z, st);
+    for (y = 0; y < d->hh; y++) {
+        const size_t gy = (size_t)((uint64_t)y * d->h / d->hh) * d->w;
+        for (x = 0; x < d->hw; x++) {
+            const size_t gi = gy + (size_t)((uint64_t)x * d->w / d->hw), hi = (size_t)y * d->hw + x;
+            float f = d->ez ? nv2a_wbuf_e(z[gi], d->ez_cm) : z[gi];
+            if (f32)
+                memcpy(&zd[hi], &f, 4);
+            else
+                zd[hi] = (uint32_t)(f * 16777215.0f + 0.5f);
+            sd[hi] = st[gi];
+        }
+    }
+    free(z);
+    free(st);
+    {
+        VkBufferImageCopy bc[2];
+        memset(bc, 0, sizeof bc);
+        bc[0].bufferOffset = zoff;
+        bc[0].imageSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+        bc[0].imageSubresource.layerCount = 1;
+        bc[0].imageExtent.width = d->hw;
+        bc[0].imageExtent.height = d->hh;
+        bc[0].imageExtent.depth = 1;
+        bc[1] = bc[0];
+        bc[1].bufferOffset = soff;
+        bc[1].imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+        nvk_image_to(s_cmd, &d->im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        vkCmdCopyBufferToImage(s_cmd, s_ring[RING_UP].buf, d->im.img,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 2, bc);
+    }
+    d->fresh = 0;
+    d->gen = ++s_rt_seq;
+}
+
+/* Before d's load in a pass (begin_pass, outside one): whether its bytes
+ * are newer than its image -- the title rewrote them, or a colour target
+ * drew there since -- and so a seed is due. Not when the pass clears depth
+ * and stencil both (zmask 3). */
+static void dt_check(DepthTarget *d, RenderTarget *rt, unsigned zmask)
+{
+    if (!d->bytes || !alias_check_on())
+        return;
+    if ((zmask & 3u) == 3u) {
+        d->seed = 0;
+        return;
+    }
+    if (dt_sync_colour(d, rt))
+        d->seed = 1;
+    else if (!d->fresh && !d->seed
+             && nv2a_rt_own_stale(&d->own, (const uint8_t *)xbox_GetMemoryOffset(), d->base,
+                                  d->bytes, 1, (uint32_t)s_presents)) {
+        d->seed = 1;
+        s_dt_reseeds++;
+    }
+    if (d->seed)
+        nv2a_rt_own_reset(&d->own, (const uint8_t *)xbox_GetMemoryOffset(), d->base, d->bytes,
+                          1, (uint32_t)s_presents);
+}
+
+/* d was cleared or drawn: its image is newer than the guest bytes. */
+static void dt_drawn(DepthTarget *d)
+{
+    d->dirty = 1;
+    nv2a_rt_own_drawn(&d->own, (uint32_t)s_presents);
+}
+
+/* RECOMP_DEBUG=wbuf_earlyz (nv2a_backend_common.h nv2a_wbuf_e): the state
+ * W-buffers; a depth clear (zmask bit 0) of d puts d in the mode when it is
+ * on and the state W-buffers, out of it otherwise; the clear value c as d
+ * stores it. s_wbuf_mode: the draw being recorded -- 0 as before, 1 E from
+ * the vertex stage (no fragment depth), 2 E per pixel (polygon offset). */
+static int s_wbuf_mode;
+
+static int wbuf_state(const struct nv2a_pb_vsh *v)
+{
+    return (v->control0 & (1u << 16)) && v->clip_max > 0.0f;
+}
+
+static float dt_clear_depth(DepthTarget *d, unsigned zmask, float c)
+{
+    const struct nv2a_pb_vsh *v = nv2a_pb_vsh_state();
+    if (!d)
+        return c;
+    if (zmask & 1u) {
+        d->ez = nv2a_wbuf_earlyz_on() && wbuf_state(v);
+        d->ez_cm = v->clip_max;
+    }
+    return d->ez ? nv2a_wbuf_e(c, d->ez_cm) : c;
+}
+
+/* The zeta surface's depth buffer for a clear or a draw, which also says
+ * whether its depth is float Z now (the shader's read of it as a texture,
+ * zf_enc24). */
 static DepthTarget *depth_target(uint32_t w, uint32_t h)
+{
+    DepthTarget *d = depth_target_get(w, h);
+    if (d)
+        d->zfloat = (nv2a_pb_vsh_state()->control0 & NV2A_CONTROL0_Z_FLOAT) != 0;
+    return d;
+}
+
+static DepthTarget *depth_target_get(uint32_t w, uint32_t h)
 {
     uint32_t zeta = nv2a_pb_vsh_state()->zeta_offset;
     DepthTarget *e = NULL, *lru = &s_dt[0];
@@ -1035,6 +1240,8 @@ static DepthTarget *depth_target(uint32_t w, uint32_t h)
         e = lru;
         if (s_enc_dt == e)
             end_encoder();
+        if (e->dirty)
+            dt_write_back(e);   /* surfsync: the guest keeps its depth */
         for (i = 0; i < RT_MAX; i++)
             if (s_rt[i].dt == e)
                 s_rt[i].dt = NULL;
@@ -1046,7 +1253,8 @@ static DepthTarget *depth_target(uint32_t w, uint32_t h)
     }
     nv2a_host_size_x2(w, h, nv2a_host_render_scale_x2(), s_max_dim, &e->hw, &e->hh);
     if (!nvk_image_new(&e->im, C->depth_format, e->hw, e->hh, 1,
-                       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
+                       | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                        VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
         return NULL;
     {
@@ -1069,6 +1277,26 @@ static DepthTarget *depth_target(uint32_t w, uint32_t h)
     e->h = h;
     e->last_use = s_tick;
     e->fresh = 1;
+    {
+        /* surfsync: the guest bytes under it (dt_* above). */
+        const struct nv2a_pb_gpu *g = nv2a_pb_gpu_state();
+        const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
+        e->base = nv2a_pb_dma_resolve(zeta) & 0x07FFFFFFu;
+        e->format = g->format;
+        e->control0 = nv2a_pb_vsh_state()->control0;
+        e->pitch = g->zeta_pitch ? g->zeta_pitch : g->pitch;
+        e->bytes = e->base ? nv2a_zeta_bytes(e->format, e->pitch, w, h) : 0u;
+        if ((uint64_t)e->base + e->bytes > NV2A_RT_WINDOW)
+            e->bytes = 0;
+        if (e->bytes && alias_check_on()) {
+            for (i = 0; i < DT_MAX; i++)
+                if (&s_dt[i] != e && s_dt[i].dirty && dt_overlaps(&s_dt[i], e->base, e->bytes))
+                    dt_write_back(&s_dt[i]);
+            dt_sync_colour(e, NULL);
+            e->seed = !nv2a_zeta_blank(mem + e->base, e->bytes);
+            nv2a_rt_own_reset(&e->own, mem, e->base, e->bytes, 1, (uint32_t)s_presents);
+        }
+    }
     if (e->hw != w)
         fprintf(stderr, LOGP "zeta 0x%08X: %ux%u depth buffer (%ux%u host)\n",
                 zeta, w, h, e->hw, e->hh);
@@ -1091,7 +1319,7 @@ static DepthTarget *dt_for_texture(const struct nv2a_stage *t)
         return NULL;
     for (i = 0; i < DT_MAX; i++) {
         DepthTarget *d = &s_dt[i];
-        if (!d->im.img || !d->sview || ((d->zeta ^ t->offset) & 0x07FFFFFFu))
+        if (!d->im.img || !d->sview || ((d->zeta ^ t->offset) & 0x07FFFFFFu) || d->ez)
             continue;
         if (((d->zeta ^ v->zeta_offset) & 0x07FFFFFFu) == 0
                 && (v->depth_enable || v->stencil_enable))
@@ -1116,12 +1344,12 @@ static DepthTarget *dt_for_zcolor(const struct nv2a_stage *t)
     uint32_t off = t->offset & 0x07FFFFFFu;
     int i, j;
 
-    if (!off || (t->color != 0x12 && t->color != 0x1E))   /* LIN_A8R8G8B8, LIN_X8R8G8B8 */
-        return NULL;
+    if (!off || (t->color != 0x12 && t->color != 0x1E && t->color != 0x35))
+        return NULL;   /* LIN_A8R8G8B8, LIN_X8R8G8B8, LIN_Y16 (nv2a_zcolor_kind) */
     for (i = 0; i < DT_MAX; i++) {
         DepthTarget *d = &s_dt[i];
         if (!d->im.img || !d->sview || d->zfmt != 2 || (d->zeta & 0x07FFFFFFu) != off
-                || (t->pitch && t->pitch != d->w * 4))
+                || !nv2a_zcolor_kind(t->color, t->width, t->pitch, d->w) || d->ez)
             continue;
         if (((d->zeta ^ v->zeta_offset) & 0x07FFFFFFu) == 0
                 && (v->depth_enable || v->stencil_enable))
@@ -1146,6 +1374,8 @@ static void begin_pass(RenderTarget *rt, int clear, const float c[4],
     VkRenderingInfo ri;
 
     end_encoder();
+    if (dt)
+        dt_check(dt, rt, zmask);   /* surfsync: may write a colour target back (a wait) */
     if (s_cmd && batch_draws()
             && (s_report_defer || s_draws - s_batch_draw0 >= batch_draws()
                 || (s_draws != s_batch_draw0 && now_ns() - s_batch_t0 > 2000000ull)))
@@ -1171,7 +1401,20 @@ static void begin_pass(RenderTarget *rt, int clear, const float c[4],
     ri.colorAttachmentCount = 1;
     ri.pColorAttachments = &ca;
     if (dt) {
-        int zc = (zmask & 1u) || dt->fresh, sc = (zmask & 2u) || dt->fresh;
+        int zc, sc;
+        if (dt->seed) {
+            /* surfsync: the guest bytes are its depths, unless this pass
+             * clears depth and stencil both. */
+            dt->seed = 0;
+            if ((zmask & 3u) != 3u) {
+                dt_seed_upload(dt);
+                s_dt_seeds++;
+            }
+        }
+        zc = (zmask & 1u) || dt->fresh;
+        sc = (zmask & 2u) || dt->fresh;
+        if (zmask & 3u)
+            dt_drawn(dt);
         nvk_image_to(s_cmd, &dt->im, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
         memset(&da, 0, sizeof da);
         da.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
@@ -1816,7 +2059,8 @@ static void vk_on_zclear(uint32_t param)
         rt->dt = dt;
         s_zpend.rt = rt;
         s_zpend.zmask = param & 3u;
-        s_zpend.z = nv2a_zclear_depth(g->format, v->zclear);
+        s_zpend.z = dt_clear_depth(dt, param & 3u, nv2a_zclear_depth_c0(g->format, v->control0,
+                                                                         v->zclear));
         s_zpend.st = v->zclear & 0xFFu;
         return;
     }
@@ -1830,7 +2074,8 @@ static void vk_on_zclear(uint32_t param)
         memset(&ca, 0, sizeof ca);
         ca.aspectMask = ((param & 1u) ? VK_IMAGE_ASPECT_DEPTH_BIT : 0)
                       | ((param & 2u) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
-        ca.clearValue.depthStencil.depth = nv2a_zclear_depth(g->format, v->zclear);
+        ca.clearValue.depthStencil.depth = dt_clear_depth(dt, param & 3u,
+                nv2a_zclear_depth_c0(g->format, v->control0, v->zclear));
         ca.clearValue.depthStencil.stencil = v->zclear & 0xFFu;
         memset(&cr, 0, sizeof cr);
         cr.rect.extent.width = rt->hw < dt->hw ? rt->hw : dt->hw;
@@ -1844,10 +2089,13 @@ static void vk_on_zclear(uint32_t param)
         rt->gen = ++s_rt_seq;
         if (param & 1u)
             dt->gen = rt->gen;
+        dt_drawn(dt);
         return;
     }
     rt->dt = dt;
-    begin_pass(rt, 0, NULL, param & 3u, nv2a_zclear_depth(g->format, v->zclear),
+    begin_pass(rt, 0, NULL, param & 3u,
+               dt_clear_depth(dt, param & 3u, nv2a_zclear_depth_c0(g->format, v->control0,
+                                                                   v->zclear)),
                v->zclear & 0xFFu);
 }
 
@@ -2249,12 +2497,15 @@ static VkShaderModule fs_select(const struct nv2a_pb_vsh *v)
      * hash of it and the table's linear search. */
     static struct { int valid; uint32_t r[41]; VkShaderModule m; } memo[64];
     NV2ACombinerState st;
-    uint32_t key[41], modes = 0, signs = 0, shadows = 0, hash, kh = 2166136261u;
+    uint32_t key[41], modes = 0, signs = 0, shadows = 0, borders = 0, hash, kh = 2166136261u;
     FsEntry *e;
-    int n, wbuf;
+    int n, wbuf, dm;
 
-    if (!(v->rc_set && (v->rc_ctl & 0xFF)))
-        return s_fs_basic;
+    if (!(v->rc_set && (v->rc_ctl & 0xFF))) {
+        if (!nv2a_tex_perspective(v->control0))
+            return nv2a_flat_pv(v) ? s_fs_basic_aff_flat : s_fs_basic_aff;
+        return nv2a_flat_pv(v) ? s_fs_basic_flat : s_fs_basic;
+    }
     for (n = 0; n < 4; n++) {
         uint32_t m = (uint32_t)s_stage[n].mode;
         if (s_stage[n].raw_mode == 5)
@@ -2271,13 +2522,41 @@ static VkShaderModule fs_select(const struct nv2a_pb_vsh *v)
             m = 17;         /* DOTPRODUCT: for the DOT_ST after it */
         else if (s_stage[n].raw_mode == 9 && n >= 2)
             m = 9;          /* DOT_ST */
+        else if ((dm = nv2a_stage_dot_mode(&s_stage[n], n, stage_vol(&s_stage[n]))) >= 0)
+            m = (uint32_t)dm;   /* BRDF, DOT_ZW, the reflect and STR modes */
         else if (stage_vol(&s_stage[n]))
             m = 2;          /* PROJECT3D of a volume: a sampler3D (vol_bind) */
         else if (m && m != 4) m = 1;
         modes |= m << (5 * n);
-        if (m == 1 || m == 6 || m == 7 || m == 9 || m == 15 || m == 16
-                || m == NV2A_TEXMODE_CUBE_2D)
+        /* Every sampled stage, cube maps and volumes too: their images are
+         * uploaded offset (cube_bind, vol_bind) as the 2D ones. */
+        if (m == 1 || m == 2 || m == 3 || m == 6 || m == 7 || m == 9 || m == 15 || m == 16
+                || (m >= NV2A_TEXMODE_DOT_RFLCT_DIFF && m <= NV2A_TEXMODE_DOT_STR_CUBE)
+                || m == NV2A_TEXMODE_DOT_RFLCT_SPEC_CONST
+                || m == NV2A_TEXMODE_CUBE_2D || m >= NV2A_TEXMODE_DOT_RFLCT_DIFF_2D)
             signs |= (uint32_t)nv2a_tex_signed_mask(s_stage[n].filter) << (4 * n);
+        if (m == 1 || m == 2 || m == 3 || m == 6 || m == 7 || m == 9 || m == 15 || m == 16
+                || (m >= NV2A_TEXMODE_DOT_RFLCT_DIFF && m <= NV2A_TEXMODE_DOT_STR_CUBE)
+                || m == NV2A_TEXMODE_DOT_RFLCT_SPEC_CONST || m >= NV2A_TEXMODE_CUBE_2D) {
+            /* The border colour (tex_border; a volume's p in signs bit
+             * 17 + 2n), on every sampled stage; a texture's own border
+             * texels (bit 16 + 2n, NV2A_RC_TEX_INSET) where it is sampled
+             * as 2D or 3D (a cube's faces are cropped: cube_bind). */
+            uint32_t bb = nv2a_stage_border_bits(&s_stage[n]);
+            borders |= (bb & 3u) << (2 * n);
+            if ((bb & 8u) && (m == 2 || m == 13))
+                signs |= 1u << (17 + 2 * n);
+            if (s_stage[n].inset_w && !nv2a_stage_cube_bound(&s_stage[n], n))
+                signs |= 1u << (16 + 2 * n);
+            /* A cube map's MIN filter, for the zero direction (bit 24 + 2n
+             * tent, 25 + 2n mips: NV2A_RC_TEX_MIN_LIN / _MIP). */
+            if (m == 3 && nv2a_stage_cube_bound(&s_stage[n], n)) {
+                if (nv2a_tex_filter_linear(s_stage[n].filter, 0))
+                    signs |= 1u << (24 + 2 * n);
+                if (nv2a_tex_filter_mip(s_stage[n].filter) && s_stage[n].levels > 1)
+                    signs |= 1u << (25 + 2 * n);
+            }
+        }
         /* A depth-format texture on a 2D or 3D-projective stage: a shadow
          * buffer (d3d8_combiners_parse.h tex_shadow). */
         if (m == 1 && (s_stage[n].raw_mode == 1 || s_stage[n].raw_mode == 2)) {
@@ -2289,7 +2568,8 @@ static VkShaderModule fs_select(const struct nv2a_pb_vsh *v)
             else if (s_stage[n].raw_mode == 1 && dt_for_zcolor(&s_stage[n]))
                 /* depth read as colour bytes: 0x04 the bytes filtered */
                 shadows |= (0x80u | 0x40u | 2u
-                            | (nv2a_tex_filter_linear(s_stage[n].filter, 1) ? 0x04u : 0u)) << (8 * n);
+                            | (nv2a_tex_filter_linear(s_stage[n].filter, 1) ? 0x04u : 0u)
+                            | (s_stage[n].color == 0x35 ? 0x08u : 0u)) << (8 * n);
         }
     }
     memcpy(key, v->rc_cicw, 32);
@@ -2306,8 +2586,15 @@ static VkShaderModule fs_select(const struct nv2a_pb_vsh *v)
     /* W-buffering, as nv2a_vp_consts_fill: the shader writes the vertex
      * stage's W depth per pixel (D3D8_GLSL_VS_OUT). fs_basic (no combiners
      * programmed, which D3D does for every draw) keeps the corners' depth. */
-    wbuf = (v->control0 & (1u << 16)) && v->clip_max > 0.0f;
-    key[39] = (uint32_t)s_hdr | ((uint32_t)s_fs_show_now << 8) | ((uint32_t)wbuf << 16);
+    wbuf = (v->control0 & (1u << 16)) && v->clip_max > 0.0f ? NV2A_RC_WBUFFER : 0;
+    if (nv2a_flat_pv(v))
+        wbuf |= NV2A_RC_FLAT;           /* the colours flat (D3D8_GLSL_FS_IN_FLAT) */
+    if (!nv2a_tex_perspective(v->control0))
+        wbuf |= NV2A_RC_AFFINE;         /* screen-linear inputs (D3D8_GLSL_FS_IN_AFFINE) */
+    if (s_wbuf_mode && (wbuf & NV2A_RC_WBUFFER))   /* wbuf_earlyz: E, not w */
+        wbuf = (wbuf & ~NV2A_RC_WBUFFER) | (s_wbuf_mode == 2 ? NV2A_RC_WBUF_E : 0u);
+    key[39] = (uint32_t)s_hdr | ((uint32_t)s_fs_show_now << 8) | ((uint32_t)wbuf << 16)
+            | (borders << 24);
     key[40] = shadows;
     for (n = 0; n < 41; n++)
         kh = (kh ^ key[n]) * 16777619u;
@@ -2320,7 +2607,11 @@ static VkShaderModule fs_select(const struct nv2a_pb_vsh *v)
                              v->rc_ctl, v->rc_fcw0, v->rc_fcw1, modes, &st);
     st.fog_input = 1;
     for (n = 0; n < 4; n++) {
-        st.tex_signed[n] = (uint8_t)((signs >> (4 * n)) & 0xFu);
+        st.tex_signed[n] = (uint8_t)(((signs >> (4 * n)) & 0xFu)
+                    | (((signs >> (16 + 2 * n)) & 1u) ? NV2A_RC_TEX_INSET : 0u)
+                    | (((signs >> (17 + 2 * n)) & 1u) ? NV2A_RC_TEX_BORDER_P : 0u)
+                    | (((signs >> (24 + 2 * n)) & 1u) ? NV2A_RC_TEX_MIN_LIN : 0u)
+                    | (((signs >> (25 + 2 * n)) & 1u) ? NV2A_RC_TEX_MIN_MIP : 0u));
         st.clip_mode[n] = (uint8_t)((v->clip_plane_mode >> (4 * n)) & 0xFu);
         st.tex_shadow[n] = (uint8_t)(shadows >> (8 * n));
         st.dot_map[n] = n ? (uint8_t)((v->shader_ctl >> (4 * (n - 1))) & 0xFu) : 0;
@@ -2328,6 +2619,7 @@ static VkShaderModule fs_select(const struct nv2a_pb_vsh *v)
     st.alpha_kill = (uint8_t)nv2a_alpha_kill_mask(s_stage, nv2a_pb_gpu_state()->flips);
     st.debug_show = s_fs_show_now;
     st.wbuffer = (uint8_t)wbuf;
+    st.tex_border = (uint8_t)borders;
     st.input_tex[2] = (uint8_t)((v->shader_ctl >> 16) & 0xFu);
     st.input_tex[3] = (uint8_t)((v->shader_ctl >> 20) & 0xFu);
     hash = fnv(&st, sizeof st);
@@ -2407,7 +2699,8 @@ static VkBlendFactor blend_factor(uint32_t gl, int alpha)
  * constant, stencil reference) is dynamic state, set per draw. */
 typedef struct {
     uint64_t vs, fs;
-    uint32_t nf4, topo, depth, wmask;
+    uint32_t nf4, topo, depth, wmask;   /* topo: nv2a_topology, bits 8-9 the
+                                         * polygon mode (NV2A_POLY_*) */
     uint32_t blend[4];       /* enable, src, dst, op */
 } PsoKey;
 #define PSO_CAP 8192         /* power of two */
@@ -2473,8 +2766,8 @@ static VkPipeline pipeline_new(const PsoKey *k, int prewarm)
     vi.pVertexAttributeDescriptions = va;
     memset(&ia, 0, sizeof ia);
     ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
-    ia.topology = k->topo == NV2A_TOPO_POINTS ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST
-                : k->topo == NV2A_TOPO_LINES ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST
+    ia.topology = (k->topo & 0xFFu) == NV2A_TOPO_POINTS ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST
+                : (k->topo & 0xFFu) == NV2A_TOPO_LINES ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST
                 : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     memset(&vp, 0, sizeof vp);
     vp.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
@@ -2482,7 +2775,11 @@ static VkPipeline pipeline_new(const PsoKey *k, int prewarm)
     vp.scissorCount = 1;
     memset(&rs, 0, sizeof rs);
     rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
-    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    /* SET_FRONT/BACK_POLYGON_MODE (nv2a_poly_plan), where the device can. */
+    rs.polygonMode = !C->fill_non_solid ? VK_POLYGON_MODE_FILL
+                   : ((k->topo >> 8) & 3u) == NV2A_POLY_LINE ? VK_POLYGON_MODE_LINE
+                   : ((k->topo >> 8) & 3u) == NV2A_POLY_POINT ? VK_POLYGON_MODE_POINT
+                   : VK_POLYGON_MODE_FILL;
     rs.depthClampEnable = clip_range_on() ? VK_TRUE : VK_FALSE;   /* BO-332 */
     rs.lineWidth = 1.0f;
     memset(&ms, 0, sizeof ms);
@@ -2602,7 +2899,7 @@ static void pso_disk(const PsoKey *k, PsoDisk *d)
 }
 
 static VkPipeline pipeline(VkShaderModule vs, VkShaderModule fs, uint32_t nf4,
-                           enum nv2a_topology topo)
+                           enum nv2a_topology topo, int pmode)
 {
     /* The slots of the last keys, 32 of them by a hash of the key (as
      * fs_select's memo): the table's own lookup hashes the key byte by byte
@@ -2625,7 +2922,7 @@ static VkPipeline pipeline(VkShaderModule vs, VkShaderModule fs, uint32_t nf4,
     k.vs = (uint64_t)(uintptr_t)vs;
     k.fs = (uint64_t)(uintptr_t)fs;
     k.nf4 = nf4;
-    k.topo = (uint32_t)topo;
+    k.topo = (uint32_t)topo | ((uint32_t)pmode << 8);
     /* BO-110: bit 1, a half-float target */
     k.depth = (s_enc_dt ? 1u : 0u)
               | (s_enc_rt && s_enc_rt->im.format == RT_FORMAT_HDR ? 2u : 0u);
@@ -2676,7 +2973,8 @@ static VkPipeline pipeline(VkShaderModule vs, VkShaderModule fs, uint32_t nf4,
         } else if (p) {
             PsoDisk dk;
             pso_disk(&k, &dk);
-            pc_put(PC_PSO, &dk, sizeof dk);
+            if (dk.vs && dk.fs)         /* not fs_basic_flat's, which has no id */
+                pc_put(PC_PSO, &dk, sizeof dk);
             if (vk_trace())
                 fprintf(stderr, LOGP "pipeline #%u: blend %u %04X/%04X op %u mask %08X"
                         " depth %u topo %u inputs %u\n", s_pso_n, k.blend[0], k.blend[1],
@@ -5659,6 +5957,11 @@ static VkImageView tex_bind(const Stage *t)
      * sync). */
     if (bytes) {
         uint32_t lo = t->offset & 0x07FFFFFFu, hi = lo + bytes;
+        /* surfsync: and a depth buffer over them (the texture is the title
+         * reading its depth as bytes; dt_for_texture and dt_for_zcolor took
+         * the cases sampled on the card already). */
+        if (alias_check_on())
+            dt_write_back_range(lo, bytes, 1);
         for (i = 0; i < RT_MAX; i++) {
             RenderTarget *rt = &s_rt[i];
             uint32_t rlo = rt->addr & 0x07FFFFFFu;
@@ -6687,6 +6990,7 @@ static VkImageView rt_reduced(RenderTarget *src, int opaque, VkSampler smp)
 #define CUBE_MAX 8
 typedef struct {
     uint32_t         offset, color, width, levels, side;   /* side: host face size */
+    uint32_t         sign;          /* nv2a_tex_signed_mask the decoded faces carry */
     uint32_t         gen, used;
     uint64_t         hash;
     uint64_t         face_gen[6];
@@ -6732,7 +7036,10 @@ static VkImageView cube_bind(const Stage *t)
     const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
     const uint32_t *pal = t->color == NV2A_TEX_P8 ? (const uint32_t *)(mem + t->palette) : NULL;
     RenderTarget *frt[6];
-    uint32_t w = t->width, side = t->width, levels, stride, bytes, f, l;
+    /* w: the faces as stored; fw: as sampled (a face with its own border,
+     * nv2a_inset_dim, is cropped to its centre, one level). */
+    uint32_t w = t->width, fw = t->inset_w ? t->inset_w : t->width, side = fw;
+    uint32_t levels, stride, bytes, f, l;
     CubeEntry *e = NULL, *victim = &s_cube[0];
     int any = 0, all = 1, fresh = 0, ncopy = 0, i;
 
@@ -6746,16 +7053,16 @@ static VkImageView cube_bind(const Stage *t)
         frt[f] = cube_face_rt(t->offset + f * stride, w);
         if (frt[f]) {
             any = 1;
-            side = w * frt[f]->hw / frt[f]->w;
+            side = fw * frt[f]->hw / frt[f]->w;
         } else {
             all = 0;
         }
     }
-    levels = any ? 1u : t->levels;
+    levels = any || t->inset_w ? 1u : t->levels;
     for (i = 0; i < CUBE_MAX; i++) {
         CubeEntry *c = &s_cube[i];
         if (c->im.img && c->offset == t->offset && c->color == t->color
-                && c->width == w && c->levels == levels) {
+                && c->width == w && c->levels == levels && c->sign == stage_signed(t)) {
             e = c;
             break;
         }
@@ -6771,6 +7078,7 @@ static VkImageView cube_bind(const Stage *t)
         e->color = t->color;
         e->width = w;
         e->levels = levels;
+        e->sign = stage_signed(t);
         fresh = 1;
     }
     if (e->side != side || (e->im.img && e->im.format != (any ? RT_FMT : RT_FORMAT)))
@@ -6814,11 +7122,23 @@ static VkImageView cube_bind(const Stage *t)
                 continue;
             nv2a_tex_decode(mem + t->offset + f * stride, t->color, w, w, t->pitch,
                             levels, pal, pal ? t->pal_len : 0, s_texels);
-            if (side != w) {    /* beside drawn faces at render.scale: upscaled */
+            if (e->sign) {      /* signed channels offset by 128, as tex_upload */
+                uint32_t x = nv2a_tex_signed_xor((uint8_t)e->sign);
+                size_t i2;
+                for (i2 = 0; i2 < n; i2++)
+                    s_texels[i2] ^= x;
+            }
+            if (t->inset_w) {   /* its own border (nv2a_inset_dim): the centre */
+                uint32_t y2;
+                for (y2 = 0; y2 < fw; y2++)
+                    memmove(s_texels + (size_t)y2 * fw, s_texels + (size_t)(y2 + 4u) * w + 4u,
+                            (size_t)fw * 4u);
+            }
+            if (side != fw) {   /* beside drawn faces at render.scale: upscaled */
                 uint8_t *up = (uint8_t *)malloc((size_t)side * side * 4u);
                 if (up) {
-                    nv2a_upscale_nearest32((const uint8_t *)s_texels, w * 4u, w, w,
-                                           side / w, up, side * 4u);
+                    nv2a_upscale_nearest32((const uint8_t *)s_texels, fw * 4u, fw, fw,
+                                           side / fw, up, side * 4u);
                     upload_layer(&e->im, f, 0, side, side, up,
                                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0);
                     free(up);
@@ -6827,7 +7147,7 @@ static VkImageView cube_bind(const Stage *t)
                 continue;
             }
             for (l = 0; l < levels; l++) {
-                uint32_t lw = nv2a_tex_level_dim(w, l);
+                uint32_t lw = nv2a_tex_level_dim(fw, l);
                 upload_layer(&e->im, f, l, lw, lw, src, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0);
                 src += (size_t)lw * lw;
             }
@@ -6907,6 +7227,7 @@ static VkImageView cube_bind(const Stage *t)
 #define VOL_MAX 16
 typedef struct {
     uint32_t         offset, color, width, height, depth, levels, palette;
+    uint32_t         sign;          /* nv2a_tex_signed_mask the texels carry */
     uint32_t         gen, used;
     uint64_t         hash;
     struct nvk_image im;
@@ -6919,7 +7240,7 @@ static struct nvk_image s_black_vol;
 /* The stage is a volume the combiners sample as one (fs_select's mode 2). */
 static int stage_vol(const Stage *t)
 {
-    return t->mode && t->raw_mode == 2 && t->dims == 3 && !t->cube
+    return t->mode && (t->raw_mode == 2 || t->raw_mode == 13) && t->dims == 3 && !t->cube
         && nv2a_tex_size_from_format(t->color) && !nv2a_tex_depth_kind(t->color);
 }
 
@@ -6982,7 +7303,7 @@ static VkImageView vol_bind(const Stage *t)
         VolEntry *c = &s_vol[i];
         if (c->im.img && c->offset == t->offset && c->color == t->color && c->width == w
                 && c->height == h && c->depth == d && c->levels == levels
-                && c->palette == t->palette) {
+                && c->palette == t->palette && c->sign == stage_signed(t)) {
             e = c;
             break;
         }
@@ -7001,6 +7322,7 @@ static VkImageView vol_bind(const Stage *t)
         e->depth = d;
         e->levels = levels;
         e->palette = t->palette;
+        e->sign = stage_signed(t);
         fresh = 1;
     }
     if (fresh || e->gen != tex_epoch()) {
@@ -7026,6 +7348,12 @@ static VkImageView vol_bind(const Stage *t)
         }
         nv2a_tex_decode_volume(mem + t->offset, t->color, w, h, d, levels, pal,
                                pal ? t->pal_len : 0, s_texels);
+        if (e->sign) {          /* signed channels offset by 128, as tex_upload */
+            uint32_t x = nv2a_tex_signed_xor((uint8_t)e->sign);
+            size_t i2;
+            for (i2 = 0; i2 < n; i2++)
+                s_texels[i2] ^= x;
+        }
         if (!nvk_image_new_3d(&e->im, RT_FORMAT, w, h, d, levels,
                               VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
             memset(e, 0, sizeof *e);
@@ -7937,6 +8265,8 @@ static void vk_on_draw(const struct nv2a_pb_draw *d)
     const struct nv2a_texrep_hdr_gain *hgain = NULL;
     int solo = 0;                     /* BO-203: stage 0 is a stage0_only HDR picture */
     int wide = 0;                     /* BO-385: a line list drawn as quads (vs_pass) */
+    struct nv2a_poly_plan pm;         /* polygon line and point modes */
+    int pm_how = 0;
     int prog = d->program;            /* the batch runs its program on the GPU */
     int use_s = v->stencil_enable && ((g->format >> 4) & 0xF) == 2;
     int use_z = v->depth_enable || use_s;
@@ -8021,28 +8351,76 @@ static void vk_on_draw(const struct nv2a_pb_draw *d)
             memcpy(&pc.bump_mat[k][3], &r[2], 4);
             memcpy(&pc.bump_lum[k][0], &r[4], 4);
             memcpy(&pc.bump_lum[k][1], &r[5], 4);
-            pc.bump_lum[k][2] = pc.bump_lum[k][3] = 0.0f;
+            /* the border colour's bits and its filter (tex_border) */
+            {
+                uint32_t bc = s_stage[k].border;
+                memcpy(&pc.bump_lum[k][2], &bc, 4);
+                pc.bump_lum[k][3] = (nv2a_stage_border_bits(&s_stage[k]) & 4u) ? 1.0f : 0.0f;
+            }
         }
+        /* DOT_RFLCT_SPEC_CONST's eye, in stage 3's bump matrix, which the
+         * mode leaves unused (d3d8_combiners_parse.h). */
+        if (s_stage[3].raw_mode == 18)
+            memcpy(pc.bump_mat[3], v->eye_vec, sizeof v->eye_vec);
+        /* A texture's own border texels (NV2A_RC_TEX_INSET): the coordinate
+         * into the stored image, logical / stored size and 4 / stored size;
+         * a volume's r in bump_lum's x, y (unused by a volume). */
+        for (k = 0; k < 4; k++) {
+            const struct nv2a_stage *t = &s_stage[k];
+            if (!t->inset_w || !t->width || !t->height)
+                continue;
+            pc.b.tex_scale[k][0] = (float)t->inset_w / (float)t->width;
+            pc.b.tex_scale[k][1] = (float)t->inset_h / (float)t->height;
+            pc.b.tex_scale[k][2] = 4.0f / (float)t->width;
+            pc.b.tex_scale[k][3] = 4.0f / (float)t->height;
+            if (t->dims == 3 && t->depth) {
+                pc.bump_lum[k][0] = (float)t->inset_d / (float)t->depth;
+                pc.bump_lum[k][1] = 4.0f / (float)t->depth;
+            }
+        }
+        /* DOT_ZW's depth (d3d8_combiners_glsl.c, nv2a_dotzw_depth): zmax and
+         * whether the zeta is fixed point, in the stage's unused bump matrix. */
+        for (k = 2; k < 4; k++)
+            if (s_stage[k].raw_mode == 10) {
+                pc.bump_mat[k][0] = nv2a_zmax_c0(nv2a_pb_gpu_state()->format, v->control0);
+                pc.bump_mat[k][1] = (v->control0 & NV2A_CONTROL0_Z_FLOAT) ? 0.0f : 1.0f;
+            }
     }
     /* BO-110: the colour bound of the HDR combiners (unread by SDR ones). */
     hdr_draw(rt, pc.hdr);
     s_fs_show_now = fs_show_for(rt);
     SPM(VKS_STAGES);
+    /* RECOMP_DEBUG=wbuf_earlyz: how this draw's depth goes into a buffer
+     * that stores E (dt_clear_depth); before fs_select and the vertex
+     * constants, which take it. */
+    s_wbuf_mode = 0;
+    if (use_z && v->depth_enable && nv2a_wbuf_earlyz_asked()) {
+        DepthTarget *dz = depth_target(rt->w, rt->h);
+        if (dz && dz->ez) {
+            if (wbuf_state(v))
+                s_wbuf_mode = v->poly_offset ? 2 : 1;
+            else
+                nv2a_wbuf_earlyz_latch("a plain-z depth draw");
+        }
+    }
     fmod = fs_select(v);
-    s_signed_on = fmod != s_fs_basic;   /* fs_basic has no signed channels */
+    s_signed_on = !FS_IS_BASIC(fmod);   /* fs_basic has no signed channels */
     SPM(VKS_FS);
     nv2a_idx_range(d->idx, d->idx_count, &lo, &hi);
     count = hi - lo + 1;
-    if (d->idx_count * 3u > idx_cap) {
-        uint32_t *grown = (uint32_t *)realloc(idx, (size_t)d->idx_count * 12u);
+    if (d->idx_count * 6u > idx_cap) {   /* nv2a_poly_outline's room */
+        uint32_t *grown = (uint32_t *)realloc(idx, (size_t)d->idx_count * 24u);
         if (!grown) {
             SKIP_DRAW("out of memory");
             return;
         }
         idx = grown;
-        idx_cap = d->idx_count * 3u;
+        idx_cap = d->idx_count * 6u;
     }
-    nidx = nv2a_prim_to_list(d->prim, d->idx, d->idx_count, lo, idx, &topo);
+    /* Flat shading: each primitive's provoking vertex first, Vulkan's
+     * default convention, the fragment shader reading the colours flat. */
+    nidx = nv2a_prim_to_list_pv(d->prim, d->idx, d->idx_count, lo, idx, &topo,
+                                nv2a_flat_pv(v));
     if (!nidx) {
         /* Too few vertices for one primitive draws nothing on the console
          * either; an unknown primitive type would be ours to add. */
@@ -8052,10 +8430,27 @@ static void vk_on_draw(const struct nv2a_pb_draw *d)
             SKIP_DRAW("too few vertices for a primitive");
         return;
     }
+    /* Polygon line and point modes (nv2a_poly_plan): the outline as a line
+     * or point list when both faces take one mode (culled by facing worked
+     * out on the CPU),
+     * else VkPolygonMode by facing. */
+    {
+        int c0 = !v->cull_enable ? 0 : v->cull_face == 0x405 ? 1 : v->cull_face == 0x404 ? 2 : 0;
+        pm_how = topo == NV2A_TOPO_TRIANGLES
+               ? nv2a_poly_plan(v, d->prim, c0, C->fill_non_solid, &pm) : 0;
+        if (pm_how == 1) {
+            nidx = nv2a_poly_outline(d, v, &pm, lo, hi - lo + 1,
+                                 (const uint8_t *)xbox_GetMemoryOffset(), idx);
+            topo = pm.points ? NV2A_TOPO_POINTS : NV2A_TOPO_LINES;
+            pm_how = 0;
+            if (!nidx)
+                return;                   /* every edge flagged off */
+        }
+    }
     /* BO-385: a line one guest pixel wide at any render scale, as two
      * triangles a segment through vs_pass (nv2a_lines_expand), as Metal;
      * wideLines is optional and not on every device this runs on. */
-    if (nv2a_wide_lines(v, topo, rt->w, rt->hw)) {
+    if (nv2a_wide_lines_fog(v, topo, rt->w, rt->hw)) {
         wide = 1;
         prog = 0;
         vmod = s_vs_pass;
@@ -8072,15 +8467,46 @@ static void vk_on_draw(const struct nv2a_pb_draw *d)
         s_draws_culled++;
         return;
     }
+    if (pm_how == 2)
+        cull = pm.cull;                   /* the first of the two draws: front faces */
     SPM(VKS_PRIM);
     nv2a_vp_consts_fill(v, g->format, rt->w, rt->h, &vc);
     vc.pt[2] = (float)rt->hw / (float)rt->w;   /* point sizes are guest pixels */
+    vc.pt[3] = wide ? 1.0f : 0.0f;             /* vs_pass: corners not snapped */
+    /* The fog function, per pixel (D3D8_GLSL_FOG): a program's o_fog is the
+     * fog distance; vs_pass's is the factor. */
+    memcpy(pc.fog_fn, &vc.c[8], sizeof pc.fog_fn);
+    memcpy(pc.fog_fctl, vc.u, sizeof pc.fog_fctl);
+    if (vmod == s_vs_pass && !(wide && d->program))   /* a program's line: the distance */
+        pc.fog_fctl[0] = 0;
     pc.sprite[0] = topo == NV2A_TOPO_POINTS && v->point_smooth_en;   /* xemu psh.c */
+    /* SET_LIGHT_TWO_SIDE_ENABLE: back faces take oB0/oB1 (D3D8_GLSL_D0) */
+    pc.sprite[1] = topo == NV2A_TOPO_TRIANGLES && !wide && v->two_side;
+    /* A point list: the hardware's square (D3D8_GLSL_POINT_RULE), the host
+     * point drawn larger (D3D8_GLSL_POINT_VS, pt_ctl.y bit 1). */
+    pc.sprite[2] = 0u;
+    if (topo == NV2A_TOPO_POINTS) {
+        uint32_t fx, fy;
+        nv2a_aa_factor(g->format, &fx, &fy);
+        pc.sprite[2] = 1u | (fx & 15u) << 4 | (fy & 15u) << 8;
+        vc.pt_ctl[1] |= 2u;
+    }
     {   /* what the scissor leaves of the window clip (draw_scissor) */
         struct nv2a_win_clip wc;
         nv2a_win_clip(g, &wc);
         nv2a_win_clip_host(&wc, rt->w, rt->h, rt->hw, rt->hh, pc.win, pc.win_ctl);
     }
+    nv2a_stipple_host(v, topo == NV2A_TOPO_TRIANGLES && !wide, rt->w, rt->h, rt->hw, rt->hh,
+                      pc.stip, pc.stip_ctl);
+    if (s_wbuf_mode) {
+        /* wbuf_earlyz: the vertex stage's E (spec_ctl.w 2), B / clip max for
+         * the fragment stage's (NV2A_RC_WBUF_E). */
+        vc.u[7] = 2u;
+        pc.stip_ctl[3] = NV2A_WBUF_B / v->clip_max;
+    }
+    for (k = 0; k < 4; k++)         /* float depth texture formats (zf_dec24) */
+        if (s_stage[k].mode && nv2a_tex_depth_float(s_stage[k].color))
+            pc.win_ctl[2] |= 16u << k;
     /* Without a depth buffer no depth is stored, and what keeps or drops a
      * fragment is SET_CLIP_MIN/MAX alone, in depth units. The depth format
      * in SET_SURFACE_FORMAT follows the colour's size, not a buffer: XDK
@@ -8091,7 +8517,7 @@ static void vk_on_draw(const struct nv2a_pb_draw *d)
      * clip range where that is wider, as the console keeps such a fragment.
      * Draws with a depth buffer keep the format's mapping (what they store
      * and what reads it back as a texture). */
-    if (!(use_z && v->zeta_offset) && v->clip_max > nv2a_zmax(g->format)) {
+    if (!(use_z && v->zeta_offset) && v->clip_max > nv2a_zmax_c0(g->format, v->control0)) {
         vc.c[2] = 1.0f / v->clip_max;
         vc.c[3] = v->poly_offset ? v->poly_bias / v->clip_max : 0.0f;
     }
@@ -8169,28 +8595,37 @@ static void vk_on_draw(const struct nv2a_pb_draw *d)
             if (!t->mode || t->mode == 4)
                 continue;
             textured = 1;
-            if (t->mode == 3 && t->cube && fmod != s_fs_basic) {   /* samplerCube */
+            if (nv2a_stage_cube_bound(t, k) && !FS_IS_BASIC(fmod)) {   /* samplerCube */
                 sview[k] = cube_bind(t);
                 SPX(VKX_CUBE);
-            } else if (fmod != s_fs_basic && stage_vol(t)) {         /* sampler3D */
+            } else if (!FS_IS_BASIC(fmod) && stage_vol(t)) {         /* sampler3D */
                 sview[k] = vol_bind(t);
                 if (!sview[k])
                     sview[k] = s_black.view;   /* no 3D image at all: as before */
                 SPX(VKX_CUBE);
-            } else if (fmod != s_fs_basic && dt_for_texture(t) != NULL) {
+            } else if (!FS_IS_BASIC(fmod) && dt_for_texture(t) != NULL) {
                 DepthTarget *sd = dt_for_texture(t);   /* a shadow buffer we drew */
                 rt_to_sampled(&sd->im);
+                if (sd->zfloat)
+                    pc.win_ctl[2] |= 1u << k;
                 if (sd == rt->dt)
                     sampled_dt = sd;
                 sview[k] = sd->sview;
-            } else if (fmod != s_fs_basic && t->raw_mode == 1 && dt_for_zcolor(t) != NULL) {
+            } else if (!FS_IS_BASIC(fmod) && t->raw_mode == 1 && dt_for_zcolor(t) != NULL) {
                 DepthTarget *sd = dt_for_zcolor(t);    /* depth read as bytes */
                 rt_to_sampled(&sd->im);
+                if (sd->zfloat)
+                    pc.win_ctl[2] |= 1u << k;
                 if (sd == rt->dt)
                     sampled_dt = sd;
                 sview[k] = sd->sview;
                 pc.b.tex_scale[k][0] = 1.0f / (float)sd->w;   /* texel coordinates */
                 pc.b.tex_scale[k][1] = 1.0f / (float)sd->h;
+                if (t->color == 0x35) {      /* Y16: 2w texels, .zw the size */
+                    pc.b.tex_scale[k][0] = 0.5f / (float)sd->w;
+                    pc.b.tex_scale[k][2] = 2.0f * (float)sd->w;
+                    pc.b.tex_scale[k][3] = (float)sd->h;
+                }
                 s_zcolor_binds++;
             } else if ((t->mode == 3 || !stage_signed(t))
                        && (src = rt_texture(t, rt, &sview[k], &sw, &sh)) != NULL) {
@@ -8238,7 +8673,7 @@ static void vk_on_draw(const struct nv2a_pb_draw *d)
         if (solo && s_clear.view && nv2a_texrep_hdr())
             for (k = 1; k < 4; k++) {
                 const Stage *t = &s_stage[k];
-                if (t->mode && t->mode != 4 && !(t->mode == 3 && t->cube) && !stage_vol(t))
+                if (t->mode && t->mode != 4 && !nv2a_stage_cube_bound(t, k) && !stage_vol(t))
                     sview[k] = s_clear.view;
             }
     }
@@ -8269,11 +8704,11 @@ static void vk_on_draw(const struct nv2a_pb_draw *d)
     struct nv2a_vp_consts vc_plain;
     memset(&vc_plain, 0, sizeof vc_plain);
     if (zbias != 0.0f && use_z && nv2a_texrep_zbias_on(g->flips)) {
-        zb_applied = zbias / nv2a_zmax(g->format);
+        zb_applied = zbias / nv2a_zmax_c0(g->format, v->control0);
         /* BO-253: with culling off, the offset only on the face the title
          * treats as front: this draw with the back faces culled, a second
          * one without the offset with the front faces culled (as Metal). */
-        zb_split = cull == 0 && nv2a_texrep_zbias_facing(g->flips);
+        zb_split = cull == 0 && pm_how != 2 && nv2a_texrep_zbias_facing(g->flips);
         if (zb_split)
             vc_plain = vc;
         vc.c[3] += zb_applied;
@@ -8281,7 +8716,7 @@ static void vk_on_draw(const struct nv2a_pb_draw *d)
     /* BO-204 debug: zbias_probe pushes one texture's draws back a flip. */
     if (rhash && v->depth_enable)
         vc.c[3] += nv2a_texrep_zprobe(g->flips, rhash, rstage->color, rstage->width,
-                                      rstage->height) / nv2a_zmax(g->format);
+                                      rstage->height) / nv2a_zmax_c0(g->format, v->control0);
 
     /* Rings: an overflow flushes (ending the pass and resetting every
      * ring), so on a flush the placement starts over. */
@@ -8348,7 +8783,7 @@ static void vk_on_draw(const struct nv2a_pb_draw *d)
         rt->dt = keep;
     }
     SPM(VKS_ENC);
-    pso = pipeline(vmod, fmod, nf4, topo);
+    pso = pipeline(vmod, fmod, nf4, topo, pm_how == 2 ? pm.mode : NV2A_POLY_FILL);
     if (!pso) {
         SKIP_DRAW("no pipeline");
         return;
@@ -8375,6 +8810,8 @@ static void vk_on_draw(const struct nv2a_pb_draw *d)
         n.ztest = z ? VK_TRUE : VK_FALSE;
         n.zwrite = z && v->depth_mask ? VK_TRUE : VK_FALSE;
         n.zcmp = z ? (VkCompareOp)nv2a_cmp_from_gl(v->depth_func) : VK_COMPARE_OP_ALWAYS;
+        if (z && s_wbuf_mode)
+            n.zcmp = (VkCompareOp)nv2a_cmp_reverse((uint32_t)n.zcmp);   /* E falls as w grows */
         n.stest = st ? VK_TRUE : VK_FALSE;
         n.sop[0] = (VkStencilOp)nv2a_stencil_op_from_gl(v->stencil_op[0]);
         n.sop[1] = (VkStencilOp)nv2a_stencil_op_from_gl(v->stencil_op[2]);
@@ -8466,6 +8903,17 @@ static void vk_on_draw(const struct nv2a_pb_draw *d)
         s_dyn.cull = VK_CULL_MODE_FRONT_BIT;
         vkCmdDrawIndexed(s_cmd, nidx, 1, 0, 0, 0);
     }
+    if (pm_how == 2 && pm.second >= 0) {
+        /* The back faces in their own polygon mode. */
+        VkPipeline p2 = pipeline(vmod, fmod, nf4, topo, pm.second);
+        if (p2) {
+            vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p2);
+            vkCmdSetCullMode(s_cmd, VK_CULL_MODE_FRONT_BIT);
+            s_dyn.pso = p2;
+            s_dyn.cull = VK_CULL_MODE_FRONT_BIT;
+            vkCmdDrawIndexed(s_cmd, nidx, 1, 0, 0, 0);
+        }
+    }
     s_draws++;
     s_sn.draws++;
     s_sn.d2 += s_draw_2d != 0;
@@ -8482,8 +8930,10 @@ static void vk_on_draw(const struct nv2a_pb_draw *d)
             s_vf->d_other++;
     }
     rt->gen = ++s_rt_seq;
-    if (rt->dt && use_z && (v->depth_mask || use_s))
+    if (rt->dt && use_z && (v->depth_mask || use_s)) {
         rt->dt->gen = rt->gen;
+        dt_drawn(rt->dt);
+    }
     SPM(VKS_CMD);
 #undef SPM
 #undef SPX
@@ -8595,6 +9045,137 @@ static const uint8_t *readback_raw(struct nvk_image *im, uint32_t w, uint32_t h,
     for (k = 0; k < RING_N; k++)
         s_ring_pos[k] = pos[k];
     return (const uint8_t *)s_rb.map;
+}
+
+/* surfsync: d's depths and stencils into the guest's zeta bytes as the
+ * console stores them (nv2a_zeta_encode, the cpu path's write-back), each
+ * guest pixel from the host pixel at its top left: a copy of both aspects,
+ * a submit and a wait. For a buffer about to go (eviction), a new buffer
+ * over its bytes, a texture decoded from them and the CPU's read
+ * (sync_guest). 1 when written. */
+static int dt_write_back(DepthTarget *d)
+{
+    const int f32 = C->depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+    const size_t hn = (size_t)d->hw * d->hh, n = (size_t)d->w * d->h;
+    VkDeviceSize need = (VkDeviceSize)hn * 5u + 16u, soff = ((VkDeviceSize)hn * 4u + 15u) & ~15ull;
+    VkDeviceSize pos[RING_N];
+    VkBufferImageCopy bc[2];
+    float *z;
+    uint8_t *st;
+    const uint8_t *px;
+    uint32_t x, y;
+    int k;
+
+    if (!d->im.img || !d->dirty || !d->bytes)
+        return 0;
+    d->dirty = 0;
+    if (nv2a_rt_own_stale(&d->own, (const uint8_t *)xbox_GetMemoryOffset(), d->base, d->bytes,
+                          1, (uint32_t)s_presents)) {
+        /* The title rewrote the bytes since: they win, as a colour target's
+         * (rt_drop_if_stale); the buffer takes them at its next load. */
+        d->seed = 1;
+        nv2a_rt_own_reset(&d->own, (const uint8_t *)xbox_GetMemoryOffset(), d->base, d->bytes,
+                          1, (uint32_t)s_presents);
+        return 0;
+    }
+    if (s_rb.size < need) {
+        if (!flush(1, FL_READBACK))
+            return 0;
+        nvk_buffer_free(&s_rb);
+        if (!nvk_buffer_new(&s_rb, need, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                            VK_MEMORY_PROPERTY_HOST_CACHED_BIT))
+            return 0;
+    }
+    if (d->fresh) {
+        /* Never loaded: its depths are the far plane, as a pass would
+         * clear it. Nothing on the card to read. */
+        return 0;
+    }
+    end_encoder();
+    ensure_cmd();
+    nvk_image_to(s_cmd, &d->im, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    memset(bc, 0, sizeof bc);
+    bc[0].imageSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+    bc[0].imageSubresource.layerCount = 1;
+    bc[0].imageExtent.width = d->hw;
+    bc[0].imageExtent.height = d->hh;
+    bc[0].imageExtent.depth = 1;
+    bc[1] = bc[0];
+    bc[1].bufferOffset = soff;
+    bc[1].imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+    vkCmdCopyImageToBuffer(s_cmd, d->im.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s_rb.buf, 2, bc);
+    {
+        VkMemoryBarrier2 mb;
+        VkDependencyInfo di;
+        memset(&mb, 0, sizeof mb);
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+        mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+        mb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        mb.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+        mb.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+        memset(&di, 0, sizeof di);
+        di.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        di.memoryBarrierCount = 1;
+        di.pMemoryBarriers = &mb;
+        vkCmdPipelineBarrier2(s_cmd, &di);
+    }
+    for (k = 0; k < RING_N; k++)
+        pos[k] = s_ring_pos[k];
+    if (!flush(1, FL_READBACK))
+        return 0;
+    for (k = 0; k < RING_N; k++)
+        s_ring_pos[k] = pos[k];
+    px = (const uint8_t *)s_rb.map;
+    z = (float *)malloc(n * sizeof(float));
+    st = (uint8_t *)malloc(n);
+    if (!z || !st) {
+        free(z);
+        free(st);
+        return 0;
+    }
+    for (y = 0; y < d->h; y++) {
+        const size_t hy = (size_t)((uint64_t)y * d->hh / d->h) * d->hw;
+        for (x = 0; x < d->w; x++) {
+            const size_t hi = hy + (size_t)((uint64_t)x * d->hw / d->w), gi = (size_t)y * d->w + x;
+            uint32_t v;
+            memcpy(&v, px + hi * 4u, 4);
+            if (f32)
+                memcpy(&z[gi], &v, 4);
+            else
+                z[gi] = (float)(v & 0xFFFFFFu) / 16777215.0f;
+            if (d->ez)
+                z[gi] = nv2a_wbuf_f(z[gi], d->ez_cm);
+            st[gi] = px[soff + hi];
+        }
+    }
+    nv2a_zeta_encode((uint8_t *)xbox_GetMemoryOffset() + d->base, d->format, d->control0,
+                     d->pitch, d->w, d->h, z, st);
+    free(z);
+    free(st);
+    s_dt_wbs++;
+    nvr_capture_gpu_wrote(d->base, d->bytes);
+    nv2a_rt_own_reset(&d->own, (const uint8_t *)xbox_GetMemoryOffset(), d->base, d->bytes, 1,
+                      (uint32_t)s_presents);
+    return 1;
+}
+
+/* surfsync: every depth buffer drawn since its bytes were its own, over
+ * guest [lo, lo + n): written back (a texture decoded from them, the CPU's
+ * read). With `drawing`, not the zeta being tested against now (a texture
+ * over it reads what the draw writes: left as before, the guest bytes). */
+static void dt_write_back_range(uint32_t lo, uint32_t n, int drawing)
+{
+    const struct nv2a_pb_vsh *v = nv2a_pb_vsh_state();
+    int i;
+    for (i = 0; i < DT_MAX; i++) {
+        if (!s_dt[i].dirty || !dt_overlaps(&s_dt[i], lo, n))
+            continue;
+        if (drawing && ((s_dt[i].zeta ^ v->zeta_offset) & 0x07FFFFFFu) == 0
+                && (v->depth_enable || v->stencil_enable))
+            continue;
+        dt_write_back(&s_dt[i]);
+    }
 }
 
 /* BO-110: RECOMP_DEBUG=hdr_dump=<prefix>: at each fb_dump_at flip, the
@@ -8874,6 +9455,8 @@ static void vk_sync_guest(uint32_t offset, uint32_t pitch, uint32_t w, uint32_t 
     }
     if (rt && !rt_drop_if_stale(rt, "sync"))
         rt_sync(rt, pitch);
+    if (alias_check_on() && pitch && h)
+        dt_write_back_range(addr, pitch * h, 0);   /* surfsync: depth under the bytes too */
 }
 
 /* For tests/nv2a_backend_smoke, the shapes of the Metal ones. */
@@ -10329,7 +10912,11 @@ static int init(void)
     s_pcache = pcache_load();
     s_vs_pass = module_from_glsl(NVK_STAGE_VERTEX, s_vs_pass_glsl, "vs_pass");
     s_fs_basic = module_from_glsl(NVK_STAGE_FRAGMENT, s_fs_basic_glsl, "fs_basic");
-    if (!s_vs_pass || !s_fs_basic) {
+    s_fs_basic_flat = module_from_glsl(NVK_STAGE_FRAGMENT, s_fs_basic_flat_glsl, "fs_basic_flat");
+    s_fs_basic_aff = module_from_glsl(NVK_STAGE_FRAGMENT, s_fs_basic_aff_glsl, "fs_basic_aff");
+    s_fs_basic_aff_flat = module_from_glsl(NVK_STAGE_FRAGMENT, s_fs_basic_aff_flat_glsl,
+                                           "fs_basic_aff_flat");
+    if (!s_vs_pass || !s_fs_basic || !s_fs_basic_flat || !s_fs_basic_aff || !s_fs_basic_aff_flat) {
         XR_ERROR( LOGP "base shaders failed\n");
         return 0;
     }
@@ -10907,6 +11494,10 @@ static void vk_on_flip(uint32_t surface_offset, uint32_t pitch)
     flip_log(surface_offset, rt);
     if (s_presents == 1 || (s_presents % 300) == 0)
         pc_log(s_presents);
+    if ((s_presents == 1 || (s_presents % 300) == 0) && (s_dt_seeds || s_dt_wbs))
+        fprintf(stderr, LOGP "surfsync: %llu depth seeds from guest bytes (%llu after a CPU"
+                " write), %llu depth write-backs\n", (unsigned long long)s_dt_seeds,
+                (unsigned long long)s_dt_reseeds, (unsigned long long)s_dt_wbs);
     if ((s_presents == 1 || (s_presents % 300) == 0) && s_reduce_made)
         fprintf(stderr, LOGP "BO-178 reductions: %llu title-size copies made, %llu binds\n",
                 (unsigned long long)s_reduce_made, (unsigned long long)s_reduce_binds);

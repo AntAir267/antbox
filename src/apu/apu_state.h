@@ -45,104 +45,12 @@ typedef struct ApuDspStandIn {
 } ApuDspStandIn;
 
 /* ============================================================
- * Voice low-pass: apu_lowpass.h (this project's own, not from xemu)
+ * The voice processor's per-voice state: apu_voice.h (this project's own,
+ * MIT; the voice processor itself is apu_voice.c). xemu's HRTF filter
+ * (vp/hrtf.h) and its resampler state are no longer here.
  * ============================================================ */
 
-#include "apu_lowpass.h"
-
-/* ============================================================
- * HRTF Filter - from vp/hrtf.h
- * ============================================================ */
-
-#define HRTF_SAMPLES_PER_FRAME  NUM_SAMPLES_PER_FRAME
-#define HRTF_NUM_TAPS           31
-#define HRTF_MAX_DELAY_SAMPLES  42
-#define HRTF_BUFLEN             (HRTF_NUM_TAPS + HRTF_MAX_DELAY_SAMPLES)
-#define HRTF_PARAM_SMOOTH_ALPHA 0.01f
-
-typedef struct {
-    int buf_pos;
-    struct {
-        float buf[HRTF_BUFLEN];
-        float hrir_coeff_cur[HRTF_NUM_TAPS];
-        float hrir_coeff_tar[HRTF_NUM_TAPS];
-    } ch[2];
-    float itd_cur;
-    float itd_tar;
-} HrtfFilter;
-
-static inline void hrtf_filter_init(HrtfFilter *f) {
-    memset(f, 0, sizeof(*f));
-}
-
-static inline void hrtf_filter_clear_history(HrtfFilter *f) {
-    f->buf_pos = 0;
-    memset(f->ch[0].buf, 0, sizeof(f->ch[0].buf));
-    memset(f->ch[1].buf, 0, sizeof(f->ch[1].buf));
-}
-
-static inline void
-hrtf_filter_set_target_params(HrtfFilter *f, float hrir_coeff[2][HRTF_NUM_TAPS],
-                              float itd) {
-    f->itd_tar = fmaxf(-(float)HRTF_MAX_DELAY_SAMPLES,
-                        fminf(itd, (float)HRTF_MAX_DELAY_SAMPLES));
-    for (int ch = 0; ch < 2; ch++) {
-        float *coeff = f->ch[ch].hrir_coeff_tar;
-        memcpy(coeff, hrir_coeff[ch], sizeof(f->ch[ch].hrir_coeff_tar));
-        float s = 0.0f;
-        for (int k = 0; k < HRTF_NUM_TAPS; k++) {
-            s += fabsf(coeff[k]);
-        }
-        if (s == 0.0f || s == 1.0f) break;
-        for (int k = 0; k < HRTF_NUM_TAPS; k++) {
-            coeff[k] /= s;
-        }
-    }
-}
-
-static inline float hrtf_filter_smooth_param(float cur, float tar) {
-    return cur + HRTF_PARAM_SMOOTH_ALPHA * (tar - cur);
-}
-
-static inline void hrtf_filter_step_parameters(HrtfFilter *f) {
-    for (int ch = 0; ch < 2; ch++) {
-        float *cc = f->ch[ch].hrir_coeff_cur;
-        float *ct = f->ch[ch].hrir_coeff_tar;
-        for (int k = 0; k < HRTF_NUM_TAPS; k++) {
-            cc[k] = hrtf_filter_smooth_param(cc[k], ct[k]);
-        }
-    }
-    f->itd_cur = hrtf_filter_smooth_param(f->itd_cur, f->itd_tar);
-}
-
-static inline void hrtf_filter_process(HrtfFilter *f,
-                                       float in[][2],
-                                       float out[][2]) {
-    for (int n = 0; n < HRTF_SAMPLES_PER_FRAME; n++) {
-        hrtf_filter_step_parameters(f);
-        for (int ch = 0; ch < 2; ch++) {
-            float *buf = f->ch[ch].buf;
-            float *coeff = f->ch[ch].hrir_coeff_cur;
-            buf[f->buf_pos] = in[n][ch];
-            float d = f->itd_cur * (ch == 0 ? +1.0f : -1.0f);
-            if (d < 0.0f) d = 0.0f;
-            int di = (int)d;
-            float dfrac = d - di;
-            float acc = 0.0f;
-            for (int k = 0; k < HRTF_NUM_TAPS; k++) {
-                int idx1 = (f->buf_pos - di - k + HRTF_BUFLEN) % HRTF_BUFLEN;
-                float s = buf[idx1];
-                if (dfrac > 0.0f) {
-                    int idx2 = (idx1 - 1 + HRTF_BUFLEN) % HRTF_BUFLEN;
-                    s = s * (1 - dfrac) + buf[idx2] * dfrac;
-                }
-                acc += coeff[k] * s;
-            }
-            out[n][ch] = acc;
-        }
-        f->buf_pos = (f->buf_pos + 1) % HRTF_BUFLEN;
-    }
-}
+#include "apu_voice.h"
 
 /* ============================================================
  * ADPCM Decoder - from vp/adpcm.h
@@ -235,18 +143,6 @@ typedef struct MCPXAPUVPSSLData {
     int ssl_seg;
 } MCPXAPUVPSSLData;
 
-typedef struct MCPXAPUVoiceFilter {
-    uint16_t voice;
-    float resample_buf[NUM_SAMPLES_PER_FRAME * 2];
-    SRC_STATE *resampler;
-    /* Linear-interpolation resampler state (voice_resample): the two source
-     * samples the output sits between, the output's position in [0,1)
-     * between them, and whether they have been fetched yet. */
-    float rs_last[2], rs_next[2], rs_pos;
-    int   rs_have;
-    ApuLowpass lowpass[2];
-    HrtfFilter hrtf;
-} MCPXAPUVoiceFilter;
 
 typedef struct VoiceWorkItem {
     int voice;
@@ -277,7 +173,7 @@ typedef struct VoiceWorkDispatch {
 typedef struct MCPXAPUVPState {
     MemoryRegion mmio;
     VoiceWorkDispatch voice_work_dispatch;
-    MCPXAPUVoiceFilter filters[MCPX_HW_MAX_VOICES];
+    ApuVoiceRun voice_run[MCPX_HW_MAX_VOICES];   /* apu_voice.h */
 
     int ssl_base_page;
     MCPXAPUVPSSLData ssl[MCPX_HW_MAX_VOICES];
@@ -394,6 +290,13 @@ void mcpx_apu_vp_finalize(MCPXAPUState *d);
 void mcpx_apu_vp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME]);
 int  mcpx_apu_vp_idle_scan(MCPXAPUState *d);
 void mcpx_apu_vp_reset(MCPXAPUState *d);
+/* FECTL was written: runs the methods queued while the front end was trapped
+ * (apu_voice.c). */
+void mcpx_apu_fe_resumed(MCPXAPUState *d);
+
+/* XGSCNT, the global sample counter: advanced by the frame thread, one
+ * frame's samples at a time (apu_core.c). */
+void mcpx_apu_xgscnt_advance(MCPXAPUState *d, uint32_t samples);
 
 /* DSP functions (stubbed) */
 void mcpx_apu_dsp_init(MCPXAPUState *d);

@@ -130,3 +130,14 @@ def test_table_is_valid():
     assert names["RenderWare"] == names["Bink"] == "verified"
     for n in ("Havok", "Gamebryo / NetImmerse", "LithTech", "Miles Sound System"):
         assert names[n] == "unverified"
+
+
+def test_renderware_version_in_the_report(tmp_path):
+    v = struct.pack("<I", 0x37002)
+    code = (b"\x68" + v) * 2 + b"\x3D" + v + b"\xC3"
+    xbe, _ = parse(tmp_path, sections=[(".text", TEXT_VA, code)])
+    r = ident.identify(xbe)
+    assert r["renderware"]["version"] == "3.7.0.2" and r["renderware"]["status"] == "verified"
+    assert any("RenderWare 3.7.0.2, release libraries [verified]" in l for l in ident.format_report(r))
+    xbe, _ = parse(tmp_path, name="n.xbe")
+    assert ident.identify(xbe)["renderware"] is None

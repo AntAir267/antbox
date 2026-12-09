@@ -40,6 +40,14 @@ verified = false
 note = "added in d54570d as a Burnout-derived proxy for Gun Valkyrie: not signed from a 4134 title. Its C runtime part checked 2026-12-07 on Wreckless (4134): 187 of its 226 CRT signatures match one function each, 10 several"
 
 [[table]]
+build = 4242
+file = "4242/signatures.toml"
+source = "https://github.com/4XPG/XboxXBERecomp"
+commit = "9a28bd1c"
+verified = true
+note = "Deadly Skies (4B4E0002): layout and signatures a4947799, CRT sqrt and atan signed 9a28bd1c (Daniel Kong); added 2026-12-08, not yet run on an AntBox title"
+
+[[table]]
 build = 4361
 file = "4361/signatures.toml"
 source = "https://github.com/maxscipio/XboxXBERecomp"
@@ -79,12 +87,36 @@ verified = true
 note = "added in 94bffe5"
 
 [[table]]
+build = 5028
+file = "5028/layout.toml"
+source = "https://github.com/maxscipio/XboxXBERecomp"
+commit = "77f704f0"
+verified = false
+note = "layout only (BMX XXX: 36 keys proven from its image, 9 kept from 5558 and marked UNPROVEN). abilliontokens 96601408's 5028 signatures were not taken: a seed from 5558 with no byte signatures, 19/242 named. Added 2026-12-08"
+
+[[table]]
+build = 5233
+file = "5233/signatures.toml"
+source = "https://github.com/abilliontokens/XboxXBERecomp"
+commit = "81c6b9ca"
+verified = true
+note = "The Sims (USA): 128 byte signatures signed from its default.xbe, the rest a seed from 5558 (constants only); layout proven from the image. MM3's build. Added 2026-12-08, not yet run on an AntBox title"
+
+[[table]]
 build = 5455
 file = "5455/signatures.toml"
 source = "https://github.com/maxscipio/XboxXBERecomp"
 commit = "bdd6673"
 verified = true
 note = "Otogi: Myth of Demons (3d87dcb, 36430d3, 2fc35a4, f712781)"
+
+[[table]]
+build = 5558
+file = "5558/signatures.toml"
+source = "https://github.com/JoniNykanen/XboxXBERecomp"
+commit = "b65d71f4"
+verified = true
+note = "The Sims Bustin' Out (USA): layout and signatures 3f05c441, signatures regenerated b65d71f4 (198/246, round trip 258/258). Maximum Chase's build. Added 2026-12-08, not yet run on an AntBox title"
 
 [[table]]
 build = 5659

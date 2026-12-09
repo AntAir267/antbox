@@ -163,6 +163,17 @@ int main(int argc, char **argv)
     }
     printf("nv2a_vsh_hw: %zu records, %d unexpected mismatches, %d known\n",
            n, total_fail, total_known);
+    /* ARL just below an integer (k_arl_rule: the XDK's floor, no bias). */
+    for (i = 0; i < sizeof k_arl_rule / sizeof k_arl_rule[0]; i++) {
+        const HwRecord *e = &k_arl_rule[i];
+        uint32_t got = 0, want = hw_expected(e);
+        if (!run_record(e, &got) || got != want) {
+            printf("FAIL: ARL [%s]: got 0x%08X, want c[%d] 0x%08X\n", e->case_name, got,
+                   e->hw_addr, want);
+            bad++;
+        }
+    }
+    printf("arl_rule   %4zu records\n", sizeof k_arl_rule / sizeof k_arl_rule[0]);
     bad += check_fast_paths(2000000);
     return bad || total_fail;
 }

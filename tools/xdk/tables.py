@@ -47,6 +47,10 @@ class DataRef:
     insn: int = 0
     imm: bool = False
     xtlid: int = 0
+    # Offsets of the dwords read in turn from the operand's address, for
+    # data behind a table (XPP_GamepadType = [0x0, 0x4]: the table's first
+    # entry, then the record's second dword). Empty: the operand itself.
+    deref: List[int] = field(default_factory=list)
 
 
 @dataclass
@@ -116,6 +120,7 @@ def load_sigs(path: str) -> SigFile:
             d.insn = int(v.get("insn", 0))
             d.imm = v.get("op", "") == "imm"
             d.xtlid = int(v.get("xtlid", 0))
+            d.deref = [int(str(o), 0) for o in v.get("deref", [])]
         f.data[k] = d
     return f
 
@@ -167,6 +172,8 @@ def write_data(d: DataRef) -> str:
     e = ""
     if d.in_:
         e = 'in = "%s", insn = %d, op = "%s"' % (d.in_, d.insn, "imm" if d.imm else "disp")
+        if d.deref:
+            e += ", deref = [" + ", ".join(hx(o) for o in d.deref) + "]"
     if d.xtlid:
         e += (", " if e else "") + "xtlid = " + hx(d.xtlid)
     return "{" + e + "}"

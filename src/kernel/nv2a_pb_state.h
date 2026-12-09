@@ -77,6 +77,14 @@ typedef struct {
     uint32_t filter;                    /* SET_TEXTURE_FILTER as written */
     uint32_t face_stride;               /* cube map: bytes between faces, else 0 */
     int      valid;
+    uint32_t sign_xor;                  /* CPU path: nv2a_tex_signed_xor of the
+                                         * channels the filter reads as signed */
+    uint32_t border_bits, border;       /* CPU path: nv2a_stage_border_bits' u
+                                         * (1) and v (2), and the colour */
+    uint32_t inset;                     /* CPU path: 4 for a texture with its
+                                         * own border texels (nv2a_inset_dim):
+                                         * texel (u, v) is (u + 4, v + 4) of
+                                         * the image, width x height */
 } Texture;
 
 /* NV097 primitive types.
@@ -120,6 +128,7 @@ struct nv2a_pb_gpu {
     uint32_t   draws, verts, nonzero_draws;
     float      min_x, max_x, min_y, max_y;
     uint32_t color_offset, color_base, pitch, format;
+    uint32_t zeta_pitch;   /* SET_SURFACE_PITCH bits 31:16 (surfsync: the GPU renderers' zeta seed) */
     /* The surface the CPU rasteriser last drew or cleared into. What a flip
      * presents is nv2a_pb_present_state(), not this: the last surface drawn
      * can be an offscreen target. */
@@ -176,8 +185,10 @@ struct nv2a_pb_gpu {
 typedef struct {
     float x, y, z, w;           /* screen pixels, depth units, clip w */
     float d0[4], d1[4];
+    float b0[4], b1[4];         /* oB0, oB1: a back face's colours under two-sided lighting */
     float t[4][4];              /* oT0..oT3 */
-    float fog;                  /* fog factor (FOG register alpha), unclamped */
+    float fog;                  /* fog distance (oFog.x); its factor per pixel */
+    float psize;                /* point size, pixels (POINTS, point mode) */
     int   ok;
 } XfVert;
 
@@ -199,13 +210,33 @@ struct nv2a_pb_vsh {
     /* Fixed-function skinning and lighting (xemu NV_PGRAPH_CSV0_C/D):
      * SET_SKIN_MODE (0x0328), SET_LIGHTING_ENABLE (0x0314),
      * SET_LIGHT_ENABLE_MASK (0x03BC, two bits a light), SET_COLOR_MATERIAL
-     * (0x0298). The light colours and geometry: nv2a_pb_exec.c s_fflt. */
-    uint32_t skin_mode, lighting_en, light_mask, color_material;
+     * (0x0298, front fields bits 0-7, back 8-15). The light colours and
+     * geometry: nv2a_pb_exec.c s_fflt. two_side: SET_LIGHT_TWO_SIDE_ENABLE
+     * (0x17C4): a polygon facing away takes oB0/oB1 for its colours
+     * (nv2a_two_side; the fixed-function program lights them with the back
+     * light colours and material). */
+    uint32_t skin_mode, lighting_en, light_mask, color_material, two_side;
     float    vp_off[4], vp_scale[4];
     float    inl[NV_VERTEX_ATTRS][4];   /* SET_VERTEX_DATA* current values */
     int      cull_enable, depth_enable, depth_mask;
     uint32_t cull_face, front_face, depth_func;
     uint32_t shade_mode;     /* SET_SHADE_MODE (0x037C): 0x1D00 flat, else smooth */
+    /* SET_FLAT_SHADE_OP (0x09FC, xemu SET_PROVOKING_VERTEX): the vertex a
+     * flat-shaded primitive takes its colour from, 0 last, 1 first. */
+    uint32_t flat_first;
+    /* Polygon stipple [verified: nxdk lib/pbkit/nv_regs.h
+     * NV097_SET_STIPPLE_ENABLE 0x147C, NV097_SET_STIPPLE_PATERN_0 0x1480,
+     * 32 words]: a 32 x 32 mask over filled polygons (points and lines are
+     * not stippled: Stipple_tests goldens), nv2a_stipple_pass. */
+    uint32_t stipple_en, stipple[32];
+    /* SET_EDGE_FLAG (0x16BC [verified: nv_regs.h NV097_SET_EDGE_FLAG]) and
+     * SET_FRONT/BACK_POLYGON_MODE (0x038C, 0x0390: 0x1B00 point, 0x1B01
+     * line, 0x1B02 fill; 0 before any is sent, taken as fill;
+     * nv2a_poly_mode). The edge flag only shows in line and point mode
+     * (Edge_flag goldens); it is on until a title sends one
+     * (edge_flag_sent, nv2a_edge_flag). An immediate-mode vertex takes the
+     * value current when it completes (nv2a_pb_draw.edge). */
+    uint32_t edge_flag, edge_flag_sent, poly_mode_front, poly_mode_back;
     uint32_t zeta_offset, zclear;
     /* Register combiners and the texture shader, as last programmed. */
     uint32_t rc_cicw[8], rc_aicw[8], rc_cocw[8], rc_aocw[8];
@@ -238,6 +269,13 @@ struct nv2a_pb_vsh {
      * 0x804 LINEAR_ABS, 0x2601 LINEAR); fog_param is SET_FOG_PARAMS. */
     uint32_t fog_mode, fog_gen, spec_enable, light_ctl;
     float    fog_param[3];
+    /* oFog carried between programs (nv2a_vsh_run_fog): what a program
+     * batch's last vertex left in oFog, the start value of oFog for the
+     * next program batch's vertices. (0, 0, 0, 1) at reset, as xemu's
+     * pgraph_vsh_carryover_reset. Updated by the walker after every program
+     * batch, drawn or not (nxdk_pgraph_tests CarryoverNopDraw), not by
+     * fixed-function ones (xemu updates only in program mode). */
+    float    fog_carry[4];
     /* Stencil, as xemu's CONTROL_1/2 hold it: func is the low nibble of
      * SET_STENCIL_FUNC (0 NEVER .. 7 ALWAYS), ref and the masks are 8 bits,
      * the ops are the raw GL codes (0x1E00 KEEP, 0 ZERO, 0x1E01 REPLACE,
@@ -260,7 +298,16 @@ struct nv2a_pb_vsh {
      * for the point-size formula, not a size. */
     uint32_t point_size, point_params_en, point_smooth_en;
     float    point_params[8];
+    /* SET_LINE_WIDTH (0x380): 1/8 pixels, a value past 0x1FF ignored, 0
+     * draws no line [verified: nxdk_pgraph_tests Line_width goldens,
+     * Line_0000.0 and Line_0064.x]; line_width_set 0 reads as 1 pixel
+     * (nv2a_line_width). */
+    uint32_t line_width, line_width_set;
     int      ff_prog;
+    /* SET_EYE_VECTOR (0x181C, three floats): the eye the texture shader's
+     * DOT_RFLCT_SPEC_CONST reflects (nxdk_pgraph_tests
+     * texture_cubemap_tests.cpp; d3d8_combiners_parse.h). */
+    float    eye_vec[3];
     /* survey */
     uint32_t prog_dwords, prog_loads, prog_starts, const_dwords, const_loads;
     uint32_t mode_sets, ff_matrix_dwords, vp_dwords;
@@ -300,7 +347,8 @@ void nv2a_pb_exec_idx_stats(uint32_t *max, uint32_t *overflowed, uint32_t *over_
 int nv2a_pb_exec_run(uint32_t method, const uint32_t *w, uint32_t n);
 /* The same for immediate-mode vertex methods (BO-282.12): n parameter
  * words w of an incrementing header on subchannel 0 from `method`, as
- * SET_VERTEX3F/4F or SET_VERTEX_DATA* would take them one at a time.
+ * SET_VERTEX3F/4F, the named attribute methods (SET_DIFFUSE_COLOR*,
+ * SET_TEXCOORDn_*, ...) or SET_VERTEX_DATA* would take them one at a time.
  * Returns how many it took (the words up to the end of the method range
  * the run starts in), 0 for another method, before the executor's first
  * method, or with RECOMP_DEBUG=pb_imm=0. */
@@ -413,6 +461,10 @@ struct nv2a_pb_draw {
     const uint32_t   *inline_buf;
     uint32_t          inline_bytes;
     int               program;
+    /* Per vertex of the batch (as idx), the edge flag it was sent with
+     * (immediate mode, SET_EDGE_FLAG between vertices); NULL: every vertex
+     * takes nv2a_edge_flag. Read in polygon line and point modes only. */
+    const uint8_t    *edge;
 };
 
 /* The backend's events. A NULL member ignores that event.

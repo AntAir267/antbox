@@ -62,7 +62,7 @@ class AnalysisCache:
     def _opts_key(text_only, extra_sections=None, seed_functions=None,
                   observed_seeds=None, not_functions=None,
                   store_aliases=False, xdk_key=None,
-                  harvest_code_ptrs=False):
+                  harvest_code_ptrs=False, harvest_imm_ptrs=False):
         """Fingerprint every input that changes the result.
 
         Not just the files: --seed-functions and --extra-sections change what
@@ -92,6 +92,9 @@ class AnalysisCache:
         # --harvest-code-ptrs adds starts; off adds nothing.
         if harvest_code_ptrs:
             h.update(b"harvest_code_ptrs")
+        # --harvest-imm-ptrs adds starts; off adds nothing.
+        if harvest_imm_ptrs:
+            h.update(b"harvest_imm_ptrs")
         # The disassembler's own source is an input. Without this a change to a
         # detection pass hands back the previous run's functions.json and reads
         # as "the change did nothing" -- the same silent wrong answer the option
@@ -105,7 +108,8 @@ class AnalysisCache:
                  text_only: bool = False, extra_sections=None,
                  seed_functions=None, observed_seeds=None,
                  not_functions=None, store_aliases=False,
-                 xdk_key=None, harvest_code_ptrs=False) -> bool:
+                 xdk_key=None, harvest_code_ptrs=False,
+                 harvest_imm_ptrs=False) -> bool:
         """
         Check if cached results are still valid.
 
@@ -132,7 +136,8 @@ class AnalysisCache:
                                                    observed_seeds,
                                                    not_functions,
                                                    store_aliases, xdk_key,
-                                                   harvest_code_ptrs):
+                                                   harvest_code_ptrs,
+                                                   harvest_imm_ptrs):
             return False
 
         # Verify output files exist
@@ -151,7 +156,7 @@ class AnalysisCache:
              extra_sections=None, seed_functions=None,
              observed_seeds=None, not_functions=None,
              store_aliases=False, xdk_key=None,
-             harvest_code_ptrs=False) -> None:
+             harvest_code_ptrs=False, harvest_imm_ptrs=False) -> None:
         """
         Save cache metadata after a successful analysis run.
         """
@@ -165,7 +170,8 @@ class AnalysisCache:
             "opts_key": self._opts_key(text_only, extra_sections,
                                        seed_functions, observed_seeds,
                                        not_functions, store_aliases,
-                                       xdk_key, harvest_code_ptrs),
+                                       xdk_key, harvest_code_ptrs,
+                                       harvest_imm_ptrs),
             "timestamp": time.time(),
             "elapsed_seconds": elapsed_seconds,
         }

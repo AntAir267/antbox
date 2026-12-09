@@ -478,6 +478,28 @@ static int build_record(int i, HwWhere *w)
     return hw_build(&k_hw_records[i], w);
 }
 
+/* ARL just below an integer (hw_programs.h k_arl_rule): floor, no bias. */
+#define NARL ((int)(sizeof k_arl_rule / sizeof k_arl_rule[0]))
+static int build_arl(int i, HwWhere *w)
+{
+    return hw_build(&k_arl_rule[i], w);
+}
+
+static int report_arl(const uint32_t *got, const int *built)
+{
+    int i, bad = 0;
+    for (i = 0; i < NARL; i++) {
+        const HwRecord *e = &k_arl_rule[i];
+        if (built[i] && got[i] == hw_expected(e))
+            continue;
+        bad++;
+        fprintf(stderr, "    ARL [%s]: got 0x%08X, want c[%d] 0x%08X%s\n", e->case_name,
+                got[i], e->hw_addr, hw_expected(e), built[i] ? "" : " (no program)");
+    }
+    fprintf(stderr, "  ARL rule (floor, no bias): %d of %d differ\n", bad, NARL);
+    return bad;
+}
+
 /* What a configuration is held to: every record (0, the exact forms), or
  * all but the rules d3d8_vsh_glsl.c leaves to vsh_exact (HOLD_FAST: the
  * fast forms), and without the device's float controls the denormal cases
@@ -825,6 +847,11 @@ int vsh_hw_gpu(int verbose)
                 return 1;
             }
             fc_bad += report_rnd(got, built, verbose);
+            if (!run_all(cfg[c].flags, NARL, build_arl, got, built)) {
+                fprintf(stderr, "[vsh-hw-gpu] FAIL: Vulkan\n");
+                return 1;
+            }
+            fc_bad += report_arl(got, built);
             if (cfg[c].counted)
                 f += fc_bad;
         }

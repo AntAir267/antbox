@@ -1,4 +1,4 @@
-/* Shared by test_main.c and replay.c: the mix loop of apu_vp.c as it is
+/* Shared by test_main.c and replay.c: the plain mix loop of the voice processor (apu_voice.c) as it is
  * with the mixer off (voice_process, "Mix into bins"), and the DSP stage's
  * output for a set of mixbins, stereo or 5.1, through the real
  * mcpx_apu_dsp_frame. */

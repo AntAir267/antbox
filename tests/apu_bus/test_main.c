@@ -1,7 +1,7 @@
 /* The host mixer (src/apu/apu_bus.c, BO-114).
  *
  * 1. Neutral is today: on a deterministic set of voices the mixer on with
- *    the neutral configuration gives the mixbins of apu_vp.c's own loop and
+ *    the neutral configuration gives the mixbins of the voice processor's own loop and
  *    the s16 output of the DSP stage with the mixer off, byte for byte,
  *    stereo and 5.1.
  * 2. Each control does what it says, in dB, ms and Hz.

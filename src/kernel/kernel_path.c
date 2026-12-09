@@ -12,6 +12,9 @@
  * emits UTF-8 paths with '/' separators (for open()).
  */
 
+#if !defined(_WIN32) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE   /* SEEK_DATA / SEEK_HOLE (xbox_shrink_full_size_image) */
+#endif
 #include "kernel.h"
 #include "recomp_env.h"
 #include <stdio.h>
@@ -233,6 +236,13 @@ static const uint64_t s_part_sectors[6] = {
     0x00177000ull, /* 5: Z: cache                     */
 };
 
+ULONGLONG xbox_partition_image_bytes(int n)
+{
+    if (n < 1 || n > 5)
+        return 0;
+    return s_part_sectors[n] * 512ull;
+}
+
 static void put_le32(unsigned char *p, uint32_t v)
 {
     p[0] = (unsigned char)v;         p[1] = (unsigned char)(v >> 8);
@@ -389,6 +399,102 @@ static void xbox_write_partition_table(const WCHAR *path)
     CloseHandle(h);
 }
 
+int xbox_partition_image_number(const WCHAR *host_path)
+{
+    WCHAR prefix[MAX_PATH];
+    size_t n;
+    WCHAR d;
+
+    if (!host_path || !s_save_dir[0])
+        return 0;
+    swprintf_s(prefix, MAX_PATH, L"%s\\Partition", s_save_dir);
+    n = wcslen(prefix);
+    if (_wcsnicmp(host_path, prefix, n) != 0)
+        return 0;
+    d = host_path[n];
+    if (d < L'1' || d > L'5' || _wcsicmp(host_path + n + 1, L".img") != 0)
+        return 0;
+    return (int)(d - L'0');
+}
+
+/* Cut an image from before images were sized by what is written.
+ *
+ * Only an image exactly the partition's full size is one of those; anything
+ * else has been sized by writes already and is left alone. Sparse and as
+ * made, its allocated ranges are what a title wrote (the Z: a title formats
+ * is ~0.1 MB), so it is cut after the last one and keeps its data. Fully
+ * allocated -- a copy wrote the zeros out, or the drive has no sparse files --
+ * there is no telling data from zeros without reading gigabytes, so it is
+ * left as it is: cdetv's version empties it, but AntBox never throws away
+ * what a title wrote (these hold caches, never saves, yet a lost cache can
+ * still cost a title's own data). Delete the file by hand to reclaim it.
+ * (cdetv/xboxrecomp 702aea61, MIT.) */
+static void xbox_shrink_full_size_image(const WCHAR *image, int p)
+{
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    LARGE_INTEGER size, cut;
+    FILE_ALLOCATED_RANGE_BUFFER query, ranges[64];
+    ULONGLONG allocated = 0, last_end = 0;
+    BOOL known = TRUE;
+    HANDLE h;
+
+    if (!GetFileAttributesExW(image, GetFileExInfoStandard, &fa))
+        return;
+    size.LowPart = fa.nFileSizeLow;
+    size.HighPart = (LONG)fa.nFileSizeHigh;
+    if ((ULONGLONG)size.QuadPart != xbox_partition_image_bytes(p))
+        return;
+
+    h = CreateFileW(image, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE)
+        return;
+
+    query.FileOffset.QuadPart = 0;
+    query.Length.QuadPart = size.QuadPart;
+    for (;;) {
+        DWORD got = 0, i, count;
+        BOOL ok = DeviceIoControl(h, FSCTL_QUERY_ALLOCATED_RANGES, &query,
+                                  sizeof(query), ranges, sizeof(ranges), &got,
+                                  NULL);
+        if (!ok && GetLastError() != ERROR_MORE_DATA) {
+            known = FALSE;
+            break;
+        }
+        count = got / sizeof(ranges[0]);
+        for (i = 0; i < count; i++) {
+            ULONGLONG end = (ULONGLONG)ranges[i].FileOffset.QuadPart +
+                            (ULONGLONG)ranges[i].Length.QuadPart;
+            allocated += (ULONGLONG)ranges[i].Length.QuadPart;
+            if (end > last_end)
+                last_end = end;
+        }
+        if (ok || count == 0)
+            break;
+        query.FileOffset.QuadPart = (LONGLONG)last_end;
+        query.Length.QuadPart = size.QuadPart - (LONGLONG)last_end;
+    }
+
+    if (!known || allocated >= (ULONGLONG)size.QuadPart) {
+        xbox_log(XBOX_LOG_INFO, XBOX_LOG_PATH,
+                 "Partition%d.img is full size and fully allocated: kept as it is"
+                 " (delete it by hand to reclaim the space)", p);
+        CloseHandle(h);
+        return;
+    }
+    cut.QuadPart = (LONGLONG)((last_end + 511) & ~511ull);
+    if (SetFilePointerEx(h, cut, NULL, FILE_BEGIN) && SetEndOfFile(h))
+        xbox_log(XBOX_LOG_INFO, XBOX_LOG_PATH,
+                 "Partition%d.img was full size (%llu MB, %llu MB of it on "
+                 "disk): %s, now %llu KB", p,
+                 (unsigned long long)(size.QuadPart >> 20),
+                 (unsigned long long)((known ? allocated
+                                             : (ULONGLONG)size.QuadPart) >> 20),
+                 cut.QuadPart ? "cut after its data" : "emptied",
+                 (unsigned long long)(cut.QuadPart >> 10));
+    CloseHandle(h);
+}
+
 static BOOL xbox_partition_device_path(const char *xbox_path, WCHAR *out, DWORD n)
 {
     int digit = xbox_partition_device_digit(xbox_path);
@@ -475,30 +581,30 @@ void xbox_path_init(const char* game_dir, const char* save_dir)
         }
         swprintf_s(image, MAX_PATH, L"%s\\%s", s_save_dir, XBOX_DISK_IMAGE_NAME);
         xbox_write_partition_table(image);
-        /* The other partition devices, sized to the same geometry the table
-         * above describes, so a title that asks the device how big it is gets
-         * an answer consistent with the table it just read. Marked sparse
-         * first: the cache partitions are 750 MB each and none of that is
-         * touched until something writes to it. */
-        {
-            for (int p = 1; p <= 5; p++) {
-                HANDLE h;
-                DWORD ret;
-                LARGE_INTEGER end;
+        /* The other partition devices. Each image is only as long as what a
+         * title has written to it: the partition's size comes from the table
+         * (xbox_partition_image_bytes, which the size queries answer with),
+         * and a read past the image's end returns zeros (kernel_file.c), the
+         * way an untouched stretch of a real disk reads.
+         *
+         * They used to be set to the full partition size here, as sparse
+         * files: 4.9 GB listed, ~0 on disk. Copying the folder writes every
+         * one of those zeros out, and a drive without sparse files (exFAT,
+         * FAT32) holds them in full from the start. Images from then are cut
+         * back below. Still marked sparse, so a write far into an image
+         * leaves the gap unallocated. (cdetv/xboxrecomp 702aea61, MIT.) */
+        for (int p = 1; p <= 5; p++) {
+            HANDLE h;
+            DWORD ret;
 
-                swprintf_s(image, MAX_PATH, L"%s\\Partition%d.img",
-                           s_save_dir, p);
-                h = CreateFileW(image, GENERIC_WRITE, FILE_SHARE_READ, NULL,
-                                OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-                if (h == INVALID_HANDLE_VALUE)
-                    continue;
-                DeviceIoControl(h, FSCTL_SET_SPARSE, NULL, 0, NULL, 0,
-                                &ret, NULL);
-                end.QuadPart = (LONGLONG)(s_part_sectors[p] * 512ull);
-                if (SetFilePointerEx(h, end, NULL, FILE_BEGIN))
-                    SetEndOfFile(h);
-                CloseHandle(h);
-            }
+            swprintf_s(image, MAX_PATH, L"%s\\Partition%d.img", s_save_dir, p);
+            xbox_shrink_full_size_image(image, p);
+            h = CreateFileW(image, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (h == INVALID_HANDLE_VALUE)
+                continue;
+            DeviceIoControl(h, FSCTL_SET_SPARSE, NULL, 0, NULL, 0, &ret, NULL);
+            CloseHandle(h);
         }
     }
 
@@ -826,6 +932,81 @@ int xbox_path_save_dir(char *out, size_t n)
     return 1;
 }
 
+int xbox_partition_image_number(const char *host_path)
+{
+    char prefix[MAX_PATH];
+    size_t n;
+    char d;
+
+    if (!host_path || !s_save_dir[0])
+        return 0;
+    snprintf(prefix, sizeof prefix, "%s/Partition", s_save_dir);
+    n = strlen(prefix);
+    if (strncmp(host_path, prefix, n) != 0)
+        return 0;
+    d = host_path[n];
+    if (d < '1' || d > '5' || strcmp(host_path + n + 1, ".img") != 0)
+        return 0;
+    return d - '0';
+}
+
+/* Cut an image from before images were sized by what is written: the POSIX
+ * side of xbox_shrink_full_size_image above (see there). The data ranges
+ * come from SEEK_DATA/SEEK_HOLE; a filesystem without them reports the whole
+ * file as data, and a file whose blocks cover its size is a copy. */
+static void xbox_shrink_full_size_image(const char *image, int p)
+{
+    struct stat st;
+    unsigned long long size, allocated, last_end = 0, cut;
+    int known = 1, fd;
+
+    if (stat(image, &st) != 0 || !S_ISREG(st.st_mode))
+        return;
+    size = (unsigned long long)st.st_size;
+    if (size != xbox_partition_image_bytes(p))
+        return;
+    fd = open(image, O_RDWR);
+    if (fd < 0)
+        return;
+    allocated = (unsigned long long)st.st_blocks * 512ull;
+#if defined(SEEK_DATA) && defined(SEEK_HOLE)
+    {
+        off_t off = 0;
+        for (;;) {
+            off_t d = lseek(fd, off, SEEK_DATA), h;
+            if (d < 0) {
+                if (errno != ENXIO)          /* ENXIO: no data after off */
+                    known = 0;
+                break;
+            }
+            h = lseek(fd, d, SEEK_HOLE);
+            if (h < 0) { known = 0; break; }
+            last_end = (unsigned long long)h;
+            if ((unsigned long long)h >= size)
+                break;
+            off = h;
+        }
+    }
+#else
+    known = 0;
+#endif
+    if (!known || allocated >= size) {        /* fully allocated: keep it */
+        xbox_log(XBOX_LOG_INFO, XBOX_LOG_PATH,
+                 "Partition%d.img is full size and fully allocated: kept as it is"
+                 " (delete it by hand to reclaim the space)", p);
+        close(fd);
+        return;
+    }
+    cut = (last_end + 511) & ~511ull;
+    if (ftruncate(fd, (off_t)cut) == 0)
+        xbox_log(XBOX_LOG_INFO, XBOX_LOG_PATH,
+                 "Partition%d.img was full size (%llu MB, %llu MB of it on "
+                 "disk): %s, now %llu KB", p, size >> 20,
+                 (known ? allocated : size) >> 20,
+                 cut ? "cut after its data" : "emptied", cut >> 10);
+    close(fd);
+}
+
 void xbox_path_init(const char* game_dir, const char* save_dir)
 {
     if (game_dir) {
@@ -890,19 +1071,20 @@ void xbox_path_init(const char* game_dir, const char* save_dir)
                      path, strerror(errno));
         }
 
-        /* The other partition devices, sized to the table. ftruncate leaves
-         * a hole on the filesystems this runs on, so the 750 MB cache
-         * partitions cost nothing until something writes to them. An image
-         * that is already there keeps its contents; only the size is set. */
+        /* The other partition devices. Each image is only as long as what a
+         * title has written to it; the partition's size comes from the table
+         * and a read past the image's end returns zeros (kernel_file.c). They
+         * used to be ftruncated to the full size: a hole here, but ~5 GB
+         * written out by every copy of the folder (t7 --back crawled on
+         * them) and by any drive without sparse files. Images from then are
+         * cut back. (cdetv/xboxrecomp 702aea61, MIT; the Win32 side is
+         * theirs, this side follows it.) */
         for (int part = 1; part <= 5; part++) {
             snprintf(path, sizeof(path), "%s/Partition%d.img", s_save_dir, part);
+            xbox_shrink_full_size_image(path, part);
             fd = open(path, O_WRONLY | O_CREAT, 0644);
-            if (fd < 0)
-                continue;
-            if (ftruncate(fd, (off_t)(s_part_sectors[part] * 512ull)) != 0)
-                xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH, "%s: ftruncate: %s",
-                         path, strerror(errno));
-            close(fd);
+            if (fd >= 0)
+                close(fd);
         }
     }
 

@@ -18,9 +18,6 @@ LGPL-2.1-or-later — extracted from xemu
                           2019-2025 Matt Borgerson
     src/apu/apu_dsp.c     MCPX APU DSP (GP/EP)
                           (c) 2012 espes; 2019-2025 Matt Borgerson
-    src/apu/apu_vp.c      MCPX APU voice processor
-                          (c) 2012 espes; 2018-2019 Jannik Vogel;
-                          2019-2025 Matt Borgerson
     src/apu/apu_regs.h    (c) 2012 espes; 2018-2019 Jannik Vogel;
                           2019-2021 Matt Borgerson
     src/apu/apu_state.h   (c) 2012 espes; 2018-2019 Jannik Vogel;
@@ -42,10 +39,10 @@ LGPL-2.1-or-later — extracted from xemu
                           (c) 2012 espes; 2015 Jannik Vogel;
                           2018-2025 Matt Borgerson
 
-  src/apu/apu_state.h also holds the HRTF filter of xemu's
-  hw/xbox/mcpx/apu/vp/hrtf.h ((c) 2025 Matt Borgerson, the same licence), and
-  one piece that is NOT under this licence: the ADPCM decoder (see
-  "BSD-3-Clause" below).
+  src/apu/apu_state.h also holds one piece that is NOT under this licence:
+  the ADPCM decoder (see "BSD-3-Clause" below). The HRTF filter of xemu's
+  hw/xbox/mcpx/apu/vp/hrtf.h it used to hold went with the voice processor
+  (see "The voice processor" below).
 
   The upstream files say "version 2 of the License, or (at your option) any
   later version" of the GNU Lesser General Public License; that wording is
@@ -328,6 +325,12 @@ MIT - XDK signature and layout tables (xdk/), XboxXBERecomp and forks
     https://github.com/jcchikikomori/XboxXBERecomp (b8845ef): 4721, and the
       5849 names hk21x's table does not sign
     https://github.com/nczempin/XboxXBERecomp (6b93615): 4928
+    https://github.com/JoniNykanen/XboxXBERecomp (3f05c441, b65d71f4): 5558
+    https://github.com/abilliontokens/XboxXBERecomp (81c6b9ca): 5233
+    https://github.com/maxscipio/XboxXBERecomp (77f704f0): 5028 (layout
+      only)
+    https://github.com/4XPG/XboxXBERecomp (a4947799, 9a28bd1c by Daniel
+      Kong): 4242
 
   Each table, its source commit and whether it was checked on a title of
   its build: xdk/SOURCES.toml. Copyright (c) 2026 TGP482 and the fork
@@ -416,6 +419,121 @@ MIT - code adapted from other Xbox recompilation projects
       spacing rule in tools/symbols/map_names.py anchor_by_spacing (from
       tools/xdk_port/match.py _anchor).
 
+    https://github.com/AinslieSimons/XboxXBERecomp (42dff518), MIT,
+      (c) 2026 TGP482 and contributors: the RCPSS/RSQRTSS approximation
+      tables and functions in templates/runtime/recomp_types.h
+      (recomp_sse_rcp/recomp_sse_rsqrt), rewritten from C++ (from
+      runtime/cpu/sse_approx.h).
+
+    sp00nznet/xboxrecomp forks and branches (MIT, (c) 2026 sp00nz and the
+      contributors), sweep-lifter, 2026-12-08:
+      MarkPremier (serious-sam: 3f45f572, 6e9ab402, 9ddfaef5): C++ catch
+        continuations (tools/recomp/cxx_eh.py and its tests, the anchor
+        stack in src/kernel/xbox_memory_layout.c, the C++ throw dispatch
+        in bridge_RtlRaiseException) and recomp_fscale;
+      BearddOddity 13d515db, danillogical 484887b8 and 53647470, apexJCL
+        6139ac60: the device-window checks on rep movs/stos and the
+        vectorisable stos fill (tools/recomp/test_rep_movs_mmio.py,
+        test_lifter_rep_stos.py);
+      phobos665 ce2f1243 (MIT era): the cdecl capture point on a failed
+        indirect call;
+      andeecollard 3807f946: -fwrapv for generated code.
+    Upstream xboxrecomp commits ported in the same branch (MIT): WNBDEV
+    (#347, #348), NoRain211 (85d4f30d, #397), sp00nznet (b4271776),
+    vyanhursky (1ba591e8, 5e1d2ed6, d88cbeaf), Jawschamp (#345, #350); each
+    commit that took them names the source.
+
+    Forks of https://github.com/sp00nznet/xboxrecomp (MIT, (c) 2026 sp00nz
+      and the contributors of each fork), the 2026-12-08 sweep: the APU and
+      USB changes named in the comments of src/apu/apu_core.c,
+      src/apu/apu_voice.c (behaviour carried from the retired apu_vp.c,
+      written again there) and src/usb/ohci.c, and tests/apu_xgscnt,
+      tests/usb_ohci_bundle and tests/apu_vp's fe_methods_* to
+      out_of_range_*. From cdetv (144473ba6: XGSCNT), Bruce Smith
+      (a8849837ec00, 9ecfe9071821, d3fd7f8018a6, f01c309e5706), Nico-D-eu
+      (5110e8fef6d4, 44b580825b98), ElKev118 (08a2da5d5), DMFBMX2
+      (2b42acf00944), Eric Moffett (875a825c31c5, fcf1dbb22a1e,
+      f6bd4aaeefb8, 25af649c4; upstream #387), rtaranu (4ac621e0e5e2;
+      upstream #367), Alok K. Dhir (8c451f0cfa) and Mark P (46a36953a).
+      Those to the xemu-derived APU files are under those files' licence
+      here (LGPL-2.1-or-later, above); none of them is xemu code.
+    Forks of https://github.com/sp00nznet/xboxrecomp (MIT, the same
+      licence and lineage as this repository), taken in the 2026-12-08
+      kernel sweep; each change names its commit in a comment:
+      apexJCL/xboxrecomp 9247305e (src/platform/mmio_decode.h forms and
+      the no-base SIB length, tests/mmio_decode cases);
+      BeyondTomrrow/xboxrecomp 62057cf1 (POSIX CreateThread reserve);
+      sloppy-seconds/xboxrecomp 03f67b20 (per-thread alternate signal
+      stacks, the idea); Tiptup300/xboxrecomp-halo-2 40218a1c18 (NT
+      delete on close); cdetv/xboxrecomp 702aea61 (partition images
+      sized by what is written; tests/partition_images_posix follows its
+      tests/partition_images); ElKev118/xboxrecomp d68ca4a36
+      (NtSetTimerEx, NtCreateTimer's type).
+    https://github.com/rtaranu/xboxrecomp, a fork of
+      https://github.com/sp00nznet/xboxrecomp (MIT, (c) 2026 sp00nz and the
+      contributors), the one guest CPU of the 2026-12-08 kernel sweep
+      (branch onecpu): src/kernel/kernel_sched.c and kernel_sched.h and
+      tests/kernel_sched (49f88d03, as written); src/kernel/kernel_cpu.c,
+      tests/cpu_one and tests/kernel_thunk_reentry (847b2963 and 8cd1aa24,
+      adapted to this kernel); the interrupt vectors and levels (626d08bb)
+      and the poll-loop edges in tools/recomp/translator.py
+      (_poll_address, 8cd1aa24; the back-edge marking from the same fork).
+      Its 2fa8b6ec (the one CPU as the only model) was not taken.
+    https://github.com/CharlieSteal/XboxXBERecomp (39ee039c4b) and
+      https://github.com/paulohenriquesn/XboxXBERecomp (382c1fd82a), MIT,
+      (c) 2026 TGP482 and the fork authors: free space reported under
+      2 GiB (src/kernel/kernel_file.c xbox_fs_size_fill; the idea and the
+      cap, the code written here).
+    Forks of https://github.com/sp00nznet/xboxrecomp, MIT, the 2026-12-08
+      graphics sweep (ideas, the code written here, each credited where it
+      lands): hgeorgilas 300974fe8 (a masked oFog write; d3d8_vsh_glsl.c,
+      nv2a_vsh_cpu.c), BearddOddity 4596a0d4 / aba54ee4 and cdetv
+      81625eaa (the 0x0310 pattern marker and DMA_GET; nv2a_pb_exec.c
+      pattern_marker), cdetv f63524c6a (draw merging; nv2a_pb_exec.c
+      merge_end), rtaranu e2773485c (cpu polygon offset; zplane_setup),
+      vvyushmanov e8fba1538 (the reset NVPLL; src/nv2a/nv2a_core.c).
+    Forks of https://github.com/sp00nznet/xboxrecomp, MIT, the surfsync
+      branch (2026-12-09; ideas, the code written here): rtaranu 5830e9be5
+      (a depth buffer takes the pixels a title wrote under it as its depths;
+      nv2a_pb_vulkan.c and nvr_backend.c dt_*, nv2a_pb_exec.c zeta_seed),
+      rtaranu 957d9df15 (surfaces copied back when the title touches them;
+      here the depth write-back on demand and the hash check of nv2a_rt_own
+      instead of a page guard), maxiumpro ac7a552f3 (the W-buffer stored as
+      B / w - B / zmax with reversed tests so early-Z stays on; here
+      RECOMP_DEBUG=wbuf_earlyz, nv2a_backend_common.h nv2a_wbuf_e).
+    https://github.com/sp00nznet/xboxrecomp upstream (MIT, (c) 2026 sp00nz
+      and the contributors), the leftovers branch, 2026-12-09: Jaws #353
+      (fnstenv/fldenv/fxsave/fxrstor helpers in
+      templates/runtime/recomp_types.h and their lift); rtaranu #390 (the
+      disasm tail-probe and section-data caches) and #392 with its
+      follow-ups b7bb42b0, d57363ec, d367062c (tools/recomp/function_split.py,
+      --split-functions, docs/technical/function-splitting.md); phobos665
+      91544bd3 (an icall push that is both a save and an argument; the rule
+      rewritten here); Heromachine 76029039 (fpo_leaf keeps ebp from g_ebp).
+    scott-adamson1975's xboxrecomp branch (fork of sp00nznet/xboxrecomp,
+      MIT; fcd2bdc1, b99493a3, 778e22f2, 4b4af4c8, 324ad68c, 36d922fa):
+      src/input/wheel_pad.h, src/input/wheel_sdl.c, tests/input_wheel and
+      the wheel glue in src/input (racing wheels, pedals, force feedback).
+    https://github.com/hk21x/XboxXBERecomp (36d1beb5) and jbond2003's fork
+      (4770352a), MIT, (c) 2026 TGP482 and the fork authors: the idea of
+      hosting XAPI's SwitchToFiber and DeleteFiber on host coroutines
+      (tools/xdk/host_overrides.py and src/kernel/xapi_fiber.c are written
+      here).
+
+    https://github.com/abaire/nxdk_pgraph_tests (MIT), Erik Abair and
+      contributors: the Fog_coord_vec4 scene in
+      tools/hw_goldens/pgraph_scenes.py follows its FogVec4CoordTests and
+      fog_vec4_*.vsh; the texpersp_* and texwrap_CylinderWrapping scenes
+      follow its TexturePerspectiveEnableTests and TextureWrapModeTests,
+      their textures pbkitplusplus's texture_generator.cpp (MIT); the
+      twosided_* scenes follow its LightingTwoSidedTests and the
+      pointsize_SmallestPointSize_*, VSPointSize and InsideBeginEnd scenes
+      its PointSizeTests (passthrough_diffuse_from_point_size_mul_const.vsh
+      copied unchanged into tools/hw_goldens/pgraph_tests/shaders), the
+      method numbers of the back-side lighting from pbkitplusplus's
+      nxdk_ext.h (MIT); the frames are from nxdk_pgraph_tests_golden_results
+      (CC0). tests/hw_goldens/PROVENANCE.md has the rest.
+
 
 Reference material (no code taken)
 -----------------------------------
@@ -423,10 +541,36 @@ Reference material (no code taken)
   xemu, Cxbx-Reloaded and xboxdevwiki were used as references for hardware
   behaviour: register offsets, kernel export ordinals, structure layouts.
   Those are functional facts rather than expression, and no code was copied
-  for them.
+  for them. Likewise the x87 control word and MXCSR the console's kernel
+  gives a new thread, and what KeSaveFloatingPointState and
+  KeRestoreFloatingPointState do with them (src/kernel/kernel_hal.c,
+  src/kernel/xbox_memory_layout.c), taken from the retail kernel's
+  behaviour, and the control-word rules from Intel's SDM.
 
 
 Contributors to xboxrecomp itself are credited in CONTRIBUTORS.md.
+
+
+The voice processor — this project's own (replaced xemu's LGPL apu_vp.c)
+-------------------------------------------------------------------------
+
+  src/apu/apu_voice.c and src/apu/apu_voice.h are xboxrecomp's own files,
+  MIT like the rest. They replace src/apu/apu_vp.c (LGPL-2.1-or-later,
+  extracted from xemu), which was removed from this commit on (the history
+  before it still has it), together with xemu's HRTF filter in
+  src/apu/apu_state.h.
+
+  They were written clean-room from a specification in ANTBOX.md ("Voice
+  processor rewrite"). Its facts are the hardware measurements published
+  with xemu pull request #3105 (by Matt Borgerson): attenuation, envelope,
+  pitch, resampler and filter behaviour measured on a console. Facts about
+  hardware are not copyrightable; no code or comment of that pull request
+  was copied. The old apu_vp.c was used only as a compiled black box, to
+  compare its output with the new code's (tools/apu_vp_compare).
+
+  The voice processor still includes src/apu/apu_state.h, apu_regs.h and the
+  other LGPL headers above for the shared APU state, so the program it is in
+  keeps those files' obligations until they are replaced too.
 
 
 LGPL-3.0-or-later — texture upscaler shaders (third_party/upscale_shaders)
@@ -466,3 +610,15 @@ MIT — musl libc's maths (third_party/musl-math)
   lifted x87 transcendentals give the same bits on every host. What was
   changed is listed in third_party/musl-math/src/libm.h. Licence text:
   third_party/musl-math/COPYRIGHT.
+
+
+MIT — librw (behaviour reference for the RenderWare catalogue)
+--------------------------------------------------------------
+
+  librw (https://github.com/aap/librw), Copyright (c) 2017 aap; MIT. The
+  RenderWare catalogue (rw/, tools/rw) uses it only as a reference for how
+  RenderWare behaves: the rwLIBRARYCURRENTVERSION encoding (3.M.R.BB as
+  0x3MRBB) and the stream chunk-header version check the version scan
+  relies on. No librw code is copied. The catalogue's tables hold function
+  names, masked hashes and lengths only, no library bytes; RenderWare
+  itself is Criterion's, and none of it is included.

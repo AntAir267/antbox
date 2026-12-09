@@ -160,7 +160,7 @@ def test_anchor_chains_and_never_reuses():
 def test_check_entry():
     # Matched pair: MAP's entry resolves to the XBE header's entry.
     assert check_entry(0x11100, {"entry_point": "0x00011100"}) is True
-    # Mismatched build -- the Xyanide case, which otherwise yields 20k wrong names.
+    # Mismatched build -- a MAP from an earlier link, which otherwise yields 20k wrong names.
     assert check_entry(0x21CDA2, {"entry_point": "0x00280724"}) is False
     # A MAP with no entry point line can't be checked, but isn't fatal.
     assert check_entry(None, {"entry_point": "0x00011100"}) is True

@@ -198,6 +198,34 @@ def test_icall_save_still_covers_a_plain_arg_run():
     assert save_idx < first_arg, "\n".join(out)
 
 
+def test_icall_save_keeps_a_save_of_a_register_also_passed_twice():
+    # Burnout 2's sub_000EC240 (phobos665 91544bd3): esi saved once, passed
+    # as an argument twice more, popped in each of two epilogues -- three
+    # pushes against two pops. The count rule read all three as arguments and
+    # put the capture above the save; the ICALL's own esi argument must be
+    # inside the window and the prologue save outside it.
+    lines = [
+        "    PUSH32(esp, esi);",
+        "    esi = ecx;",
+        "    PUSH32(esp, esi);",
+        "    eax = MEM32(esi);",
+        "    PUSH32(esp, esi);",
+        "    PUSH32(esp, 0x000EC260u); RECOMP_ICALL_SAFE(MEM32(eax + 8), _icall_esp); /* indirect call */",
+        "    POP32(esp, esi);",
+        "    return;",
+        "loc_000EC270: ;",
+        "    POP32(esp, esi);",
+        "    return;",
+    ]
+    out = _fixup_icall_esp_save(lines)
+    save_idx = next(i for i, l in enumerate(out) if "_icall_esp = esp" in l)
+    pushes = [i for i, l in enumerate(out) if l.strip() == "PUSH32(esp, esi);"]
+    assert save_idx > pushes[0], (
+        "the prologue save of esi must stay outside the rewind window:\n" + "\n".join(out))
+    assert save_idx < pushes[1], (
+        "the ICALL's esi arguments must be inside the rewind window:\n" + "\n".join(out))
+
+
 def _run():
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for fn in fns:

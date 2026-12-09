@@ -123,6 +123,31 @@ extern "C" {
     X(INPUT_FIRST_PAD,   CONFIG, "RECOMP_INPUT_FIRST_PAD",   NULL, "the first controller's player: player1 (default; the keyboard adds to it) or player2 (the keyboard is player 1 alone, controllers from player 2: keyboard split screen)") \
     X(INPUT_FACE_LAYOUT, CONFIG, "RECOMP_INPUT_FACE_LAYOUT", NULL, "the host pad's face buttons: xbox (default), nintendo (A and B, X and Y change places: a pad printed the Nintendo way)") \
     X(INPUT_GLYPHS,      CONFIG, "RECOMP_INPUT_GLYPHS",      NULL, "the button prompts the title draws: auto (default: those of the pad last used; a diamond-of-dots positional set for a pad nothing is known about, the title's own with no pad), xbox (the title's own, nothing replaced), xbox_modern (LB RB LT RT), playstation, playstation5 (DualSense: uncoloured symbols), nintendo, steam (the Steam Deck and Valve's controllers), positional (any pad: a diamond of four dots, the one to press filled), keyboard (key caps; auto picks it while the keyboard was the last device used)") \
+    X(INPUT_WHEEL_STEER, CONFIG, "RECOMP_WHEEL_STEER",       NULL, "racing wheel, steering axis: VID:PID:AXIS of a joystick (hex ids, SDL axis index; e.g. 044F:B696:0). Setting any of the three RECOMP_WHEEL_ axes turns the wheel on (the SDL host)") \
+    X(INPUT_WHEEL_THROTTLE, CONFIG, "RECOMP_WHEEL_THROTTLE", NULL, "racing wheel, throttle pedal axis, VID:PID:AXIS (a trailing ! for a pedal that reads high at rest); may be another device than the steering") \
+    X(INPUT_WHEEL_BRAKE, CONFIG, "RECOMP_WHEEL_BRAKE",       NULL, "racing wheel, brake pedal axis, VID:PID:AXIS (a trailing ! for a pedal that reads high at rest)") \
+    X(INPUT_WHEEL_RANGE, CONFIG, "RECOMP_WHEEL_RANGE",       NULL, "racing wheel: degrees the base turns lock to lock (default 900)") \
+    X(INPUT_WHEEL_LOCK,  CONFIG, "RECOMP_WHEEL_LOCK",        NULL, "racing wheel: degrees lock to lock the game gets, up to the range (default 540): a smaller lock reaches full steering sooner") \
+    X(INPUT_WHEEL_DEADZONE, CONFIG, "RECOMP_WHEEL_DEADZONE", NULL, "racing wheel: pedal deadzone, percent of travel (default 4)") \
+    X(INPUT_WHEEL_XID,   CONFIG, "RECOMP_WHEEL_XID",         NULL, "1: controller 1 tells the title it is a racing wheel (XID subtype 0x10, the XDK's wheel subtype, in the controller's descriptor and in XInputGetCapabilities' SubType), so a title with its own wheel handling uses it. Only while RECOMP_WHEEL_STEER is set; default off: a gamepad, as before") \
+    X(INPUT_WHEEL_LOG,   CONFIG, "RECOMP_WHEEL_LOG",         NULL, "1: print the wheel devices opened and, once a second while a control moves, the raw axes (to find the axis indexes)") \
+    X(INPUT_WHEEL_FFB_SPRING, CONFIG, "RECOMP_WHEEL_FFB_SPRING", NULL, "racing wheel force feedback: a centring spring the base runs itself. The value is the force at the software lock's edge (RECOMP_WHEEL_LOCK) as a percent of the base's maximum, 0 (default) off, never above 50; beyond the edge the force holds, it does not grow. Faded in over 1.5 s, and off at once while the overlay is open, the window is not in front or the game ends. Needs RECOMP_WHEEL_STEER") \
+    X(INPUT_WHEEL_STEER_DEAD, CONFIG, "RECOMP_WHEEL_STEER_DEAD", NULL, "racing wheel steering deadzone, percent of the stick's travel after the lock (default 0): the wheel inside it reads centred. A base that rests a little off centre (a T818 reads about 4% here at a 360 degree lock) needs a few percent when RECOMP_WHEEL_STEER_SKIP is used") \
+    X(INPUT_WHEEL_STEER_SKIP, CONFIG, "RECOMP_WHEEL_STEER_SKIP", NULL, "racing wheel steering: the percent of the stick's travel around its centre that the game ignores (default 0, off); the wheel jumps over it so the first degrees already steer. A 20 degree dead spot at a 360 degree lock is about 11") \
+    X(INPUT_WHEEL_FFB_SPEED, CONFIG, "RECOMP_WHEEL_FFB_SPEED", NULL, "racing wheel spring (needs RECOMP_WHEEL_FFB_SPRING and a host that feeds the car): the speed in m/s at which the spring has its whole strength; slower, it is weaker, down to RECOMP_WHEEL_FFB_REST of it at a standstill. 0 (default) off: the strength does not follow the speed. 40 m/s is about 145 km/h") \
+    X(INPUT_WHEEL_FFB_REST, CONFIG, "RECOMP_WHEEL_FFB_REST", NULL, "racing wheel spring: the percent of its strength left at a standstill when RECOMP_WHEEL_FFB_SPEED is set (default 30)") \
+    X(INPUT_WHEEL_FFB_RACE_ONLY, CONFIG, "RECOMP_WHEEL_FFB_RACE_ONLY", NULL, "1: the racing wheel spring is off outside a race (menus, pauses, results), faded out and back in. Needs RECOMP_WHEEL_FFB_SPRING and a host that feeds the car. Default off: the spring is the same everywhere") \
+    X(INPUT_WHEEL_RUMBLE, CONFIG, "RECOMP_WHEEL_RUMBLE", NULL, "racing wheel: the title's rumble (boost, crashes, bumps) as a 25 Hz vibration on the wheel, this percent of the base's force at the title's full rumble (needs RECOMP_WHEEL_FFB_SPRING; default 0, off)") \
+    X(INPUT_WHEEL_ENGINE, CONFIG, "RECOMP_WHEEL_ENGINE", NULL, "racing wheel: a light engine vibration while racing, a little at a standstill and more with speed, this percent of the base's force at most (needs RECOMP_WHEEL_FFB_SPRING; default 0, off)") \
+    X(INPUT_WHEEL_KICK, CONFIG, "RECOMP_WHEEL_KICK", NULL, "racing wheel: when the car is hit, a weight on the wheel toward the side it is hit from (a constant force for about half a second), this percent of the base's force at the hardest hit (needs RECOMP_WHEEL_FFB_SPRING and a host that reports hits; default 0, off)") \
+    X(INPUT_WHEEL_KICK_FLIP, CONFIG, "RECOMP_WHEEL_KICK_FLIP", NULL, "1: the hit's weight the other way round, if it comes out on the wrong side") \
+    X(INPUT_WHEEL_BTN_ACCEPT, CONFIG, "RECOMP_WHEEL_BTN_ACCEPT", NULL, "racing wheel, accept button, VID:PID:N (N: the joystick's button index, from 0): the game's A (confirms in menus; boost in a race; impact time in a crash)") \
+    X(INPUT_WHEEL_BTN_BACK, CONFIG, "RECOMP_WHEEL_BTN_BACK", NULL, "racing wheel, back button, VID:PID:N: the game's B (back in menus; the crashbreaker)") \
+    X(INPUT_WHEEL_BTN_PAUSE, CONFIG, "RECOMP_WHEEL_BTN_PAUSE", NULL, "racing wheel, pause button, VID:PID:N: the game's Start") \
+    X(INPUT_WHEEL_BTN_LOOKBACK, CONFIG, "RECOMP_WHEEL_BTN_LOOKBACK", NULL, "racing wheel, look back button, VID:PID:N: the game's X") \
+    X(INPUT_WHEEL_BTN_VIEW, CONFIG, "RECOMP_WHEEL_BTN_VIEW", NULL, "racing wheel, change view button, VID:PID:N: the game's Y") \
+    X(INPUT_WHEEL_BTN_RECENTRE, CONFIG, "RECOMP_WHEEL_BTN_RECENTRE", NULL, "racing wheel, recentre button, VID:PID:N: the game's right stick pressed in (R3; the VR mode recentres the headset's view with it, and holding it stores the seat)") \
+    X(INPUT_WHEEL_HAT, CONFIG, "RECOMP_WHEEL_HAT", NULL, "racing wheel, hat switch, VID:PID:N (N: the hat index, usually 0): the D-pad, and the left stick (a crash's aftertouch is steered with it; left and right only while the wheel is within about a quarter of full lock)") \
     X(INPUT_RUMBLE_GAIN, CONFIG, "RECOMP_INPUT_RUMBLE_GAIN", NULL, "rumble strength, 0..3: host motor = (speed / peak) ^ (1 / strength), every backend alike; 1.0 (default): the title's speeds as the console played them, 0: off, above 1: the low speeds lifted (full stays full). Under speed 800 a motor is off, and on again from 1200; a falling level lets go over about 90 ms") \
     X(INPUT_RUMBLE_PEAK, CONFIG, "RECOMP_INPUT_RUMBLE_PEAK", NULL, "the title's own full motor speed, 1..65535 (default 65535): the speed that is full on the host motor, for a title whose strongest rumble stays under 65535") \
     X(PAD_DEADZONE,      CONFIG, "RECOMP_PAD_DEADZONE",      NULL, "stick deadzone, 0..32767 (default 0)") \
@@ -284,7 +309,6 @@ extern "C" {
     X(HEAP_SPLIT,        DEBUG, "heap_split",      "RECOMP_HEAP_SPLIT",        "=1: split a reused heap block with 64 KB or more to spare (off: Wreckless DSOUND)") \
     X(PHYS_RAM_ALIAS,    DEBUG, "phys_ram_alias",  "RECOMP_PHYS_RAM_ALIAS",    "=0: MmGetPhysicalAddress gives heap pages their own numbers, as the window's") \
     X(APU_SSL_ADVANCE,   DEBUG, "apu_ssl_advance", "RECOMP_APU_SSL_ADVANCE",   "=1: a stream voice passes through an empty segment list (DirectSound 5849's expectation; off by default)") \
-    X(APU_RESAMPLE_WHOLE, DEBUG, "apu_resample_whole", NULL,                  "=1: the voice interpolator plays a whole source position as soon as it has it, so a voice holds no fetched sample back and a one-shot's last sample is heard (off by default: unproven)") \
     X(PB_RC,             DEBUG, "pb_rc",           "RECOMP_PB_RC",             "=0: no register combiners (MODULATE)") \
     X(PB_FAST,           DEBUG, "pb_fast",         "RECOMP_PB_FAST",           "=0: CPU raster without fast paths") \
     X(PB_FAST_AB,        DEBUG, "pb_fast_ab",      "RECOMP_PB_FAST_AB",        "compare fast and slow raster per batch") \
@@ -304,9 +328,12 @@ extern "C" {
     X(VTX_RECORD_AT,     DEBUG, "vtx_record_at",   NULL,                       "=s: vtx_record starts s seconds after the first draw (default 60)") \
     X(VTX_RECORD_N,      DEBUG, "vtx_record_n",    NULL,                       "=n: vtx_record writes n draws (default 3000)") \
     X(PB_BLOCK,          DEBUG, "pb_block",        NULL,                       "=0: the walker hands the executor ARRAY_ELEMENT16 and INLINE_ARRAY runs a word at a time, as before BO-282 (A/B)") \
+    X(DRAW_MERGE,        DEBUG, "draw_merge",      NULL,                       "=0: consecutive same-state indexed batches of a list primitive are drawn one by one, as before (nv2a_pb_exec.c merge_end; A/B)") \
+    X(WBUF_EARLYZ,       DEBUG, "wbuf_earlyz",     NULL,                       "=1: Vulkan and native W-buffer depth stored as B/w - B/clip_max with reversed tests, no per-pixel depth write, so early-Z stays on (nv2a_backend_common.h nv2a_wbuf_e; off by default, A/B)") \
     X(PB_FF_PROG,        DEBUG, "pb_ff_prog",      NULL,                       "=0: fixed-function batches from vertex arrays drawn as screen space, as before (no composite transform; A/B)") \
     X(PB_FF_SKIN,        DEBUG, "pb_ff_skin",      NULL,                       "=0: fixed-function batches under SET_SKIN_MODE drawn unskinned, as before (MODELVIEW0 only, the composite on v0; A/B)") \
     X(PB_FF_LIGHT,       DEBUG, "pb_ff_light",     NULL,                       "=0: fixed-function batches under SET_LIGHTING_ENABLE drawn unlit, as before (the vertex colours passed through; A/B)") \
+    X(PB_GPU_REWRITE,    DEBUG, "pb_gpu_rewrite",  NULL,                       "=0: CYLWRAP and flat-shaded quad batches go to the GPU renderers as they are, as before (no per-triangle coordinate shift; flat quads split on the provoking diagonal; A/B)") \
     X(PB_IMM,            DEBUG, "pb_imm",          NULL,                       "=0: immediate-mode vertex methods (SET_VERTEX3F/4F, SET_VERTEX_DATA*) go a word at a time through the executor's whole method dispatch, as before BO-282.12 (A/B)") \
     X(PB_CONST,          DEBUG, "pb_const",        NULL,                       "=0: SET_TRANSFORM_CONSTANT runs (0x0B80..0x0BFC) go a word at a time through the executor's whole method dispatch, as before (A/B)") \
     X(PB_RECORD,         DEBUG, "pb_record",       NULL,                       "=path: the pushbuffer walks (start, end and the words each read) from pb_record_at on, pb_record_n of them, for tests/nv2a_pb_walk (BO-282)") \
@@ -323,6 +350,7 @@ extern "C" {
     X(DSP_ACK,           DEBUG, "dsp_ack",         "RECOMP_DSP_ACK",           "=va,...: zero these words (no APU)") \
     X(APU_DSP_ACK,       DEBUG, "apu_dsp_ack",     "RECOMP_APU_DSP_ACK",       "=auto|va,...: APU DSP acks the GP doorbell (from GPSADDR) or these words") \
     X(APU_SOLO,          DEBUG, "apu_solo",        "RECOMP_APU_SOLO",          "=voice: mix only this APU voice") \
+    X(APU_XGSCNT_WALL,   DEBUG, "apu_xgscnt_wall", NULL,                       "XGSCNT reads the old 10 MHz clock (ns / 100) instead of the 48 kHz sample count (A/B)") \
     X(APU_VOICE_DUMP,    DEBUG, "apu_voice_dump",  "RECOMP_APU_VOICE_DUMP",    "=voice|all: raw samples of one APU voice (all: every voice) to a file") \
     X(APU_VOICE_DUMP_FILE, DEBUG, "apu_voice_dump_file", "RECOMP_APU_VOICE_DUMP_FILE", "=path: apu_voice_dump output, default voice_dump.raw") \
     X(APU_MIXDOWN_ALL,   DEBUG, "apu_mixdown_all", "RECOMP_APU_MIXDOWN_ALL",   "=0: mix only two bins") \
@@ -330,6 +358,9 @@ extern "C" {
     X(MEMSCAN,           DEBUG, "memscan",         NULL,                       "=file: a guest memory value scanner run by the lines appended to that file (find <type> [value], next <op> [value], list, count, range, dump <path>); answers in <file>.out and on stderr, [MEMSCAN] (memscan.h; tools/memscan_diff.py for dumps)") \
     X(WORKERS,           DEBUG, "workers",         "RECOMP_WORKERS",           "=inline: run worker threads inline") \
     X(GUEST_CPUS,        DEBUG, "guest_cpus",      "RECOMP_GUEST_CPUS",        "=all: the title's threads on every host core; =<n>: that core; =token: one at a time by a token (macOS, Linux, Android; on Windows one pinned core) (default: one core, as on the console; docs/runtime/guest-cpus.md)") \
+    X(CPU,               DEBUG, "cpu",             "RECOMP_CPU",               "=one: guest threads take turns on one guest CPU by the console's priorities and 20 ms quantum, interrupt routines and DPCs on its holder (kernel_cpu.c, rtaranu; opt-in, A/B; default: the pin, the one-CPU gate and irq safe points; docs/runtime/guest-cpus.md)") \
+    X(CPU_SETTLE_MS,     DEBUG, "cpu_settle_ms",   "RECOMP_CPU_SETTLE_MS",     "=ms: with cpu=one, how long a signaller waits for the threads it woke to come back from their host waits (default 2)") \
+    X(CPU_DUMP,          DEBUG, "cpu_dump",        "RECOMP_CPU_DUMP",          "=1: with cpu=one, every guest thread as the scheduler has it, each [CPU] report and every 5 s") \
     X(GUEST_PRIORITY,    DEBUG, "guest_priority",  NULL,                       "=0: KeSetBasePriorityThread leaves host thread priorities alone (A/B; default 1: the title's priorities reach its host threads)") \
     X(HOST_PRIORITY,     DEBUG, "host_priority",   NULL,                       "Windows: the process's priority class while the title's threads are pinned to one core: above (default), high, normal, or keep (as started); never lowered") \
     X(CS_MODE,           DEBUG, "cs_mode",         "RECOMP_CS_MODE",           "=single: one lock for every guest lock") \
@@ -393,6 +424,7 @@ extern "C" {
     X(FB_VA,             DEBUG, "fb_va",           "RECOMP_FB_VA",             "=va: framebuffer window shows that address") \
     X(USB,               DEBUG, "ohci",            "RECOMP_USB",               "emulated OHCI/XID USB (unused path)") \
     X(USB_PORT,          DEBUG, "usb_port",        "RECOMP_USB_PORT",          "=n: USB pad port") \
+    X(USB_LIVE_PLUG,     DEBUG, "usb_live_plug",   NULL,                       "=0: no emulated pad plugged in live when a host controller is connected (default on unless RECOMP_USB_PADS, a pad script or lockstep)") \
     X(USB_HC,            DEBUG, "usb_hc",          "RECOMP_USB_HC",            "=1: pad on the second controller") \
     X(USB_NDP,           DEBUG, "usb_ndp",         "RECOMP_USB_NDP",           "=n: root-hub ports, 1..4") \
     X(PAD_PRESS,         DEBUG, "pad_press",       "RECOMP_PAD_PRESS",         "=mask: pulse these buttons (USB pad)") \
@@ -509,6 +541,7 @@ extern "C" {
     X(PACING_TRACE,      TRACE, "pacing",          NULL,                       "[PACING] flip intervals, vblank gaps, CPU and spin-wait sites every 600 flips; =all also every flip") \
     X(TIMER_SPIN,        DEBUG, "timer_spin_us",   NULL,                       "=us: the timer thread spins this long before each vblank edge instead of sleeping to it (default 600 on Linux, 0 elsewhere; 0: sleep, as before)") \
     X(VBLANK_CLOCK,      DEBUG, "vblank_clock",    NULL,                       "=ms: the old millisecond vblank schedule and timer loop (A/B)") \
+    X(PTIMER_ALARM,      DEBUG, "ptimer_alarm",    NULL,                       "=0: no NV2A PTIMER (TIME not counting, no alarm interrupt, so no D3D timer callback), as before (A/B)") \
     X(MISSING,           TRACE, "missing",         NULL,                       "missing game files, one line each and an exit summary; default on, =0 off, =all also absent directories, other trees, probes, every FAILED repeat and NtOpenFile/IoCreateFile successes") \
     X(MISSING_LIST,      DEBUG, "missing_list",    NULL,                       "=path: the unique missing files with their attempt counts, written once by the first summary") \
     X(IRQ_SAFE_POINTS,   DEBUG, "irq_safe_points", NULL,                       "=0: device interrupts run beside the one-CPU gate holder after a hold-off, as before (default: posted, run by the holder at its next kernel call, spin-wait yield or gate release)") \

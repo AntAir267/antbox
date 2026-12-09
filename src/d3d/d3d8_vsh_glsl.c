@@ -147,6 +147,12 @@ static void emit_dest_assign(StrBuf *sb, const NV2AVshDstOperand *dst, const cha
             sb_append(sb, " = %s", val);
             emit_write_mask(sb, dst->out_mask);
             sb_append(sb, ";\n");
+            /* Any masked write to oFog puts the result's x in oFog.x,
+             * which the fog unit reads: "mov oFog.yzw, c.yzw" fogs by
+             * c.y [verified: hw_goldens Fog_coord_vec4; xemu
+             * glsl/vsh-prog.c fog_mask_str]. */
+            if (dst->output_reg == NV2A_VSH_OUT_FOG && !(dst->out_mask & 8))
+                sb_append(sb, "        oFog.x = %s.x;\n", val);
         }
     }
 }
@@ -254,18 +260,19 @@ static int emit_ilu_op(StrBuf *sb, const NV2AVshInstruction *inst)
  *  - MIN, MAX, SLT and SGE order floats as sign-magnitude integers (-0 < +0,
  *    a positive NaN above +inf), integer ops on the bits;
  *  - denormals flush to zero of their sign: the device's DenormFlushToZero
- *    (D3D8_GLSL_DENORM_FTZ), where it has it.
- * Two rules only exotic inputs reach are left to D3D8_GLSL_VSH_EXACT
- * (RECOMP_DEBUG=vsh_exact, k_alu_exact: every MAC op one component at a
- * time, as nv2a_vsh_alu.h): a finite result too big for a float saturates
- * to +-FLT_MAX (so FLT_MAX * 2 - FLT_MAX is +0, not inf), and arithmetic
- * makes its NaNs 0x7FFFFFFF (the GPU's own: RADV's inf - inf is 0xFFC00000,
- * which MIN and MAX would order below -inf). Even as a check and a branch
- * per op that no lane takes, they cost 1.5 to 2 times the instructions per
- * vertex of the forms here and twice the compile time on RADV, for the 30 of
- * the 1309 records that need them (nv2a_backend_smoke vshhw). Only one of
- * the two sets is in the text: glslang keeps a function that a dead branch
- * calls, and the driver inlines it before it drops it.
+ *    (D3D8_GLSL_DENORM_FTZ), where it has it;
+ *  - arithmetic makes its NaNs 0x7FFFFFFF (the GPU's own differ: RADV's
+ *    inf - inf is 0xFFC00000, which MIN, MAX, SLT and SGE would order
+ *    below -inf where the hardware's is above +inf and equal to itself), and
+ *    a finite result too big for a float saturates to +-FLT_MAX (so
+ *    FLT_MAX * 2 - FLT_MAX is +0, not inf): one test a MAC op of whether a
+ *    lane came out inf or NaN, and only then the fix-up (nv_fixu), in a
+ *    branch an ordinary vertex skips. A dot product's products are not
+ *    saturated one by one before the sum (k_alu_exact's are).
+ * D3D8_GLSL_VSH_EXACT (RECOMP_DEBUG=vsh_exact, k_alu_exact) runs every MAC
+ * op one component at a time, as nv2a_vsh_alu.h, for comparison. Only one
+ * of the two sets is in the text: glslang keeps a function that a dead
+ * branch calls, and the driver inlines it before it drops it.
  *
  * The ILU ops (once per instruction, scalar) are always exact, but for the
  * hardware's own approximations of 2^x, log2 and 1/sqrt, as the CPU's.
@@ -273,9 +280,14 @@ static int emit_ilu_op(StrBuf *sb, const NV2AVshInstruction *inst)
  * Measured on RADV (Radeon 890M) with nv2a_backend_smoke vshcost, for the
  * fixed-function transform / with reflection texgen / a skinned, lit
  * title-shaped program: ACO instructions per vertex 179 / 335 / 236 before
- * these rules, 191 / 388 / 235 with them, 772 / 2122 / 1243 with vsh_exact;
- * compile (glslang and the driver) 6.0 / 7.2 / 6.5 ms before, 8.4 / 9.5 /
- * 9.0 ms with them, 18 / 59 / 32 ms with vsh_exact. */
+ * these rules, 191 / 388 / 235 with them but the NaN and FLT_MAX ones,
+ * 772 / 2122 / 1243 with vsh_exact. With the NaN and FLT_MAX test (branch
+ * vshmath; RADV_DEBUG=shaders counts, s_delay_alu and s_nop left out):
+ * 174 / 356 / 212 -> 227 / 525 / 259 instructions an ordinary vertex runs
+ * (+30% / +47% / +22%: an AND, a compare and the skipped branch an op),
+ * 189 / 370 / 241 -> 381 / 1074 / 524 in all; compile (glslang and the
+ * driver, MESA_SHADER_CACHE_DISABLE) about 9 / 13 / 10 ms -> 13 / 26 /
+ * 16 ms. */
 static const char k_alu_head[] =
     "#define NV_FMAX uintBitsToFloat(0x7F7FFFFFu)\n"
     "#define NV_INF uintBitsToFloat(0x7F800000u)\n"
@@ -290,34 +302,73 @@ static const char k_alu_head[] =
     "float nv_neg1(float x) { return uintBitsToFloat(floatBitsToUint(x) ^ 0x80000000u); }\n";
 
 static const char k_alu_fast[] =
-    "vec4 nv_mul(vec4 a, vec4 b) {\n"
+    /* Arithmetic's NaN to 0x7FFFFFFF, and a result infinite from operands
+     * that are not (|a|, |b| below inf) to +-FLT_MAX, on the bits; branch-free,
+     * for the rare path below */
+    "uvec4 nv_fixu(uvec4 u, uvec4 a, uvec4 b) {\n"
+    "    uvec4 m = u & 0x7FFFFFFFu;\n"
+    "    bvec4 fin = lessThan(max(a & 0x7FFFFFFFu, b & 0x7FFFFFFFu), uvec4(0x7F800000u));\n"
+    "    u -= uvec4(equal(m, uvec4(0x7F800000u))) & uvec4(fin);\n"
+    "    return mix(u, uvec4(0x7FFFFFFFu), greaterThan(m, uvec4(0x7F800000u)));\n"
+    "}\n"
+    "vec4 nv_fix(vec4 r, vec4 a, vec4 b) {\n"
+    "    return uintBitsToFloat(nv_fixu(floatBitsToUint(r), floatBitsToUint(a), floatBitsToUint(b)));\n"
+    "}\n"
+    /* the same for one float, m_in the largest operand magnitude */
+    "float nv_fix1(float r, uint m_in) {\n"
+    "    uint u = floatBitsToUint(r), m = u & 0x7FFFFFFFu;\n"
+    "    if (m == 0x7F800000u && m_in < 0x7F800000u) u -= 1u;\n"
+    "    return uintBitsToFloat(m > 0x7F800000u ? 0x7FFFFFFFu : u);\n"
+    "}\n"
+    /* Whether a lane of r is inf or NaN: the one test an ordinary vertex
+     * pays an op (an AND and a compare a lane, and a branch no lane takes) */
+    "bool nv_odd(vec4 r) {\n"
+    "    return any(greaterThanEqual(floatBitsToUint(r) & 0x7FFFFFFFu, uvec4(0x7F800000u)));\n"
+    "}\n"
+    /* zero times anything is +0 */
+    "vec4 nv_mulz(vec4 a, vec4 b) {\n"
     "    precise vec4 r = a * b;\n"
     "    bvec4 za = equal(a, vec4(0.0)), zb = equal(b, vec4(0.0));\n"
     "    return mix(r, vec4(0.0), bvec4(za.x || zb.x, za.y || zb.y, za.z || zb.z, za.w || zb.w));\n"
     "}\n"
+    "vec4 nv_mul(vec4 a, vec4 b) {\n"
+    "    vec4 r = nv_mulz(a, b);\n"
+    "    if (nv_odd(r)) r = nv_fix(r, a, b);\n"
+    "    return r;\n"
+    "}\n"
     "vec4 nv_add(vec4 a, vec4 b) {\n"
     "    precise vec4 r = (a + b) + 0.0;\n"
+    "    if (nv_odd(r)) r = nv_fix(r, a, b);\n"
     "    return r;\n"
     "}\n"
+    /* the product saturated before the add: FLT_MAX * 2 - FLT_MAX is +0 */
     "vec4 nv_mad(vec4 a, vec4 b, vec4 c) {\n"
-    "    precise vec4 r = (nv_mul(a, b) + c) + 0.0;\n"
+    "    vec4 p = nv_mulz(a, b);\n"
+    "    precise vec4 r = (p + c) + 0.0;\n"
+    "    if (nv_odd(r)) {\n"
+    "        p = nv_fix(p, a, b);\n"
+    "        precise vec4 q = (p + c) + 0.0;\n"
+    "        r = nv_fix(q, p, c);\n"
+    "    }\n"
     "    return r;\n"
     "}\n"
-    "float nv_dp3(vec4 a, vec4 b) {\n"
-    "    vec4 p = nv_mul(a, b);\n"
-    "    precise float r = p.x + p.y + p.z + 0.0;\n"
+    /* the dot products: their sum as nv_add's when it came out inf or NaN,
+     * m_in the largest operand of the lanes read. Each product's own
+     * overflow is not saturated before the sum (FLT_MAX * 2 + -FLT_MAX gives
+     * FLT_MAX, hardware +0; no game value comes near) */
+    "float nv_dot(vec4 a, vec4 b, int n) {\n"
+    "    vec4 p = nv_mulz(a, b);\n"
+    "    precise float r = p.x + p.y + p.z + (n == 3 ? 0.0 : n == 4 ? p.w : b.w) + 0.0;\n"
+    "    if ((floatBitsToUint(r) & 0x7FFFFFFFu) >= 0x7F800000u) {\n"
+    "        uvec4 m = max(floatBitsToUint(a) & 0x7FFFFFFFu, floatBitsToUint(b) & 0x7FFFFFFFu);\n"
+    "        if (n == 5) m.w = floatBitsToUint(b.w) & 0x7FFFFFFFu;\n"
+    "        r = nv_fix1(r, max(max(m.x, m.y), max(m.z, n == 3 ? 0u : m.w)));\n"
+    "    }\n"
     "    return r;\n"
     "}\n"
-    "float nv_dph(vec4 a, vec4 b) {\n"
-    "    vec4 p = nv_mul(a, b);\n"
-    "    precise float r = p.x + p.y + p.z + b.w + 0.0;\n"
-    "    return r;\n"
-    "}\n"
-    "float nv_dp4(vec4 a, vec4 b) {\n"
-    "    vec4 p = nv_mul(a, b);\n"
-    "    precise float r = p.x + p.y + p.z + p.w + 0.0;\n"
-    "    return r;\n"
-    "}\n";
+    "float nv_dp3(vec4 a, vec4 b) { return nv_dot(a, b, 3); }\n"
+    "float nv_dph(vec4 a, vec4 b) { return nv_dot(a, b, 5); }\n"
+    "float nv_dp4(vec4 a, vec4 b) { return nv_dot(a, b, 4); }\n";
 
 static const char k_alu_exact[] =
     /* nv2a_vsh_mul: flushed inputs; zero times anything +0; NaN 0x7FFFFFFF;
@@ -364,11 +415,12 @@ static const char k_alu_tail[] =
     "vec4 nv_max(vec4 a, vec4 b) { return mix(b, a, lessThan(nv_key4(b), nv_key4(a))); }\n"
     "vec4 nv_slt(vec4 a, vec4 b) { return vec4(lessThan(nv_key4(a), nv_key4(b))); }\n"
     "vec4 nv_sge(vec4 a, vec4 b) { return vec4(greaterThanEqual(nv_key4(a), nv_key4(b))); }\n"
-    /* nv2a_vsh_arl: floor(x + 0.001); NaN, inf and anything too big to be
-     * an index address outside the constants, which reads 0 [verified:
-     * FLT_MAX, inf, NaN] */
+    /* nv2a_vsh_arl: floor(x) of x flushed, no bias (xemu #2362; -denormal
+     * gives c[0] [verified]); NaN, inf and anything too big to be an index
+     * address outside the constants, which reads 0 [verified: FLT_MAX, inf,
+     * NaN] */
     "int nv_arl(float x) {\n"
-    "    precise float f = floor(x + 0.001);\n"
+    "    float f = floor(nv_ftz(x));\n"
     "    return f >= -4096.0 && f <= 4096.0 ? int(f) : 0x40000000;\n"
     "}\n"
     "vec4 nv_c(int i) { return uint(i) < %du ? c[i] : vec4(0.0); }\n"
@@ -433,8 +485,12 @@ static const char k_alu_tail[] =
     "    if (!isnan(nh) && (floatBitsToUint(nh) & 0x80000000u) != 0u) nh = 0.0;\n"
     "    if (isnan(p)) { r.z = NV_NAN; return r; }\n"
     "    p = clamp(p, -128.0, 128.0);\n"
-    "    float q = p == 0.0 ? 1.0 : exp2(p * log2(nh));\n"
-    "    r.z = isnan(q) ? NV_NAN : nv_ftz(q);\n"
+    /* x^0 = 1 chosen on the bits: as a float select, a driver that need
+     * not keep NaNs (no SignedZeroInfNanPreserve) folds it into exp2(0 * y)
+     * and 0^0 came out NaN (RADV, vsh_fc=0: LIT 14 of 448 records) */
+    "    uint q = floatBitsToUint(exp2(p * log2(nh)));\n"
+    "    q = p == 0.0 ? 0x3F800000u : (q & 0x7FFFFFFFu) > 0x7F800000u ? 0x7FFFFFFFu : q;\n"
+    "    r.z = nv_ftz(uintBitsToFloat(q));\n"
     "    return r;\n"
     "}\n"
     /* for oD0/oD1, at the end */
@@ -468,7 +524,8 @@ int d3d8_vsh_generate_glsl(const NV2AVshProgram *program, unsigned flags,
         "%s"
         D3D8_GLSL_SATURATE, NV2A_VS_MAX_CONSTANTS,
         (flags & D3D8_GLSL_SCREEN_SPACE) && (flags & D3D8_GLSL_CLIP_RANGE)
-            ? D3D8_GLSL_VS_OUT_CLIP : D3D8_GLSL_VS_OUT);
+            ? ((flags & D3D8_GLSL_CULL_RANGE) ? D3D8_GLSL_VS_OUT_CLIP_CULL : D3D8_GLSL_VS_OUT_CLIP)
+            : D3D8_GLSL_VS_OUT);
     sb_append(&sb, "%s%s", k_alu_head,
               (flags & D3D8_GLSL_VSH_EXACT) ? k_alu_exact : k_alu_fast);
     sb_append(&sb, k_alu_tail, NV2A_VS_MAX_CONSTANTS);
@@ -484,7 +541,8 @@ int d3d8_vsh_generate_glsl(const NV2AVshProgram *program, unsigned flags,
         "    vec4 oPos = vec4(0,0,0,1);\n"
         "    vec4 oD0  = vec4(0,0,0,1);\n"
         "    vec4 oD1  = vec4(0,0,0,1);\n"
-        "    vec4 oFog = vec4(0,0,0,1);\n"
+        "    /* oFog as the previous program left it (vp.pt.y: nv2a_vsh_run_fog) */\n"
+        "    vec4 oFog = vec4(vp.pt.y,0,0,1);\n"
         "    vec4 oPts = vec4(0,0,0,1);\n"
         "    vec4 oB0  = vec4(0,0,0,1);\n"
         "    vec4 oB1  = vec4(0,0,0,1);\n"
@@ -513,6 +571,9 @@ int d3d8_vsh_generate_glsl(const NV2AVshProgram *program, unsigned flags,
         /* As the MSL: pixels -> NDC, z -> [0,1], times w again so the
          * rasteriser's divide gives perspective-correct interpolation. */
         sb_append(&sb,
+            /* Screen x, y truncated to 1/16 pixel, as the hardware's set-up
+             * takes them (nv2a_snap16; Vertex_shader_rounding goldens). */
+            "    oPos.xy = trunc(oPos.xy * 16.0) / 16.0;\n"
             "    float pw = (oPos.w == 0.0) ? 1.0 : oPos.w;\n"
             /* The NV2A clamps w to its finite range (+-2^-64..2^64; xemu
              * pgraph's clampAwayZeroInf), so a reciprocal of a zero rhw
@@ -536,29 +597,43 @@ int d3d8_vsh_generate_glsl(const NV2AVshProgram *program, unsigned flags,
             /* The W-buffer's depth for the fragment shader to write
              * (D3D8_GLSL_VS_OUT); otherwise the depth the divide gives. */
             "    o_wz = (vp.spec_ctl.w != 0u) ? pw * vp.fog_param.w + vp.vp_scale.w : pz / pw;\n"
+            /* RECOMP_DEBUG=wbuf_earlyz (spec_ctl.w 2, nv2a_wbuf_e): the depth
+             * buffer stores E = B / w - B / clip_max; z = B - B w / clip_max
+             * with w kept makes the rasteriser's z / w exactly E, so the
+             * fragment shader writes none. One fma, the same in every
+             * program, so two passes store the same E. With polygon offset,
+             * E of the offset w at each vertex (the fragment shader writes
+             * it per pixel when it has combiners, NV2A_RC_WBUF_E). */
+            "    if (vp.spec_ctl.w == 2u) {\n"
+            "        float wbb = 0.0009765625 * vp.fog_param.w;\n"
+            "        if (vp.vp_scale.w == 0.0) pz = fma(-wbb, pw, 0.0009765625);\n"
+            "        else pz = o_wz > 0.0 ? wbb * (1.0 / o_wz - 1.0) * pw : pw;\n"
+            "    }\n"
             "    gl_Position = vec4((oPos.xy * vp.vp_scale.xy + vp.vp_off.xy) * pw, pz, pw);\n");
         if (flags & D3D8_GLSL_CLIP_RANGE)
             /* BO-332: the title's clip range instead of the far plane (see
              * d3d8_glsl.h). Window z times w is linear in clip space, so
              * the clipper cuts where xemu's per-fragment test would. */
             sb_append(&sb,
-            "    gl_ClipDistance[0] = vp.spec_ctl.z != 0u ? pz - vp.vp_off.z * pw : pw;\n"
-            "    gl_ClipDistance[1] = vp.spec_ctl.z != 0u ? vp.vp_off.w * pw - pz : pw;\n");
+            /* W-buffered, w itself against the raw range (pt_ctl.zw):
+             * affine in clip space too. */
+            "    gl_ClipDistance[0] = vp.spec_ctl.z == 0u ? pw : vp.spec_ctl.w != 0u\n"
+            "        ? pw - uintBitsToFloat(vp.pt_ctl.z) : pz - vp.vp_off.z * pw;\n"
+            "    gl_ClipDistance[1] = vp.spec_ctl.z == 0u ? pw : vp.spec_ctl.w != 0u\n"
+            "        ? uintBitsToFloat(vp.pt_ctl.w) - pw : vp.vp_off.w * pw - pz;\n");
+        if ((flags & D3D8_GLSL_CLIP_RANGE) && (flags & D3D8_GLSL_CULL_RANGE))
+            /* CULL_NEAR_FAR: the primitive goes when every vertex's window
+             * z is out on the same side (d3d8_glsl.h). */
+            sb_append(&sb,
+            "    gl_CullDistance[0] = (vp.pt_ctl.y & 1u) != 0u ? oPos.z - uintBitsToFloat(vp.pt_ctl.z) : 1.0;\n"
+            "    gl_CullDistance[1] = (vp.pt_ctl.y & 1u) != 0u ? uintBitsToFloat(vp.pt_ctl.w) - oPos.z : 1.0;\n");
+        /* The fog distance, whose factor the fragment shader takes per
+         * pixel (D3D8_GLSL_FOG); 1, no fog, when fog is off. */
         sb_append(&sb,
             "    {\n"
-            "        float fd = oFog.x, ff = 1.0;\n"
-            "        if (vp.fog_ctl.x != 0u) {\n"
-            "            if (vp.fog_ctl.y == 0u)      ff = vp.fog_param.x + fd * vp.fog_param.y - 1.0;\n"
-            "            else if (vp.fog_ctl.y == 1u) ff = vp.fog_param.x + exp2(fd * vp.fog_param.y * 16.0) - 1.5;\n"
-            "            else ff = vp.fog_param.x + exp2(-fd * fd * vp.fog_param.y * vp.fog_param.y * 32.0) - 1.5;\n"
-            "            if (vp.fog_ctl.z != 0u) ff = abs(ff);\n"
-            "            if ((floatBitsToUint(fd) & 0x7FFFFFFFu) == 0x7F800000u\n"
-            "                    || (floatBitsToUint(ff) & 0x7FFFFFFFu) > 0x7F800000u)\n"
-            "                ff = vp.fog_ctl.w != 0u ? 1.0 : 0.0;\n"
-            "        }\n"
-            "        oFog = vec4(ff);\n"
-            "        if (vp.spec_ctl.x == 0u) oD1 = vec4(0, 0, 0, 1);\n"
-            "        else if (vp.spec_ctl.y == 0u) oD1.w = 1.0;\n"
+            "        oFog = vec4(vp.fog_ctl.x != 0u ? oFog.x : 1.0);\n"
+            "        if (vp.spec_ctl.x == 0u) { oD1 = vec4(0, 0, 0, 1); oB1 = oD1; }\n"
+            "        else if (vp.spec_ctl.y == 0u) { oD1.w = 1.0; oB1.w = 1.0; }\n"
             "    }\n");
     } else {
         sb_append(&sb, "    gl_Position = oPos;\n"
@@ -571,8 +646,19 @@ int d3d8_vsh_generate_glsl(const NV2AVshProgram *program, unsigned flags,
     sb_append(&sb,
         "    o_d0 = saturate(NaNToOne(oD0));\n"
         "    o_d1 = saturate(NaNToOne(oD1));\n"
+        /* the back colours (D3D8_GLSL_TWO_SIDE), as oD0/oD1 [guess: the
+         * same clamp and NaN rule] */
+        "    o_b0 = saturate(NaNToOne(oB0));\n"
+        "    o_b1 = saturate(NaNToOne(oB1));\n"
         "    o_t0 = oT0; o_t1 = oT1; o_t2 = oT2; o_t3 = oT3;\n"
-        "    o_fog = oFog.x;\n");
+        /* nv2a_fog_dist_clamp: finite distances held at +-2^100; an
+         * infinite one sent as +-2^126, which D3D8_GLSL_FOG takes back to
+         * infinity: interpolated as infinity, v0 + b (v1 - v0) is NaN. */
+        "    {\n"
+        "        uint fb = floatBitsToUint(oFog.x) & 0x7FFFFFFFu;\n"
+        "        o_fog = fb == 0x7F800000u ? sign(oFog.x) * 8.507059e37\n"
+        "              : fb > 0x7F800000u ? oFog.x : clamp(oFog.x, -1.2676506e30, 1.2676506e30);\n"
+        "    }\n");
     if (flags & D3D8_GLSL_SCREEN_SPACE)
         /* The point size as xemu's (glsl/vsh.c, vsh-ff.c; nv2a_vp_consts):
          * SET_POINT_SIZE; a program's own oPts.x under POINT_PARAMS_ENABLE;
@@ -592,11 +678,13 @@ int d3d8_vsh_generate_glsl(const NV2AVshProgram *program, unsigned flags,
             "            ps = clamp((inversesqrt(vp.pp0.x + vp.pp0.y * d + vp.pp0.z * d * d)\n"
             "                        + vp.pp1.z) * vp.pp0.w + vp.pp1.w, mn, mx);\n"
             "        }\n"
-            "        gl_PointSize = max(ps * vp.pt.z, 1.0);\n"
+            /* the hardware's square (D3D8_GLSL_POINT_RULE) */
+            D3D8_GLSL_POINT_VS("oPos.xy", "ps")
             "    }\n"
             "}\n");
     else
         sb_append(&sb, "    gl_PointSize = max(oPts.x, 1.0);\n"
+                       "    o_pc = vec4(0.0);\n"
                        "}\n");
     return sb.overflow ? -1 : sb.pos;
 }

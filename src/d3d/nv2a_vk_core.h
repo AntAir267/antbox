@@ -53,6 +53,8 @@ struct nvk_core {
     int                              bc;             /* textureCompressionBC on: BC1/BC3 images (texture packs, BO-312) */
     int                              bc_dxt;         /* and BC1, BC2, BC3 sampled, filtered, copied to: guest DXT1/3/5 uploaded as they are (tex_bc) */
     int                              depth_clamp;    /* depthClamp and shaderClipDistance on: the title's clip range, not the far plane (BO-332) */
+    int                              cull_distance;  /* and shaderCullDistance on: ZMIN_MAX_CONTROL's CULL_NEAR_FAR (D3D8_GLSL_CULL_RANGE) */
+    int                              fill_non_solid; /* fillModeNonSolid on: polygon line and point modes (VkPolygonMode) */
     int                              ftz32;          /* shaderDenormFlushToZeroFloat32: shaders may flush 32-bit denormals */
     int                              szinp32;        /* shaderSignedZeroInfNanPreserveFloat32 */
     char                             name[256];

@@ -178,6 +178,7 @@ def test_lowered_back_edge_compiles():
            "volatile int g_xbox_spin_sleep;\n"
            "volatile int g_xbox_irq_pending;\n"
            "volatile int g_xbox_pb_armed;\n"
+           "volatile int32_t g_xbox_guest_cpu_preempt;\n"
            "void xbox_SpinWait(uint32_t va) { (void)va; }\n"
            "#define RECOMP_REGS_OUT() ((void)0)\n"
            "#define RECOMP_REGS_IN() ((void)0)\n"

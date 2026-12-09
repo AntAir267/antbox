@@ -72,6 +72,26 @@ class EbpInitTest(unittest.TestCase):
         self.assertIn("ebp = g_ebp;", c)
         self.assertLess(c.index("uint32_t ebp = 0;"), c.index("ebp = g_ebp;"), c)
 
+    def test_fpo_leaf_keeps_the_caller_frame_from_g_ebp(self):
+        """Heromachine 76029039 (MIT): an fpo_leaf used to start from g_ebp
+        and then take g_seh_ebp, which only tail jumps and the SEH helpers
+        write, so one entered by a plain call got whatever the last tail jump
+        anywhere left (Burnout's CRT math-error tail sub_000641AB stored
+        [ebp-0xa2] at 0xFFFFFF65 on the Windows build). Every tail jump of a
+        function that uses ebp publishes g_ebp too (_tail_pub), so g_ebp is
+        right for both ways in."""
+        c = self._translate(FRAMELESS)
+        self.assertIn("ebp = g_ebp;", c)
+        self.assertNotIn("ebp = g_seh_ebp;", c)
+
+    def test_a_tail_jump_publishes_g_ebp_too(self):
+        # mov eax, [ebp+8]; jmp rel32 out of the function: a tail jump.
+        image = bytes.fromhex("8B4508E9") + (0x100).to_bytes(4, "little")
+        c = self._translate(image)
+        tail = next(l for l in c.splitlines() if "tail jmp" in l)
+        self.assertIn("g_ebp = ebp;", tail)
+        self.assertIn("g_seh_ebp = ebp;", tail)
+
 
 if __name__ == "__main__":
     unittest.main()

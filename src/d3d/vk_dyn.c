@@ -335,6 +335,27 @@ static VKAPI_ATTR VkResult VKAPI_CALL boot_vkEnumerateInstanceLayerProperties(
  * the Vulkan 1.3 names, but the driver's device does) is asked of the device. */
 static PFN_vkCreateDevice s_real_create_device;
 
+/* Instance-level commands are never asked of the device: the answer is NULL
+ * anyway, and the validation layer warns for each (TD2002, GTX 1060,
+ * --vk-validate, 2026-12-07: 20 warnings, vkCreateDevice and the like). */
+static int xr_vk_instance_level(const char *n)
+{
+    static const char *const pre[] = {
+        "vkCreateInstance", "vkDestroyInstance", "vkCreateDevice", "vkEnumerate",
+        "vkGetPhysicalDevice", "vkDestroySurfaceKHR",
+    };
+    for (size_t i = 0; i < sizeof pre / sizeof pre[0]; i++)
+        if (strncmp(n, pre[i], strlen(pre[i])) == 0)
+            return 1;
+    /* vkCreate*SurfaceKHR, vkCreateDebugUtilsMessengerEXT */
+    if (strncmp(n, "vkCreate", 8) == 0 &&
+        (strstr(n, "SurfaceKHR") || strstr(n, "DebugUtils") || strstr(n, "DebugReport")))
+        return 1;
+    if (strstr(n, "DebugUtilsMessenger") || strstr(n, "DebugReportCallback"))
+        return 1;
+    return 0;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL boot_vkCreateDevice(
     VkPhysicalDevice phys, const VkDeviceCreateInfo *ci, const VkAllocationCallbacks *alloc,
     VkDevice *device)
@@ -350,7 +371,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL boot_vkCreateDevice(
      * layers present) put that at ~0.33 ms of the render thread a picture.
      * The device answers NULL for instance-level names, which keep theirs. */
 #define XR_VK_FILL(name) \
-    { \
+    if (!xr_vk_instance_level(#name)) { \
         PFN_vkVoidFunction p_ = xr_vkGetDeviceProcAddr(*device, #name); \
         if (p_) \
             xr_##name = (PFN_##name)p_; \

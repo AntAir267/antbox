@@ -313,6 +313,8 @@ unsigned nvk_vsh_glsl_flags(void)
             if (c->szinp32)
                 f |= D3D8_GLSL_SZ_INF_NAN;
         }
+        if (c && c->cull_distance)
+            f |= D3D8_GLSL_CULL_RANGE;
         if (ex && ex[0] != '0')
             f |= D3D8_GLSL_VSH_EXACT;
         if (!c)
