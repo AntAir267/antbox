@@ -1,29 +1,29 @@
 # xbox_apu — MCPX APU Audio Emulation
 
-Hardware emulation of the Xbox's MCPX APU (Audio Processing Unit), extracted from [xemu](https://github.com/xemu-project/xemu). The APU is a custom chip with three processors:
+Hardware emulation of the Xbox's MCPX APU (Audio Processing Unit), AntBox's own code (MIT). It began as an extraction from [xemu](https://github.com/xemu-project/xemu) and was rewritten from the hardware's behaviour in December 2026 (NOTICE). The APU is a custom chip with three processors:
 
 - **VP (Voice Processor)** — 256 hardware voices, ADPCM/PCM decode, pitch shifting, envelopes, HRTF 3D audio
 - **GP (Global Processor)** — DSP for global effects (reverb, chorus). No DSP56300 runs. A title whose effects image has been read wires a model of it (`apu_gp.h`: sends with their gains and signs, in-place effects, the GP program's export of the FX bins that a title's return voices play); other titles get the bins folded to the speakers with the effects bypassed.
 - **EP (Encode Processor)** — DSP for AC3/DTS encoding. Currently **stubbed** — passthrough.
 
-Audio output uses Windows `waveOut` at 48kHz stereo 16-bit.
+Audio output goes through XAudio2 on Windows (SDL2 standing in on Linux), with `waveOut` as Windows' fallback; 48 kHz, stereo or 5.1, 16-bit.
 
 ## Files
 
 | File | LOC | Purpose |
 |------|-----|---------|
-| `apu.h` | 70 | **Public API** — init, shutdown, MMIO, mixer voices |
-| `apu_state.h` | 525 | APU state struct (VP, GP, EP, DSP core, 256 voices) |
-| `apu_regs.h` | 366 | MCPX APU register definitions and field masks |
-| `apu_core.c` | 762 | MMIO handlers, frame thread, waveOut output, test tone |
-| `apu_voice.c` | 2,936 | Voice Processor (AntBox's own, MIT) — methods, decode, resample, filters, HRTF, mix |
-| `apu_voice.h` | 95 | Per-voice run state of the voice processor (MIT) |
-| `apu_dsp.c` | 90 | GP/EP stand-in: the mixbins to the output, the GP command doorbell |
-| `apu_gp.c` | 330 | A title's GP effects image, modelled (sends, in-place effects, the FX export) |
-| `apu_mmio_hook.c` | 253 | VEH x86-64 instruction decoder for 0xFE800000+ MMIO |
-| `apu_shim.h` | 431 | QEMU compatibility (threads, atomics, clocks → Win32) |
-| `apu_debug.h` | 104 | Debug logging macros |
-| `fpconv.h` | 70 | IEEE 754 float/int conversion utilities |
+| `apu.h` | | **Public API**: init, shutdown, MMIO, settings hooks, mixer voices |
+| `apu_state.h` | | The APU state (registers, frame bookkeeping, voice processor, output buffers) |
+| `apu_regs.h` | | Register map: the names in use, values checked by tests/apu_regs_check |
+| `apu_core.c` | | Register file, interrupt line, frame thread, host output, test tone, software mixer |
+| `apu_voice.c` | | Voice processor: methods, decode, resample, filters, HRTF, mix |
+| `apu_voice.h` | | Per-voice run state of the voice processor |
+| `apu_adpcm.h` | | IMA ADPCM block decoder (ADPCM-XQ, BSD-3-Clause) |
+| `apu_dsp.c` | | The output stage: mixbins to the output, the GP command doorbell |
+| `apu_gp.c` | | A title's GP effects image, modelled (sends, in-place effects, the FX export) |
+| `apu_mmio_hook.c` | | VEH x86-64 instruction decoder for 0xFE800000+ MMIO |
+| `apu_shim.h` | | Host helpers: atomics, clock, threads, guest physical memory |
+| `apu_debug.h` | | The debug view the voice processor and output stage write |
 
 ## Quick Start
 

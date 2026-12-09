@@ -203,10 +203,10 @@ extern "C" {
     X(GFX_SHARPEN,       CONFIG, "RECOMP_GFX_SHARPEN",       NULL, "post-process sharpening (AMD FidelityFX CAS) strength, 0..1 (default 0, off) (Metal, Vulkan windows)") \
     X(GFX_LOD_BIAS,      CONFIG, "RECOMP_GFX_LOD_BIAS",      NULL, "extra mip LOD bias of mipmapped textures, added to the title's own: 0 (default, off), auto (-log2(render scale) / 2: -0.5 at 2x, -1.0 at 4x, so the texture detail keeps up with the supersampled frame), or a number such as -0.5; an alpha-tested draw (foliage, fences) takes no negative bias (Metal, Vulkan)") \
     X(GFX_UI_SCALE,      CONFIG, "RECOMP_GFX_UI_SCALE",      NULL, "the title's 2D art (HUD, menus, fonts: textures of one level that a draw without depth test binds) scaled on the CPU before upload: off (default), 2x, 4x (Metal, Vulkan)") \
-    X(GFX_TEXUP,         CONFIG, "RECOMP_GFX_TEXTURE_UPSCALE", NULL, "the world's textures upscaled on the GPU while playing (BO-245, nv2a_texup.h): off (default), fsrcnnx, nnedi3 (Metal)") \
+    X(GFX_TEXUP,         CONFIG, "RECOMP_GFX_TEXTURE_UPSCALE", NULL, "the world's textures upscaled on the GPU while playing (BO-245, nv2a_texup.h): off (default), fsr (AMD FSR 1: EASU 2x + RCAS; the old fsrcnnx and nnedi3 select it)") \
     X(GFX_TEXUP_SCALE,   CONFIG, "RECOMP_GFX_TEXTURE_UPSCALE_SCALE", NULL, "graphics.texture_upscale's factor: 2x (default) or 4x (4x: textures up to 256 a side; larger ones get 2x)") \
     X(GFX_TEXUP_ROADS,   CONFIG, "RECOMP_GFX_TEXUP_ROADS",   NULL, "1: graphics.texture_upscale upscales the road surfaces too (default 0: the title's road skip list leaves them as they are)") \
-    X(GFX_FILMUP,        CONFIG, "RECOMP_GFX_FILM_UPSCALE", NULL, "the films upscaled on the GPU while they play (BO-136, nv2a_filmup.h): off, cheap (deblock + FSR 1), best (deblock + FSRCNNX x2); default best (cheap on Android and ARM Linux)") \
+    X(GFX_FILMUP,        CONFIG, "RECOMP_GFX_FILM_UPSCALE", NULL, "the films upscaled on the GPU while they play (BO-136, nv2a_filmup.h): off (default), fsr (deblock + AMD FSR 1; the old cheap and best select it)") \
     X(GFX_TEXUP_PRELOAD, CONFIG, "RECOMP_GFX_TEXTURE_UPSCALE_PRELOAD", NULL, "graphics.texture_upscale_preload: 1 (default) the upscaler works through the title's loading screen and countdown with a larger budget (BO-272); 0 spreads the jobs through the race as before") \
     X(ONLINE,            CONFIG, "RECOMP_ONLINE",            NULL, "online.mode: off (default; the title's network libraries run as shipped, no cable), internet (Xbox Live menus through the lobby server online.server) or lan (a lobby inside this copy for the local network) (xnet_hle.h, BO-134)") \
     X(ONLINE_SERVER,     CONFIG, "RECOMP_ONLINE_SERVER",     NULL, "online.server: the lobby server, a name or an IPv4 address, optionally :port; default the project's public server") \
@@ -223,6 +223,7 @@ extern "C" {
     X(AUDIO_MIXER_FILE,  CONFIG, "RECOMP_AUDIO_MIXER_FILE",  NULL, "the mixer's preset file (default: mixer.toml beside settings.toml)") \
     X(AUDIO_FX_LEVEL,    CONFIG, "RECOMP_AUDIO_FX_LEVEL",    NULL, "5.1: level of the title's effect-send bins, 0..1 (default 0.25)") \
     X(AUDIO_LFE_LOWPASS, CONFIG, "RECOMP_AUDIO_LFE_LOWPASS", NULL, "low-pass on the LFE (subwoofer) feed of a title whose effects image is modelled: 120 (default: what the console's Dolby Digital encoder did), 100, 80, or off (the full-range feed)") \
+    X(APU_HRTF,          CONFIG, "RECOMP_APU_HRTF",          NULL, "the voice processor's HRTF, the ear filters of 3D voices with an HRTF entry: 1 on (default, as the console does), 0 off (the ears hear the voice unfiltered)") \
     X(CONSOLE_HDKEY,     CONFIG, "RECOMP_CONSOLE_HDKEY",     NULL, "console.hdd_key: the HDD key of an original Xbox, 32 hex digits, so its saves load as they are (kernel_console_keys.h); default empty, the port's own zero keys") \
     X(CONSOLE_EEPROM,    CONFIG, "RECOMP_CONSOLE_EEPROM",    NULL, "console.eeprom: the path of an eeprom.bin to take the HDD key from (the HDD key wins when both are set); default empty") \
     X(AUDIO_MUSIC_DIR,   CONFIG, "RECOMP_AUDIO_MUSIC_DIR",   NULL, "audio.custom_music_dir: a folder of the user's music (mp3, flac, ogg, wav) offered to the title as Xbox custom soundtracks, for a title that plays them (xbox_soundtrack.h); default empty, off") \
@@ -461,9 +462,8 @@ extern "C" {
     X(UI_SCALE_CACHE_MB, DEBUG, "ui_scale_cache_mb", NULL,                     "=n: size bound of graphics.ui_scale's disk cache of scaled textures, in MB (default 256); 0: no disk cache") \
     X(UI_SCALE_LOG,      DEBUG, "ui_scale_log",    NULL,                       "one line per texture and kind of draw that binds it (use 1: a 2D draw, 2: another, 3: both), with texrep_dump's hash and the factor it is uploaded at: what graphics.ui_scale's rule catches (Metal, Vulkan)") \
     X(TEXUP_LOG,         DEBUG, "texup_log",       NULL,                       "graphics.texture_upscale: one line per job (found on disk, computed, swapped, dropped) and the governor's pauses (nv2a_texup.h)") \
-    X(FILMUP_AB,         DEBUG, "filmup_ab",       NULL,                       "=n: graphics.film_upscale cycles off, cheap, best every n flips (BO-136: before/after shots of one film moment)") \
-    X(TEXUP_CTL,         DEBUG, "texup_ctl",       NULL,                       "=file: every 30 flips the file's first line is graphics.texture_upscale (0 off, 1 fsrcnnx, 2 nnedi3, optional second number the scale): a test's live switch") \
-    X(TEXUP_SHADERS,     DEBUG, "texup_shaders",   NULL,                       "=dir: graphics.texture_upscale's shader files from this folder (luma, fsrcnnx_00..12, nnedi3, recombine .metal/.comp and VERSION)") \
+    X(FILMUP_AB,         DEBUG, "filmup_ab",       NULL,                       "=n: graphics.film_upscale cycles off, fsr every n flips (BO-136: before/after shots of one film moment)") \
+    X(TEXUP_CTL,         DEBUG, "texup_ctl",       NULL,                       "=file: every 30 flips the file's first line is graphics.texture_upscale (0 off, 1 fsr, optional second number the scale): a test's live switch") \
     X(TEXUP_MAX,         DEBUG, "texup_max",       NULL,                       "=n: the largest texture side graphics.texture_upscale takes (default 1024; handhelds 512)") \
     X(TEXUP_CAP_MB,      DEBUG, "texup_cap_mb",    NULL,                       "=n: memory cap of the upscaled textures in use, MB (default 1024; handhelds 192)") \
     X(TEXUP_CACHE_MB,    DEBUG, "texup_cache_mb",  NULL,                       "=n: size bound of graphics.texture_upscale's disk cache, MB (default 2048); 0: no disk cache") \
@@ -476,7 +476,6 @@ extern "C" {
     X(REHASH_STEPS,      DEBUG, "rehash_steps",    NULL,                       "=1: count and log texture hash changes the Vulkan backend sees in a 0-step high-refresh picture (BO-282.6 counter run)") \
     X(TEXUP_STRESS,      DEBUG, "texup_stress",    NULL,                       "=n: every n flips the running upscale job's texture is taken as changed by the title (uploaded again at its next bind; Vulkan; a stress test)") \
     X(TEXUP_FP32,        DEBUG, "texup_fp32",      NULL,                       "1: the upscalers' intermediate images are 32-bit float instead of 16 (Metal; a precision check)") \
-    X(TEXUP_DUMP,        DEBUG, "texup_dump",      NULL,                       "=dir: the first 3 FSRCNNX jobs' luma in and last model image out as <hash>_<w>x<h>_w<wrap>_luma.f32 / _model.f32 (RGBA float), for tests/nv2a_texup/check_fsrcnnx.py (Vulkan)") \
     X(TEXUP_SKIP,        DEBUG, "texup_skip",      NULL,                       "=file: the road skip list (texrep hashes, one a line) instead of the title's") \
     X(TEXPACK,           DEBUG, "texpack",         NULL,                       "=dir[;dir...]: texture pack folders (PNG files named by texrep_dump's keys) put in front of the title's mod packs (BO-312, nv2a_texpack.h)") \
     X(TEXPACK_LOG,       DEBUG, "texpack_log",     NULL,                       "texture packs: one line per job (decoded, from the disk cache) and swap (nv2a_texpack.h)") \

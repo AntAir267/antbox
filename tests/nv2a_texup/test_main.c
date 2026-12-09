@@ -52,10 +52,10 @@ static void test_setting(void)
     g0 = nv2a_texup_generation();
     CHECK(nv2a_texup_algo() == NV2A_TEXUP_OFF);
     CHECK(nv2a_texup_factor_for(64, 64) == 0);
-    nv2a_texup_set_algo(NV2A_TEXUP_FSRCNNX);
+    nv2a_texup_set_algo(NV2A_TEXUP_FSR);
     g = nv2a_texup_generation();
     CHECK(g != g0 && g != 0);
-    nv2a_texup_set_algo(NV2A_TEXUP_FSRCNNX);
+    nv2a_texup_set_algo(NV2A_TEXUP_FSR);
     CHECK(nv2a_texup_generation() == g);          /* no change, no bump */
     CHECK(nv2a_texup_factor_for(256, 256) == 2);
     nv2a_texup_set_scale(4);
@@ -139,7 +139,7 @@ static void test_key(void)
     b = a; b.algo = 2;
     nv2a_texup_key_name(&b, n2, sizeof n2);
     CHECK(strcmp(n1, n2) != 0);
-    CHECK(strstr(n1, "1122334455667788") && strstr(n1, "fsrcnnx") && strstr(n1, "x2")
+    CHECK(strstr(n1, "1122334455667788") && strstr(n1, "_fsr_") && strstr(n1, "x2")
           && strstr(n1, ".tup"));
     b = a; b.shaders = 2;
     nv2a_texup_key_name(&b, n2, sizeof n2);
@@ -193,12 +193,12 @@ static void test_gov(void)
     CHECK(nv2a_texup_gov_budget(&g, t + 3900 * MS) == 0.0);
     CHECK(nv2a_texup_gov_budget(&g, t + 4100 * MS) == 0.5);
     /* The cost factor follows a slow GPU at once, a fast one slowly. */
-    CHECK(g.factor[NV2A_TEXUP_FSRCNNX] == 1.0);
-    nv2a_texup_gov_measured(&g, NV2A_TEXUP_FSRCNNX, 0.4, 1.2);
-    CHECK(g.factor[NV2A_TEXUP_FSRCNNX] > 1.9 && g.factor[NV2A_TEXUP_FSRCNNX] < 2.1);
-    nv2a_texup_gov_measured(&g, NV2A_TEXUP_FSRCNNX, 0.4, 0.1);
-    CHECK(g.factor[NV2A_TEXUP_FSRCNNX] < 2.0 && g.factor[NV2A_TEXUP_FSRCNNX] > 1.5);
-    CHECK(g.factor[NV2A_TEXUP_NNEDI3] == 1.0);
+    CHECK(g.factor[NV2A_TEXUP_FSR] == 1.0);
+    nv2a_texup_gov_measured(&g, NV2A_TEXUP_FSR, 0.4, 1.2);
+    CHECK(g.factor[NV2A_TEXUP_FSR] > 1.9 && g.factor[NV2A_TEXUP_FSR] < 2.1);
+    nv2a_texup_gov_measured(&g, NV2A_TEXUP_FSR, 0.4, 0.1);
+    CHECK(g.factor[NV2A_TEXUP_FSR] < 2.0 && g.factor[NV2A_TEXUP_FSR] > 1.5);
+    CHECK(g.factor[NV2A_TEXUP_OFF] == 1.0);         /* per algorithm: Off's untouched */
     CHECK(nv2a_texup_gov_swap_bytes(&g) == (4u << 20));
     /* A disk result over the slice goes alone, first in its flip; never
      * after another in the same flip. */
@@ -374,7 +374,7 @@ static void test_gov_loading(void)
     nv2a_texup_gov_loading(&g, NV2A_TEXUP_LOADING);
     CHECK(nv2a_texup_gov_budget(&g, t) == 2.0);       /* nothing measured yet: 2 ms */
     for (i = 0; i < 3; i++)
-        nv2a_texup_gov_measured(&g, NV2A_TEXUP_FSRCNNX, 1.0, 1.0);
+        nv2a_texup_gov_measured(&g, NV2A_TEXUP_FSR, 1.0, 1.0);
     CHECK(nv2a_texup_gov_budget(&g, t) == 6.0);       /* 16.7 - 2 - 2 = 12.7 room, cap 6 */
     CHECK(nv2a_texup_gov_jobs(&g) == 16 && nv2a_texup_gov_rt_ms(&g) == 6.0);
     CHECK(nv2a_texup_gov_swap_bytes(&g) == (32u << 20));

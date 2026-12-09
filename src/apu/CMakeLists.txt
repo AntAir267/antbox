@@ -1,6 +1,6 @@
 # MCPX APU emulation library
-# Partly extracted from xemu (https://github.com/xemu-project/xemu, LGPL;
-# see NOTICE for which files), partly this project's own (MIT).
+# AntBox's own code (MIT). It began as an extraction from xemu (LGPL),
+# rewritten in 2026-12 (NOTICE, "Formerly LGPL-2.1-or-later").
 #
 # Voice Processor (VP): apu_voice.c, AntBox's own (MIT): decode, resample,
 # envelopes, LFOs, filters, HRTF, mixing
@@ -65,11 +65,10 @@ else()
     endif()
 endif()
 
-# Extracted from xemu, which QEMU builds with -fwrapv -fno-strict-aliasing
-# (qemu meson.build, "qemu_common_flags"): -fwrapv makes a left shift into
-# a signed int's sign bit well defined, which the register masks here rely on
-# (e.g. 0xF << 28; UBSan flagged the old apu_vp.c at four such masks). Same
-# dialect here, so the optimiser cannot take those shifts as unreachable.
+# -fwrapv -fno-strict-aliasing, as the APU code has always been built (QEMU's
+# dialect, which the extraction it began as assumed): -fwrapv makes a left
+# shift into a signed int's sign bit well defined. Kept so the rewritten code
+# compiles to the same behaviour; dropping it needs its own audit.
 if(NOT MSVC)
     target_compile_options(xbox_apu PRIVATE -fwrapv -fno-strict-aliasing)
 endif()

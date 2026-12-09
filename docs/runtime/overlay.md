@@ -337,38 +337,38 @@ hashed or queued, no thread is started, and every path is the one it was. A
 change of the setting reaches a texture at its next bind (the cache entry
 remembers the factor it was uploaded at).
 
-## Film upscaling (`graphics.film_upscale`, Best by default)
+## Film upscaling (`graphics.film_upscale`, off by default)
 
 The title's films (linear 640x480 or 640x352 textures whose bytes change
 from flip to flip) filtered once per decoded frame on the GPU (BO-136,
 `src/kernel/nv2a_filmup.h`): a light deblock of the 8x8 block edges, then
-2x on the luma, FSRCNNX (Best, the texture upscaler's LGPL shader files) or
-AMD FSR 1 EASU + RCAS (Cheap, MIT, compiled in from `src/d3d/film_shaders`).
-The 2x result is bound in place of the frame and the draw's own filter fits
-it to the screen; nothing is written to disk, and a title that stops its
-film decoder while playing (Burnout 3 in races) pays nothing there. Best
-runs as Cheap while the FSRCNNX files are not loaded. The row's help shows
-the last films' GPU milliseconds a film frame and the frame time; the
-diagnostic log has the same as a `[FILMUP]` line every 5 s.
-`RECOMP_DEBUG=filmup_ab=<n>` cycles Off, Cheap and Best every n flips (for
-before/after shots of one film moment).
+2x on the luma with AMD FSR 1 EASU + RCAS (MIT, compiled in from
+`src/d3d/film_shaders`). The 2x result is bound in place of the frame and
+the draw's own filter fits it to the screen; nothing is written to disk,
+and a title that stops its film decoder while playing (Burnout 3 in races)
+pays nothing there. The row's help shows the last films' GPU milliseconds a
+film frame and the frame time; the diagnostic log has the same as a
+`[FILMUP]` line every 5 s. `RECOMP_DEBUG=filmup_ab=<n>` cycles Off and FSR
+every n flips (for before/after shots of one film moment). Until 2026-12-09
+there were two modes, Cheap (this one) and Best (FSRCNNX, LGPL, removed);
+`cheap` and `best` in settings.toml or the environment now mean `fsr`.
 
 ## World texture upscaling (`graphics.texture_upscale`, off by default)
 
 The 3D world's textures upscaled on the GPU while playing, the way PPSSPP
 does it (BO-245, `src/kernel/nv2a_texup.h`, `src/d3d/nv2a_texup_metal.m`):
-FSRCNNX x2 8-0-4-1 or NNEDI3, 2x or 4x (`graphics.texture_upscale_scale`;
-4x is two 2x steps, for textures up to 256 a side). A Steam Deck
+AMD FSR 1 (EASU 2x, then RCAS; the film filter's passes, MIT, compiled
+in), 2x or 4x (`graphics.texture_upscale_scale`; 4x is two 2x steps, for
+textures up to 256 a side). Until 2026-12-09 the filter was FSRCNNX x2
+8-0-4-1 or NNEDI3 (LGPL-3.0 shader files, removed); `fsrcnnx` and `nnedi3`
+in settings.toml or the environment now mean `fsr`. A Steam Deck
 (`SteamDeck=1`, or the Deck's DMI board for a start outside Steam:
 `recomp_host_is_steam_deck`) is offered 2x only: the scale row is hidden there and a 4x
 from settings.toml or the environment runs as 2x (cold 4x stalled the
 executor for 90-240 ms on the Deck). Metal, and Vulkan; the rows show only
-where a backend can do it.
-NNEDI3 is bjin's nns16-win8x4 network (mpv-prescalers) in one compute pass.
-Its result keeps the title's texels at the even positions, a quarter of a
-texel off the grid the texture is drawn on; the recombine pass moves it back
-by half an output texel (as mpv's OFFSET does), so the upscaled texture
-lines up with the original at the same coordinates.
+where a backend can do it. EASU and RCAS read past a texture's edge with
+its own edge rule (wrap or clamp per axis), so a tiling texture has no
+seam.
 
 Which textures: a swizzled or DXT colour format, not signed, not a cube map,
 a render target, a video frame or a replaced texture, 16..1024 a side (512
@@ -380,7 +380,7 @@ hashes the title sets with `nv2a_texup_set_skip_list`, plus
 
 How: the original is drawn at first; the texture's result is looked up in
 the disk cache on a worker thread; on a miss one compute job at a time runs
-the model in chunks (rows, or tiles of one group's rows) in a command buffer
+the filter in chunks (rows, or tiles of one group's rows) in a command buffer
 of its own committed after the frame. A governor decides each flip how many
 predicted GPU milliseconds may run: at most 0.5 ms while the frame draws 3D,
 4 ms otherwise, and only while the recent GPU p95 plus the chunk fits the
@@ -388,9 +388,9 @@ frame period less 2 ms; nothing for 2 s after a burst of uploads; two late
 frames while computing pause it for 2 s, doubling up to 32. It corrects its
 per-device cost table from the measured GPU times. The swap is a pointer
 change at the texture's next bind once its buffer has completed. Level 0 is
-the model's output (4x: levels 0 and 1), the title's own levels follow, and
-the sampler's LOD clamps move down by the levels added. Colour: the model
-runs on the BT.709 luma; the bilinear colour is moved by the model's luma
+the filter's output (4x: levels 0 and 1), the title's own levels follow, and
+the sampler's LOD clamps move down by the levels added. Colour: the filter
+runs on the BT.709 luma; the bilinear colour is moved by the filter's luma
 minus its own. Alpha: the title's texel under each one, nearest, never
 filtered (alpha kill, cut-outs and masks are the title's). A memory cap
 (1024 MB, 192 MB on handhelds; `RECOMP_DEBUG=texup_cap_mb`) sends the least
@@ -418,14 +418,13 @@ shader version and policy, with a header and a checksum (a damaged file is
 deleted and the texture made again); 2048 MB, least recently used first
 (`RECOMP_DEBUG=texup_cache_mb`, 0: none).
 
-Shaders: LGPL-3.0-or-later files loaded at runtime
-(`third_party/upscale_shaders/NOTICE.md`: provenance, changes, how to
-replace them; `tools/shaders/upscale_wrap.py` regenerates them).
+Shaders: compiled in (`src/d3d/film_shaders`, MIT; `tools/shaders/film_embed.py`
+writes `src/d3d/nv2a_filmup_shaders.h` and the version hash in the cache key).
 
 Debug: `RECOMP_DEBUG=texup_log` (jobs, swaps, every 300 flips the device
 memory and counters), `texup_ctl=<file>` (a test's live switch: "algorithm
 [scale [roads]]"), `texup_cap_ms=<racing>[,<idle>]`, `texup_cost=<x>`,
-`texup_fp32=1`, `texup_max=<n>`, `texup_shaders=<dir>`.
+`texup_fp32=1`, `texup_max=<n>`.
 `RECOMP_TRACE=frametime` has the columns `gpu_ms`, `tu_ms`, `tu_pred`.
 
 Off: no draw is classified for it, nothing is hashed, queued or timed, no
@@ -474,11 +473,11 @@ title's defaults when those change. Keys it does not know are kept.
 | `graphics.lod_bias` (`off`, `auto`, `-0.5`, `-1`, `-1.5`) | `RECOMP_GFX_LOD_BIAS` (`0`, `auto` or a number) | yes (a per-draw constant) |
 | `graphics.dither` (bool) | `RECOMP_GFX_DITHER` | yes; Metal only. Not in the menu; settings.toml or RECOMP_GFX_DITHER only |
 | `graphics.ui_scale` (`off`, `2x`, `4x`) | `RECOMP_GFX_UI_SCALE` | yes (the texture caches upload a 2D texture again at its next bind) |
-| `graphics.texture_upscale` (`off`, `fsrcnnx`, `nnedi3`) | `RECOMP_GFX_TEXTURE_UPSCALE` | yes (a texture goes to its upscaled or its own form at its next bind); Metal on Apple silicon |
+| `graphics.texture_upscale` (`off`, `fsr`) | `RECOMP_GFX_TEXTURE_UPSCALE` | yes (a texture goes to its upscaled or its own form at its next bind); Metal on Apple silicon |
 | `graphics.texture_upscale_scale` (`2x`, `4x`) | `RECOMP_GFX_TEXTURE_UPSCALE_SCALE` | yes |
 | `graphics.texup_roads` (bool) | `RECOMP_GFX_TEXUP_ROADS` | yes |
 | `graphics.texture_upscale_preload` (bool, on) | `RECOMP_GFX_TEXTURE_UPSCALE_PRELOAD` | yes |
-| `graphics.film_upscale` (`off`, `cheap`, `best`; default `best`, `cheap` on Android and ARM Linux) | `RECOMP_GFX_FILM_UPSCALE` | yes (the next decoded film frame); Metal and Vulkan |
+| `graphics.film_upscale` (`off`, `fsr`; default `off`) | `RECOMP_GFX_FILM_UPSCALE` | yes (the next decoded film frame); Metal and Vulkan |
 | `audio.volume`, `audio.mute`, `audio.mute_background` | `RECOMP_AUDIO_VOLUME`, `_MUTE`, `_MUTE_BG` | yes |
 | `audio.speakers` (`auto`, `stereo`, `5.1`) | `RECOMP_AUDIO_SPEAKERS` | restart (auto: 5.1 when the default output has 6+ channels) |
 | `audio.fx_level` (0..1, default 0.25) | `RECOMP_AUDIO_FX_LEVEL` | yes; 5.1 only: the title's effect-send bins, where they play dry. Not used (and not shown) for a title whose GP effects image is modelled (`src/apu/apu_gp.h`) |

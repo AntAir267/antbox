@@ -54,6 +54,8 @@ const struct nv2a_host_opts *nv2a_host_opts(void) { return &st_opts; }
 void xa2_set_gain(float g) { st_gain = g; }
 static float st_fx = -2;
 void mcpx_apu_set_fx_level(float v) { st_fx = v; }
+static int st_hrtf = -1;
+void mcpx_apu_set_hrtf(int on) { st_hrtf = on; }
 static int st_mixer = -2;
 void apu_bus_enable(int on) { st_mixer = on; }
 static int st_custom_level = -1;
@@ -82,10 +84,10 @@ void nv2a_texup_set_scale(unsigned s) { st_texup_scale = s; }
 void nv2a_texup_set_roads(int on) { st_texup_roads = on; }
 static int st_texup_preload = -1;
 void nv2a_texup_set_preload(int on) { st_texup_preload = on; }
-/* BO-136: graphics.film_upscale; the stub's machine default is Best. */
+/* BO-136: graphics.film_upscale; the stub's machine default is FSR. */
 static int st_filmup = -1;
 void nv2a_filmup_set_mode(int m) { st_filmup = m; }
-int  nv2a_filmup_default(void) { return 2; }
+int  nv2a_filmup_default(void) { return 1; }
 #if !defined(_WIN32)
 /* The file writer's one-at-a-time flag (src/platform/win32_compat.c). */
 int32_t InterlockedExchange(volatile int32_t *p, int32_t v)
@@ -230,14 +232,15 @@ static void test_keys_frozen(void)
         { XS_GRAPHICS_HDR_HIGHLIGHTS, "graphics.hdr_highlights", "" },
         { XS_GRAPHICS_HDR_DECODE, "graphics.hdr_decode", "2.2|srgb" },
         { XS_DISPLAY_FRAME_PACING, "display.frame_pacing", "auto|low_latency|smooth" },
-        { XS_GRAPHICS_TEXUP, "graphics.texture_upscale", "off|fsrcnnx|nnedi3" },
+        { XS_GRAPHICS_TEXUP, "graphics.texture_upscale", "off|fsr" },
         { XS_GRAPHICS_TEXUP_SCALE, "graphics.texture_upscale_scale", "2x|4x" },
         { XS_GRAPHICS_TEXUP_ROADS, "graphics.texup_roads", "" },
         { XS_GRAPHICS_TEXUP_PRELOAD, "graphics.texture_upscale_preload", "" },
-        { XS_GRAPHICS_FILMUP, "graphics.film_upscale", "off|cheap|best" },
+        { XS_GRAPHICS_FILMUP, "graphics.film_upscale", "off|fsr" },
         { XS_GAME_RACE_CLOCK, "game.race_clock", "" },
         { XS_AUDIO_CUSTOM_AT_START, "audio.custom_music_at_start", "" },
         { XS_ONLINE_MODE, "online.mode", "off|internet|lan" },
+        { XS_AUDIO_HRTF, "audio.hrtf", "" },
         { XS_ONLINE_REACTIONS, "online.reactions", "" },
         { XS_GAME_LANGUAGE, "game.language", "english|japanese|german|french|spanish|italian|korean|chinese|portuguese|dutch|swedish" },
         { XS_GRAPHICS_SOFTBODY, "graphics.softbody", "" },
@@ -321,6 +324,7 @@ int main(void)
         "hud_fix = false\n"
         "[graphics]\n"
         "bloom = false\n"             /* a title's effect, on by default: switched off */
+        "texture_upscale = \"nnedi3\"\n"   /* a filter removed on 2026-12-09: reads as fsr */
         "[advanced]\n"
         "diagnostic_log = true\n"     /* BO-193: applied at start, not only on a change */
         "[title]\n"
@@ -771,14 +775,15 @@ int main(void)
     CHECK(st_ui_scale == 0);
     CHECK(recomp_env(RENV_GFX_UI_SCALE) && !strcmp(recomp_env(RENV_GFX_UI_SCALE), "off"));
     /* BO-245: the world's textures: off as shipped, live; the scale and
-     * the road switch. */
-    CHECK(xbox_SettingValue(XS_GRAPHICS_TEXUP) == 0);
+     * the road switch. The file's "nnedi3" (a filter removed on 2026-12-09)
+     * read as fsr. */
+    CHECK(xbox_SettingValue(XS_GRAPHICS_TEXUP) == 1);
     CHECK(!strcmp(xbox_SettingGet(XS_GRAPHICS_TEXUP)->key, "graphics.texture_upscale"));
+    xbox_SettingSet(XS_GRAPHICS_TEXUP, 0);
+    CHECK(st_texup == 0);
     xbox_SettingSet(XS_GRAPHICS_TEXUP, 1);
     CHECK(st_texup == 1);
-    CHECK(recomp_env(RENV_GFX_TEXUP) && !strcmp(recomp_env(RENV_GFX_TEXUP), "fsrcnnx"));
-    xbox_SettingSet(XS_GRAPHICS_TEXUP, 2);
-    CHECK(st_texup == 2);
+    CHECK(recomp_env(RENV_GFX_TEXUP) && !strcmp(recomp_env(RENV_GFX_TEXUP), "fsr"));
     xbox_SettingSet(XS_GRAPHICS_TEXUP_SCALE, 1);
     CHECK(st_texup_scale == 4);
     xbox_SettingSet(XS_GRAPHICS_TEXUP_SCALE, 0);
@@ -795,16 +800,14 @@ int main(void)
     CHECK(st_texup_preload == 1);
     xbox_SettingSet(XS_GRAPHICS_TEXUP, 0);
     CHECK(st_texup == 0);
-    /* BO-136: the films: the machine's default (Best here), live. */
+    /* BO-136: the films: the machine's default (FSR), live. */
     CHECK(!strcmp(xbox_SettingGet(XS_GRAPHICS_FILMUP)->key, "graphics.film_upscale"));
-    CHECK(xbox_SettingValue(XS_GRAPHICS_FILMUP) == 2);
-    xbox_SettingSet(XS_GRAPHICS_FILMUP, 1);
-    CHECK(st_filmup == 1);
-    CHECK(recomp_env(RENV_GFX_FILMUP) && !strcmp(recomp_env(RENV_GFX_FILMUP), "cheap"));
+    CHECK(xbox_SettingValue(XS_GRAPHICS_FILMUP) == 1);
     xbox_SettingSet(XS_GRAPHICS_FILMUP, 0);
     CHECK(st_filmup == 0);
-    xbox_SettingSet(XS_GRAPHICS_FILMUP, 2);
-    CHECK(st_filmup == 2);
+    CHECK(recomp_env(RENV_GFX_FILMUP) && !strcmp(recomp_env(RENV_GFX_FILMUP), "off"));
+    xbox_SettingSet(XS_GRAPHICS_FILMUP, 1);
+    CHECK(st_filmup == 1);
     xbox_SettingSet(XS_GRAPHICS_AA, 1);
     xbox_SettingSet(XS_GRAPHICS_SHARPEN, 0.4);
     CHECK(st_aa == 1 && st_sharpen > 0.39f && st_sharpen < 0.41f);

@@ -4,15 +4,15 @@
  *   texup_gpu_check                          synthetic textures, checks only
  *   texup_gpu_check <in.bgra> <w> <h> <out>  a real texture (B G R A bytes):
  *       also writes <out>_<algo>_x<s>.bgra (the result's level 0),
- *       <out>_<algo>_luma.f32 and _model.f32 (the luma in, the model's last
- *       image out, RGBA float) for check_fsrcnnx.py / check_nnedi3.py, and
- *       one line of GPU times per pass class. TEXUP_WRAP=0..3 sets the
+ *       <out>_<algo>_easu.f32 and _rcas.f32 (the first round's 2x luma
+ *       before and after the sharpen, RGBA float), and one line of GPU
+ *       times per pass class. TEXUP_WRAP=0..3 sets the
  *       edge rule (default 3, wrap on both axes; 0 clamps).
  *
- * Checks, every algorithm and scale:
+ * Checks, FSR 1 at every scale:
  *   - alpha: every output texel's alpha is exactly the title's texel under
  *     it (nearest), so alpha kill and masks are the title's;
- *   - the title's levels follow the model's, unchanged;
+ *   - the title's levels follow the filter's, unchanged;
  *   - chunked = whole: the job cut into the smallest chunks gives the same
  *     bytes as one dispatch a pass;
  *   - nothing black or NaN where the title's texture is not.
@@ -131,10 +131,10 @@ static uint32_t *run(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLTexture> sr
     }
     if (dump) {
         char p[1200];
-        snprintf(p, sizeof p, "%s_%s_luma.f32", dump, nv2a_texup_algo_name(algo));
+        snprintf(p, sizeof p, "%s_%s_easu.f32", dump, nv2a_texup_algo_name(algo));
         dump_scratch(dev, q, tum_job_scratch(j, 0), p);
-        snprintf(p, sizeof p, "%s_%s_model.f32", dump, nv2a_texup_algo_name(algo));
-        dump_scratch(dev, q, tum_job_scratch(j, algo == NV2A_TEXUP_FSRCNNX ? 5 : 1), p);
+        snprintf(p, sizeof p, "%s_%s_rcas.f32", dump, nv2a_texup_algo_name(algo));
+        dump_scratch(dev, q, tum_job_scratch(j, 1), p);
     }
     tum_job_free(j);
     return out;
@@ -143,13 +143,12 @@ static uint32_t *run(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLTexture> sr
 static void check_one(id<MTLDevice> dev, id<MTLCommandQueue> q, const uint32_t *px, uint32_t w,
                       uint32_t h, const char *out)
 {
-    static const char *cls_name[NV2A_TEXUP_PASSES] = { "luma", "fsr_feature", "fsr_model",
-                                                       "fsr_subconv", "nnedi3", "recombine" };
+    static const char *cls_name[NV2A_TEXUP_PASSES] = { "easu", "rcas", "recombine" };
     int algo, c;
     unsigned scale;
     uint32_t levels = 3;
     id<MTLTexture> src = make_src(dev, px, w, h, levels);
-    for (algo = NV2A_TEXUP_FSRCNNX; algo <= NV2A_TEXUP_NNEDI3; algo++) {
+    for (algo = NV2A_TEXUP_FSR; algo < NV2A_TEXUP_ALGOS; algo++) {
         for (scale = 2; scale <= 4; scale += 2) {
             double ms[NV2A_TEXUP_PASSES] = { 0 }, tex[NV2A_TEXUP_PASSES] = { 0 }, total = 0;
             uint32_t *lv1 = NULL, *a, *b;
@@ -240,7 +239,7 @@ int main(int argc, char **argv)
         if (wr && *wr)
             s_wrap = (unsigned)atoi(wr) & 3;
         q = [dev newCommandQueue];
-        if (!tum_load(dev, TEXUP_SHADERS, e && *e == '1')) {
+        if (!tum_load(dev, e && *e == '1')) {
             printf("FAIL: shaders\n");
             return 1;
         }

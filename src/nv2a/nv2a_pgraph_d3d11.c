@@ -12,7 +12,7 @@
  */
 
 #include "nv2a_pgraph_d3d11.h"
-#include "nv2a_regs.h"
+#include "nv2a_kelvin_methods.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>

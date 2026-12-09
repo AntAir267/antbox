@@ -11,11 +11,13 @@
  * decoded frame (about 30 a second), never one per draw, and nothing waits:
  * the filter goes into a command buffer submitted before the frame's.
  *
- *   Best   a light deblock (the WMV2 8x8 block edges), then FSRCNNX x2 on
- *          the luma (BO-245's LGPL shader files), chroma by ratio
- *   Cheap  the same deblock, then AMD FSR 1 (EASU 2x + RCAS, MIT) on the
- *          luma
+ *   FSR    a light deblock (the WMV2 8x8 block edges), then AMD FSR 1
+ *          (EASU 2x + RCAS, MIT) on the luma, chroma by the bilinear's
+ *          (the same passes graphics.texture_upscale runs)
  *   Off    nothing here is asked; the upload path is the one without it
+ *
+ * Until 2026-12-09 there were two: Cheap (this one) and Best (FSRCNNX, an
+ * LGPL neural network, removed); both old names select FSR.
  *
  * Nothing is written to disk. Races are untouched: the title stops its film
  * decoder while racing (BO-102), so no texture there passes the rule.
@@ -33,20 +35,17 @@ extern "C" {
 #endif
 
 enum nv2a_filmup_mode {
-    NV2A_FILMUP_OFF   = 0,
-    NV2A_FILMUP_CHEAP = 1,
-    NV2A_FILMUP_BEST  = 2,
+    NV2A_FILMUP_OFF = 0,
+    NV2A_FILMUP_FSR = 1,
     NV2A_FILMUP_MODES
 };
-const char *nv2a_filmup_mode_name(int mode);   /* "off", "cheap", "best" */
+const char *nv2a_filmup_mode_name(int mode);   /* "off", "fsr" */
 
 /* graphics.film_upscale; any thread. Before the first set_ call the mode is
  * RECOMP_GFX_FILM_UPSCALE's, else nv2a_filmup_default(). */
 void nv2a_filmup_set_mode(int mode);
 int  nv2a_filmup_mode(void);
-/* The built-in default on this machine: Best on desktops and on a Steam
- * Deck (BO-136: until the Deck's cost is measured there; Cheap is one
- * setting away), Cheap on Android and on ARM Linux boards. */
+/* The built-in default: Off in AntBox (nv2a_filmup.c says why). */
 int  nv2a_filmup_default(void);
 
 /* A backend that can run the filters says so once it is up; the overlay

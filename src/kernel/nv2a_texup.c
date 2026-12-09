@@ -37,7 +37,7 @@ static atomic_uint s_gen = 1;
 
 const char *nv2a_texup_algo_name(int algo)
 {
-    return algo == NV2A_TEXUP_FSRCNNX ? "fsrcnnx" : algo == NV2A_TEXUP_NNEDI3 ? "nnedi3" : "off";
+    return algo == NV2A_TEXUP_FSR ? "fsr" : "off";
 }
 
 /* The starting values: the environment (RECOMP_GFX_TEXTURE_UPSCALE and its
@@ -63,10 +63,10 @@ static void env_read(void)
             || !atomic_compare_exchange_strong(&s_env_read, &expect, 1))
         return;
     e = recomp_env(RENV_GFX_TEXUP);
-    if (e && !strcmp(e, "fsrcnnx"))
-        atomic_store(&s_algo, NV2A_TEXUP_FSRCNNX);
-    else if (e && !strcmp(e, "nnedi3"))
-        atomic_store(&s_algo, NV2A_TEXUP_NNEDI3);
+    /* fsrcnnx and nnedi3: the filters before 2026-12-09 (LGPL, removed). */
+    if (e && (!strcmp(e, "fsr") || !strcmp(e, "on") || !strcmp(e, "1")
+              || !strcmp(e, "fsrcnnx") || !strcmp(e, "nnedi3")))
+        atomic_store(&s_algo, NV2A_TEXUP_FSR);
     e = recomp_env(RENV_GFX_TEXUP_SCALE);
     if (e && e[0] == '4' && nv2a_texup_max_scale() >= 4)
         atomic_store(&s_scale, 4u);
@@ -339,52 +339,16 @@ void nv2a_texup_key_name(const struct nv2a_texup_key *k, char *out, size_t n)
              (unsigned long long)k->shaders, (unsigned)NV2A_TEXUP_POLICY);
 }
 
-static char     s_sh_dir[1024];
 static uint64_t s_sh_ver;
 
-void nv2a_texup_set_shaders(const char *dir, uint64_t version)
+void nv2a_texup_set_shaders(uint64_t version)
 {
-    snprintf(s_sh_dir, sizeof s_sh_dir, "%s", dir ? dir : "");
     s_sh_ver = version;
 }
 
 uint64_t nv2a_texup_shader_version(void)
 {
     return s_sh_ver;
-}
-
-static int has_version(const char *dir)
-{
-    char p[1200];
-    FILE *f;
-    snprintf(p, sizeof p, "%s/VERSION", dir);
-    f = fopen(p, "rb");
-    if (!f)
-        return 0;
-    fclose(f);
-    return 1;
-}
-
-int nv2a_texup_shader_dir(const char *const *cand, char *out, size_t n)
-{
-    const char *e = recomp_env(RENV_TEXUP_SHADERS);
-    if (e && *e) {
-        snprintf(out, n, "%s", e);
-        return has_version(out);
-    }
-    for (; cand && *cand; cand++) {
-        if ((*cand)[0] && has_version(*cand)) {
-            snprintf(out, n, "%s", *cand);
-            return 1;
-        }
-    }
-#if defined(XBOXRECOMP_TEXUP_SRC_DIR)
-    if (has_version(XBOXRECOMP_TEXUP_SRC_DIR)) {
-        snprintf(out, n, "%s", XBOXRECOMP_TEXUP_SRC_DIR);
-        return 1;
-    }
-#endif
-    return 0;
 }
 
 /* ── the governor ─────────────────────────────────────────────────────── */
@@ -605,18 +569,15 @@ int nv2a_texup_swap_fits(size_t bytes, size_t left, size_t full)
     return bytes <= left || left >= full;
 }
 
-/* ms per 64K texels of the pass's domain: Apple M5, 16-bit intermediates,
- * at the GPU's low clock (BO-245 phase 0, texup_gpu_check: the same job
- * took 0.43 to 1.5 ms as the clock moved; these are the slow end, the
- * governor's factor brings them down as it measures). NNEDI3: the
- * single-pass wrapper over bjin's nns16-win8x4 (BO-245n), 0.29-0.49 ms. */
+/* ms per 64K texels of the pass's domain (the output's, all three). [guess]
+ * from the old table (Apple M5, 16-bit intermediates, the GPU's low clock:
+ * recombine 0.04, the luma 0.03): EASU's 12 luma taps and the direction
+ * arithmetic about three recombines, RCAS's 5 taps one. Not measured yet;
+ * the governor's factor corrects them per algorithm as it measures. */
 static double s_cost[NV2A_TEXUP_PASSES] = {
-    [NV2A_TEXUP_P_LUMA]        = 0.03,
-    [NV2A_TEXUP_P_FSR_FEATURE] = 0.10,
-    [NV2A_TEXUP_P_FSR_MODEL]   = 0.10,
-    [NV2A_TEXUP_P_FSR_SUBCONV] = 0.11,
-    [NV2A_TEXUP_P_NNEDI3]      = 0.50,
-    [NV2A_TEXUP_P_RECOMBINE]   = 0.04,
+    [NV2A_TEXUP_P_EASU]      = 0.12,
+    [NV2A_TEXUP_P_RCAS]      = 0.04,
+    [NV2A_TEXUP_P_RECOMBINE] = 0.04,
 };
 
 void nv2a_texup_set_pass_cost(int pass, double ms)

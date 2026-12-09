@@ -6,69 +6,38 @@ not, and are included here under their original licences with their original
 copyright intact. They are other people's work and are credited as such.
 
 
-LGPL-2.1-or-later — extracted from xemu
----------------------------------------
+Formerly LGPL-2.1-or-later: the code extracted from xemu (now rewritten)
+------------------------------------------------------------------------
 
-  https://github.com/xemu-project/xemu
+  https://github.com/xemu-project/xemu ((c) espes, Jannik Vogel, Matt
+  Borgerson)
 
-  Files, with the copyright each one carries:
+  Until 2026-12-09 the MCPX APU sources in src/apu/ (apu_core.c, apu_dsp.c,
+  apu_vp.c, apu_regs.h, apu_state.h, apu_debug.h, apu_shim.h, fpconv.h,
+  apu.h) and src/nv2a/nv2a_regs.h, nv2a_core.c and nv2a_state.h came from
+  xemu under the GNU Lesser General Public License 2.1 or later. Ant decided
+  (2026-12-09) that AntBox rewrites them in its own code from the hardware's
+  behaviour, clean room: a behaviour spec in our own words first (the
+  handoff notes), code from the spec, no line or comment copied. Register
+  offsets, field masks and sizes are hardware facts and keep their values
+  and the names the code always used. What became of each:
+    src/apu/apu_vp.c     replaced by apu_voice.c/.h (from the measurements
+                         of xemu PR #3105; see "The voice processor" below)
+    src/apu/apu_core.c, apu_dsp.c, apu.h   rewritten
+    src/apu/apu_regs.h   rewritten: the names in use, each value and C type
+                         asserted equal by tests/apu_regs_check
+    src/apu/apu_state.h, apu_debug.h, apu_shim.h   rewritten, with only
+                         what is used
+    src/apu/fpconv.h     removed (unused)
+    src/nv2a/nv2a_core.c, nv2a_state.h, nv2a_regs.h   removed (dead code);
+                         the 37 Kelvin method offsets the frozen D3D11 path
+                         reads are in nv2a_kelvin_methods.h, checked against
+                         nxdk's pbkit nv_regs.h (MIT)
+  No LGPL-2.1 code is in this repository from that commit on (the history
+  before it still has it), so LICENSES/LGPL-2.1.txt went with it.
 
-    src/apu/apu_core.c    MCPX APU core
-                          (c) 2012 espes; 2018-2019 Jannik Vogel;
-                          2019-2025 Matt Borgerson
-    src/apu/apu_dsp.c     MCPX APU DSP (GP/EP)
-                          (c) 2012 espes; 2019-2025 Matt Borgerson
-    src/apu/apu_regs.h    (c) 2012 espes; 2018-2019 Jannik Vogel;
-                          2019-2021 Matt Borgerson
-    src/apu/apu_state.h   (c) 2012 espes; 2018-2019 Jannik Vogel;
-                          2019-2025 Matt Borgerson
-    src/apu/apu_debug.h   (c) 2020-2021 Matt Borgerson
-    src/apu/fpconv.h      (c) 2020-2025 Matt Borgerson
-    src/apu/apu.h         the APU code's public API; the file says
-                          "Extracted from xemu (LGPL v2+)" and names no
-                          copyright holder, so it is listed here with the
-                          files above
-    src/nv2a/nv2a_regs.h  NV2A register definitions
-                          (c) 2012 espes; 2015 Jannik Vogel
-    src/nv2a/nv2a_core.c  NV2A register handlers, adapted from xemu's
-                          hw/xbox/nv2a/nv2a.c
-                          (c) 2012 espes; 2015 Jannik Vogel;
-                          2018-2025 Matt Borgerson
-    src/nv2a/nv2a_state.h NV2A state, adapted from xemu's
-                          hw/xbox/nv2a/nv2a_int.h
-                          (c) 2012 espes; 2015 Jannik Vogel;
-                          2018-2025 Matt Borgerson
-
-  src/apu/apu_state.h also holds one piece that is NOT under this licence:
-  the ADPCM decoder (see "BSD-3-Clause" below). The HRTF filter of xemu's
-  hw/xbox/mcpx/apu/vp/hrtf.h it used to hold went with the voice processor
-  (see "The voice processor" below).
-
-  The upstream files say "version 2 of the License, or (at your option) any
-  later version" of the GNU Lesser General Public License; that wording is
-  kept in each file here. src/nv2a/nv2a_core.c and nv2a_state.h carry a short
-  form of it ("LGPL v2+") and build into the xbox_nv2a library, which the
-  toolkit's umbrella target links; a program that calls nothing in it (the
-  Burnout 3 port) ends up without that code.
-
-  src/apu/apu_shim.h is this project's own file but is released under the
-  same licence, because it exists only to host the extracted APU code.
-
-  Licensed under the GNU Lesser General Public License, version 2.1 or (at
-  your option) any later version. The full text is in LICENSES/LGPL-2.1.txt;
-  the canonical copy is
-  https://www.gnu.org/licenses/old-licenses/lgpl-2.1.txt
-
-  These files keep their own licence. Linking against them from MIT or
-  proprietary code is expressly permitted by the LGPL — that is what
-  distinguishes it from the GPL. What the LGPL asks in return is that the
-  notices stay, that the source stays available, and that a user can relink
-  against a modified version. For the source, this repository is that. A
-  program distributed in binary form that links these files must carry this
-  notice and the licence text, and must come with the complete source of the
-  release it was built from (this repository at the release's commit, and
-  the build scripts of the program), so that whoever has it can change these
-  files and build the program again.
+  The ADPCM decoder those files carried was never LGPL; it is now in
+  src/apu/apu_adpcm.h (see "BSD-3-Clause" below).
 
 
 BSD-3-Clause — ADPCM decoder from ADPCM-XQ (through xemu)
@@ -76,7 +45,7 @@ BSD-3-Clause — ADPCM decoder from ADPCM-XQ (through xemu)
 
   https://github.com/dbry/adpcm-xq
 
-  src/apu/apu_state.h, adpcm_decode_block() and its tables: taken from xemu's
+  src/apu/apu_adpcm.h, adpcm_decode_block() and its tables: taken from xemu's
   hw/xbox/mcpx/apu/vp/adpcm.h, which is the ADPCM-XQ decoder,
   Copyright (c) David Bryant, all rights reserved. Its licence, which must be
   reproduced with binaries, is LICENSES/ADPCM-XQ-BSD-3-Clause.txt.
@@ -116,13 +85,12 @@ The DSP processors' state — this project's own (xemu's GPL declarations remove
   ("Copyright (c) 2015 espes ... Adapted from Hatari DSP M56001 emulation"),
   not LGPL. They were declarations only, and nothing in them was ever read:
   the toolkit runs no DSP program. They are removed, and the constants with
-  them. What stands in their place (ApuDspUnit, ApuDspStandIn) is this
-  project's own: a marker that a processor was set up, and nothing else.
+  them. The markers that stood in their place (ApuDspUnit, ApuDspStandIn)
+  were removed too, on 2026-12-09: nothing read them.
 
   xemu's DSP56300 interpreter itself (hw/xbox/mcpx/apu/dsp: dsp.c, dsp_cpu.c,
   the instruction emulation, GPL-2.0-or-later) was never in this repository:
-  src/apu/apu_dsp.c is a stand-in written against the LGPL apu.c, with no
-  code from it.
+  src/apu/apu_dsp.c (MIT) runs no DSP program and holds no code from it.
 
   A comparison of every source file here against the 148 C sources and
   headers of xemu's hw/xbox (2026-10-12, exact lines) finds lines in common
@@ -233,14 +201,15 @@ MIT - Super-xBR (2D art scaler)
   THE SOFTWARE.
 
 
-MIT - AMD FidelityFX Super Resolution 1 (film upscaler, BO-136)
----------------------------------------------------------------
+MIT - AMD FidelityFX Super Resolution 1 (film and texture upscaler)
+-------------------------------------------------------------------
 
   EASU and RCAS of AMD's FSR 1.0.2, as agyild's mpv port runs them on one
   plane (MIT, https://gist.github.com/agyild), written here as compute
   passes in src/d3d/film_shaders (film_easu.comp, film_rcas.comp) and
   compiled into the program through src/d3d/nv2a_filmup_shaders.h. Used by
-  graphics.film_upscale's Cheap mode. The notice, which this file carries
+  graphics.film_upscale (BO-136) and graphics.texture_upscale (BO-245).
+  The notice, which this file carries
   with every binary:
 
   Copyright (c) 2021 Advanced Micro Devices, Inc. All rights reserved.
@@ -455,8 +424,9 @@ MIT - code adapted from other Xbox recompilation projects
       (2b42acf00944), Eric Moffett (875a825c31c5, fcf1dbb22a1e,
       f6bd4aaeefb8, 25af649c4; upstream #387), rtaranu (4ac621e0e5e2;
       upstream #367), Alok K. Dhir (8c451f0cfa) and Mark P (46a36953a).
-      Those to the xemu-derived APU files are under those files' licence
-      here (LGPL-2.1-or-later, above); none of them is xemu code.
+      They are MIT, as their forks are; those that sat in the xemu-derived
+      APU files were carried under those files' LGPL until the files were
+      rewritten (2026-12-09), and are MIT with them now. None is xemu code.
     Forks of https://github.com/sp00nznet/xboxrecomp (MIT, the same
       licence and lineage as this repository), taken in the 2026-12-08
       kernel sweep; each change names its commit in a comment:
@@ -568,24 +538,20 @@ The voice processor — this project's own (replaced xemu's LGPL apu_vp.c)
   was copied. The old apu_vp.c was used only as a compiled black box, to
   compare its output with the new code's (tools/apu_vp_compare).
 
-  The voice processor still includes src/apu/apu_state.h, apu_regs.h and the
-  other LGPL headers above for the shared APU state, so the program it is in
-  keeps those files' obligations until they are replaced too.
+  The shared APU headers it includes (apu_state.h, apu_regs.h and the rest)
+  were rewritten the same day (see "Formerly LGPL-2.1-or-later" above), so
+  the voice path carries no LGPL obligation.
 
 
-LGPL-3.0-or-later — texture upscaler shaders (third_party/upscale_shaders)
+Formerly LGPL-3.0-or-later — texture upscaler shaders (removed 2026-12-09)
 --------------------------------------------------------------------------
 
-  FSRCNNX_x2_8-0-4-1.glsl, (c) 2017-2021 igv
-  (https://github.com/igv/FSRCNN-TensorFlow, release 1.1), and
-  nnedi3-nns16-win8x4.hook from bjin's NNEDI3 prescalers
-  (https://github.com/bjin/mpv-prescalers, LGPL-3.0-or-later; NNEDI3 by
-  tritical), with the compute wrappers generated from them. Separate files loaded at runtime by graphics.texture_upscale; not
-  compiled into any binary. Provenance, hashes, changes and how to replace
-  them: third_party/upscale_shaders/NOTICE.md; licence texts:
-  third_party/upscale_shaders/COPYING.LESSER and COPYING.
-  graphics.film_upscale's Best mode (BO-136) runs the same FSRCNNX files
-  on the films' frames.
+  third_party/upscale_shaders held FSRCNNX_x2_8-0-4-1.glsl ((c) 2017-2021
+  igv) and bjin's nnedi3-nns16-win8x4.hook (NNEDI3 by tritical), with
+  compute wrappers generated from them, loaded at runtime by
+  graphics.texture_upscale and graphics.film_upscale's Best mode. All of it
+  was deleted on 2026-12-09; both settings now run AMD FSR 1 (MIT, above),
+  compiled in. No file of AntBox carries the LGPL-3.0 any more.
 
 
 BSD-3-Clause — miniupnpc (third_party/miniupnpc)

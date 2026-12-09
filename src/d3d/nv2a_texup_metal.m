@@ -2,7 +2,8 @@
  * nv2a_texup_metal.m - the texture upscalers on Metal; see nv2a_texup_metal.h
  * and nv2a_texup.h. Manual retain/release, as nv2a_pb_metal.m.
  *
- * A job is a list of steps (luma, the model's passes, the recombine), each
+ * A job is a list of steps (FSR 1's EASU and RCAS, the recombine; the film
+ * filter's passes, nv2a_filmup_shaders.h, compiled in), each
  * a compute pass over a domain of rows; a chunk is a range of one step's
  * rows, one dispatch. A step starts only when the one before is complete
  * (they are encoded in order in serial compute encoders, so the GPU runs
@@ -10,6 +11,8 @@
  */
 #import "nv2a_texup_metal.h"
 #include "nv2a_texup.h"
+#include "nv2a_filmup.h"
+#include "nv2a_filmup_shaders.h"
 
 #include <mach/mach_time.h>
 #include <pthread.h>
@@ -21,17 +24,9 @@
 
 #define LOGP "[TEXUP] "
 
-enum {
-    PIPE_LUMA, PIPE_RECOMBINE, PIPE_NNEDI3,
-    PIPE_FSR0,                       /* + 0..12 */
-    PIPE_N = PIPE_FSR0 + 13
-};
-static const char *const k_pipe_file[PIPE_N] = {
-    "luma", "recombine", "nnedi3",
-    "fsrcnnx_00", "fsrcnnx_01", "fsrcnnx_02", "fsrcnnx_03", "fsrcnnx_04", "fsrcnnx_05",
-    "fsrcnnx_06", "fsrcnnx_07", "fsrcnnx_08", "fsrcnnx_09", "fsrcnnx_10", "fsrcnnx_11",
-    "fsrcnnx_12",
-};
+enum { PIPE_EASU, PIPE_RCAS, PIPE_RECOMBINE, PIPE_N };
+static const int k_pipe_film[PIPE_N] = { FILM_P_EASU, FILM_P_RCAS, FILM_P_RECOMBINE };
+static const char *const k_pipe_name[PIPE_N] = { "easu", "rcas", "recombine" };
 
 static id<MTLComputePipelineState> s_pipe[PIPE_N];
 static id<MTLSamplerState>         s_point;
@@ -78,9 +73,10 @@ int tum_state(void)
     return atomic_load(&s_state);
 }
 
-int tum_load(id<MTLDevice> dev, const char *dir, int fp32)
+int tum_load(id<MTLDevice> dev, int fp32)
 {
     int i, ok = 1;
+    nv2a_texup_set_shaders(NV2A_FILMUP_SHADERS_VERSION);
     @autoreleasepool {
         MTLCompileOptions *opt = [[MTLCompileOptions alloc] init];
         MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
@@ -92,19 +88,12 @@ int tum_load(id<MTLDevice> dev, const char *dir, int fp32)
             opt.mathMode = MTLMathModeSafe;
         for (i = 0; i < PIPE_N && ok; i++) {
             NSError *err = nil;
-            NSString *path = [NSString stringWithFormat:@"%s/%s.metal", dir, k_pipe_file[i]];
-            NSString *src = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding
-                                                         error:&err];
+            NSString *src = [NSString stringWithUTF8String:k_film_msl[k_pipe_film[i]]];
             id<MTLLibrary> lib;
             id<MTLFunction> fn;
-            if (!src) {
-                fprintf(stderr, LOGP "cannot read %s\n", [path UTF8String]);
-                ok = 0;
-                break;
-            }
             lib = [dev newLibraryWithSource:src options:opt error:&err];
             if (!lib) {
-                fprintf(stderr, LOGP "%s: %s\n", k_pipe_file[i],
+                fprintf(stderr, LOGP "%s: %s\n", k_pipe_name[i],
                         [[err localizedDescription] UTF8String]);
                 ok = 0;
                 break;
@@ -114,7 +103,7 @@ int tum_load(id<MTLDevice> dev, const char *dir, int fp32)
             [fn release];
             [lib release];
             if (!s_pipe[i]) {
-                fprintf(stderr, LOGP "%s: no pipeline: %s\n", k_pipe_file[i],
+                fprintf(stderr, LOGP "%s: no pipeline: %s\n", k_pipe_name[i],
                         err ? [[err localizedDescription] UTF8String] : "?");
                 ok = 0;
             }
@@ -131,26 +120,25 @@ int tum_load(id<MTLDevice> dev, const char *dir, int fp32)
     }
     s_fp32 = fp32;
     atomic_store(&s_state, ok && s_point ? 1 : -1);
-    fprintf(stderr, LOGP "shaders from %s: %s\n", dir, ok ? "ready" : "failed");
+    fprintf(stderr, LOGP "FSR 1 shaders: %s\n", ok ? "ready" : "failed");
     return ok;
 }
 
 typedef struct {
     id<MTLDevice> dev;
-    char dir[1024];
     int fp32;
 } LoadArg;
 
 static void *load_main(void *p)
 {
     LoadArg *a = (LoadArg *)p;
-    tum_load(a->dev, a->dir, a->fp32);
+    tum_load(a->dev, a->fp32);
     [a->dev release];
     free(a);
     return NULL;
 }
 
-void tum_load_async(id<MTLDevice> dev, const char *dir, int fp32)
+void tum_load_async(id<MTLDevice> dev, int fp32)
 {
     static int started;
     pthread_t th;
@@ -158,13 +146,13 @@ void tum_load_async(id<MTLDevice> dev, const char *dir, int fp32)
     if (started)
         return;
     started = 1;
+    nv2a_texup_set_shaders(NV2A_FILMUP_SHADERS_VERSION);   /* before any cache key */
     a = (LoadArg *)calloc(1, sizeof *a);
     if (!a) {
         atomic_store(&s_state, -1);
         return;
     }
     a->dev = [dev retain];
-    snprintf(a->dir, sizeof a->dir, "%s", dir);
     a->fp32 = fp32;
     if (pthread_create(&th, NULL, load_main, a) != 0) {
         [dev release];
@@ -239,72 +227,28 @@ static Step *add(TumJob *j, int pipe, int cls, uint32_t dw, uint32_t dh, uint32_
     return s;
 }
 
-/* One 2x round: in (BGRA8, w x h) to out (BGRA8, 2w x 2h). 0: no memory. */
+/* One 2x round: in (BGRA8, w x h) to out (BGRA8, 2w x 2h): EASU's 2x luma,
+ * RCAS over it, the colour back. 0: no memory. */
 static int round2x(TumJob *j, id<MTLDevice> dev, id<MTLTexture> in, id<MTLTexture> out,
                    uint32_t w, uint32_t h)
 {
-    id<MTLTexture> y = scratch(j, dev, w, h);
+    id<MTLTexture> e2 = scratch(j, dev, w * 2, h * 2), r2 = scratch(j, dev, w * 2, h * 2);
     Step *s;
-    if (!y)
+    if (!e2 || !r2)
         return 0;
-    s = add(j, PIPE_LUMA, NV2A_TEXUP_P_LUMA, w, h, w, h, 16);
+    s = add(j, PIPE_EASU, NV2A_TEXUP_P_EASU, w * 2, h * 2, w, h, 16);
     s->in[0] = in;
     s->nin = 1;
-    s->out = y;
-    if (j->algo == NV2A_TEXUP_FSRCNNX) {
-        /* FEATURE1 FEATURE2 MODEL21 MODEL22 MODEL1 MODEL2; RES1 and RES2
-         * reuse MODEL21/22, SUBCONV1 MODEL1 (each is dead by then). */
-        id<MTLTexture> f1 = scratch(j, dev, w, h), f2 = scratch(j, dev, w, h);
-        id<MTLTexture> a1 = scratch(j, dev, w, h), a2 = scratch(j, dev, w, h);
-        id<MTLTexture> b1 = scratch(j, dev, w, h), b2 = scratch(j, dev, w, h);
-        static const int cls[13] = {
-            NV2A_TEXUP_P_FSR_FEATURE, NV2A_TEXUP_P_FSR_FEATURE,
-            NV2A_TEXUP_P_FSR_MODEL, NV2A_TEXUP_P_FSR_MODEL, NV2A_TEXUP_P_FSR_MODEL,
-            NV2A_TEXUP_P_FSR_MODEL, NV2A_TEXUP_P_FSR_MODEL, NV2A_TEXUP_P_FSR_MODEL,
-            NV2A_TEXUP_P_FSR_MODEL, NV2A_TEXUP_P_FSR_MODEL, NV2A_TEXUP_P_FSR_MODEL,
-            NV2A_TEXUP_P_FSR_MODEL, NV2A_TEXUP_P_FSR_SUBCONV,
-        };
-        id<MTLTexture> io[13][4] = {
-            /* inputs..., output last in [3] */
-            { y, nil, nil, f1 }, { y, nil, nil, f2 },
-            { f1, f2, nil, a1 }, { f1, f2, nil, a2 },
-            { a1, a2, nil, b1 }, { a1, a2, nil, b2 },
-            { b1, b2, nil, a1 }, { b1, b2, nil, a2 },
-            { a1, a2, nil, b1 }, { a1, a2, nil, b2 },
-            { b1, b2, f1, a1 }, { b1, b2, f2, a2 },
-            { a1, a2, nil, b1 },
-        };
-        int i, k;
-        if (!f1 || !f2 || !a1 || !a2 || !b1 || !b2)
-            return 0;
-        for (i = 0; i < 13; i++) {
-            s = add(j, PIPE_FSR0 + i, cls[i], w, h, w, h, 16);
-            for (k = 0; k < 3 && io[i][k]; k++)
-                s->in[k] = io[i][k];
-            s->nin = k;
-            s->out = io[i][3];
-        }
-        s = add(j, PIPE_RECOMBINE, NV2A_TEXUP_P_RECOMBINE, w * 2, h * 2, w, h, 16);
-        s->in[0] = in;
-        s->in[1] = b1;               /* SUBCONV1 */
-        s->nin = 2;
-        s->out = out;
-        s->mode = 0;
-    } else {
-        id<MTLTexture> y2 = scratch(j, dev, w * 2, h * 2);
-        if (!y2)
-            return 0;
-        s = add(j, PIPE_NNEDI3, NV2A_TEXUP_P_NNEDI3, w, h, w, h, 16);
-        s->in[0] = y;
-        s->nin = 1;
-        s->out = y2;
-        s = add(j, PIPE_RECOMBINE, NV2A_TEXUP_P_RECOMBINE, w * 2, h * 2, w, h, 16);
-        s->in[0] = in;
-        s->in[1] = y2;
-        s->nin = 2;
-        s->out = out;
-        s->mode = 1;
-    }
+    s->out = e2;
+    s = add(j, PIPE_RCAS, NV2A_TEXUP_P_RCAS, w * 2, h * 2, w * 2, h * 2, 16);
+    s->in[0] = e2;
+    s->nin = 1;
+    s->out = r2;
+    s = add(j, PIPE_RECOMBINE, NV2A_TEXUP_P_RECOMBINE, w * 2, h * 2, w, h, 16);
+    s->in[0] = in;
+    s->in[1] = r2;
+    s->nin = 2;
+    s->out = out;
     return 1;
 }
 
@@ -330,7 +274,7 @@ TumJob *tum_job_new(id<MTLDevice> dev, id<MTLTexture> src, uint32_t w, uint32_t 
                     uint32_t levels, int algo, unsigned scale, unsigned wrap)
 {
     TumJob *j;
-    if (tum_state() != 1 || (algo != NV2A_TEXUP_FSRCNNX && algo != NV2A_TEXUP_NNEDI3)
+    if (tum_state() != 1 || algo != NV2A_TEXUP_FSR
             || (scale != 2 && scale != 4) || !src)
         return NULL;
     j = (TumJob *)calloc(1, sizeof *j);
@@ -657,8 +601,6 @@ id<MTLTexture> tum_job_scratch(const TumJob *j, int i)
 
 /* ── films (BO-136) ───────────────────────────────────────────────────── */
 
-#include "nv2a_filmup.h"
-#include "nv2a_filmup_shaders.h"
 
 static id<MTLComputePipelineState> s_fpipe[FILM_P_N];
 static id<MTLSamplerState>         s_fpoint;
@@ -728,7 +670,7 @@ void tum_film_load_async(id<MTLDevice> dev)
 }
 
 #define FILM_RING 3
-enum { FS_D1, FS_D2, FS_Y, FS_F1, FS_F2, FS_A1, FS_A2, FS_B1, FS_B2, FS_E2, FS_R2, FS_N };
+enum { FS_D1, FS_D2, FS_E2, FS_R2, FS_N };
 
 struct TumFilm {
     id<MTLDevice>  dev;
@@ -818,7 +760,6 @@ id<MTLTexture> tum_film_encode(TumFilm *f, id<MTLCommandBuffer> cb, id<MTLTextur
     id<MTLComputeCommandEncoder> e;
     id<MTLTexture> out, in[3];
     uint32_t w, h, i;
-    int best;
     if (ran)
         *ran = NV2A_FILMUP_OFF;
     if (sample)
@@ -827,12 +768,7 @@ id<MTLTexture> tum_film_encode(TumFilm *f, id<MTLCommandBuffer> cb, id<MTLTextur
         return nil;
     w = f->w;
     h = f->h;
-    best = mode == NV2A_FILMUP_BEST && tum_state() == 1;
     for (i = 0; i < FS_N; i++) {
-        if ((i >= FS_Y && i <= FS_B2) && !best)
-            continue;
-        if ((i == FS_E2 || i == FS_R2) && best)
-            continue;
         if (!film_s(f, (int)i))
             return nil;
     }
@@ -854,41 +790,15 @@ id<MTLTexture> tum_film_encode(TumFilm *f, id<MTLCommandBuffer> cb, id<MTLTextur
     film_dispatch(e, s_fpipe[FILM_P_DEBLOCK], s_fpoint, in, 2, f->s[FS_D1], w, h, w, h, 0);
     in[0] = src; in[1] = f->s[FS_D1];
     film_dispatch(e, s_fpipe[FILM_P_DEBLOCK], s_fpoint, in, 2, f->s[FS_D2], w, h, w, h, 1);
-    if (best) {
-        /* BO-245's passes: the luma, FSRCNNX's 13 hooks, its recombine. */
-        static const int io[13][4] = {
-            { FS_Y, -1, -1, FS_F1 }, { FS_Y, -1, -1, FS_F2 },
-            { FS_F1, FS_F2, -1, FS_A1 }, { FS_F1, FS_F2, -1, FS_A2 },
-            { FS_A1, FS_A2, -1, FS_B1 }, { FS_A1, FS_A2, -1, FS_B2 },
-            { FS_B1, FS_B2, -1, FS_A1 }, { FS_B1, FS_B2, -1, FS_A2 },
-            { FS_A1, FS_A2, -1, FS_B1 }, { FS_A1, FS_A2, -1, FS_B2 },
-            { FS_B1, FS_B2, FS_F1, FS_A1 }, { FS_B1, FS_B2, FS_F2, FS_A2 },
-            { FS_A1, FS_A2, -1, FS_B1 },
-        };
-        int k, n;
-        in[0] = f->s[FS_D2];
-        film_dispatch(e, s_pipe[PIPE_LUMA], s_point, in, 1, f->s[FS_Y], w, h, w, h, 0);
-        for (i = 0; i < 13; i++) {
-            for (n = 0, k = 0; k < 3 && io[i][k] >= 0; k++, n++)
-                in[k] = f->s[io[i][k]];
-            film_dispatch(e, s_pipe[PIPE_FSR0 + i], s_point, in, n, f->s[io[i][3]], w, h, w,
-                          h, 0);
-        }
-        in[0] = f->s[FS_D2]; in[1] = f->s[FS_B1];
-        film_dispatch(e, s_pipe[PIPE_RECOMBINE], s_point, in, 2, out, w * 2, h * 2, w, h, 0);
-    } else {
-        in[0] = f->s[FS_D2];
-        film_dispatch(e, s_fpipe[FILM_P_EASU], s_fpoint, in, 1, f->s[FS_E2], w * 2, h * 2, w,
-                      h, 0);
-        in[0] = f->s[FS_E2];
-        film_dispatch(e, s_fpipe[FILM_P_RCAS], s_fpoint, in, 1, f->s[FS_R2], w * 2, h * 2,
-                      w * 2, h * 2, 0);
-        in[0] = f->s[FS_D2]; in[1] = f->s[FS_R2];
-        film_dispatch(e, s_fpipe[FILM_P_RECOMBINE], s_fpoint, in, 2, out, w * 2, h * 2, w, h,
-                      0);
-    }
+    in[0] = f->s[FS_D2];
+    film_dispatch(e, s_fpipe[FILM_P_EASU], s_fpoint, in, 1, f->s[FS_E2], w * 2, h * 2, w, h, 0);
+    in[0] = f->s[FS_E2];
+    film_dispatch(e, s_fpipe[FILM_P_RCAS], s_fpoint, in, 1, f->s[FS_R2], w * 2, h * 2, w * 2,
+                  h * 2, 0);
+    in[0] = f->s[FS_D2]; in[1] = f->s[FS_R2];
+    film_dispatch(e, s_fpipe[FILM_P_RECOMBINE], s_fpoint, in, 2, out, w * 2, h * 2, w, h, 0);
     [e endEncoding];
     if (ran)
-        *ran = best ? NV2A_FILMUP_BEST : NV2A_FILMUP_CHEAP;
+        *ran = NV2A_FILMUP_FSR;
     return out;
 }

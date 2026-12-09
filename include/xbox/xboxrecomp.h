@@ -50,9 +50,8 @@
 #include "xinput_xbox.h"        /* XInput compatibility */
 #include "apu.h"                /* MCPX APU public API */
 
-/* NV2A headers */
-#include "nv2a_state.h"         /* NV2A GPU state */
-#include "nv2a_regs.h"          /* NV2A register definitions */
+/* NV2A headers. nv2a_state.h and nv2a_regs.h (xemu, LGPL) were dead code and are gone
+ * (2026-12-09); no game used them through this header. */
 #include "qemu_shim.h"          /* QEMU type abstraction */
 
 #endif /* XBOXRECOMP_H */

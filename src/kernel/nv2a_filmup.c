@@ -17,12 +17,13 @@ static atomic_int s_supported;
 
 const char *nv2a_filmup_mode_name(int mode)
 {
-    return mode == NV2A_FILMUP_BEST ? "best" : mode == NV2A_FILMUP_CHEAP ? "cheap" : "off";
+    return mode == NV2A_FILMUP_FSR ? "fsr" : "off";
 }
 
-/* Off unless asked for (antbox): the project's rule is that enhancements come from
- * rendering, never from AI upscaling, and Best is FSRCNNX, a neural network.
- * takedawn's default was Best (Cheap on ARM). */
+/* Off unless asked for (antbox). Until 2026-12-09 the project's rule (no AI
+ * upscaling) kept it off because Best was FSRCNNX, a neural network; FSR 1
+ * is not one, so the default is now only a choice. takedawn's default was
+ * Best (Cheap on ARM). */
 int nv2a_filmup_default(void)
 {
     return NV2A_FILMUP_OFF;
@@ -33,10 +34,11 @@ static int from_env(void)
     const char *e = recomp_env(RENV_GFX_FILMUP);
     if (e && (!strcmp(e, "off") || !strcmp(e, "0")))
         return NV2A_FILMUP_OFF;
-    if (e && (!strcmp(e, "cheap") || !strcmp(e, "1")))
-        return NV2A_FILMUP_CHEAP;
-    if (e && (!strcmp(e, "best") || !strcmp(e, "2")))
-        return NV2A_FILMUP_BEST;
+    /* cheap and best (1, 2): the two modes before 2026-12-09; Best's FSRCNNX
+     * (LGPL) was removed, both are FSR now. */
+    if (e && (!strcmp(e, "fsr") || !strcmp(e, "on") || !strcmp(e, "1") || !strcmp(e, "cheap")
+              || !strcmp(e, "best") || !strcmp(e, "2")))
+        return NV2A_FILMUP_FSR;
     return nv2a_filmup_default();
 }
 
@@ -122,8 +124,8 @@ void nv2a_filmup_flip(uint64_t flip, double frame_ms)
         const char *e = recomp_env(RENV_FILMUP_AB);
         ab = e ? atoi(e) : 0;
     }
-    if (ab > 0)   /* RECOMP_DEBUG=filmup_ab=n: off, cheap, best, n flips each */
-        atomic_store(&s_mode, (int)((flip / (uint64_t)ab) % 3u));
+    if (ab > 0)   /* RECOMP_DEBUG=filmup_ab=n: off, fsr, n flips each */
+        atomic_store(&s_mode, (int)((flip / (uint64_t)ab) % (uint64_t)NV2A_FILMUP_MODES));
     if (frame_ms <= 0 || frame_ms > 1000)
         return;
     if (total != s_seen_total) {

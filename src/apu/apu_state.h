@@ -1,192 +1,53 @@
 /*
- * MCPX APU State Structures (adapted from xemu)
+ * The APU's state: one MCPXAPUState holds the register file, the frame
+ * thread's bookkeeping, the voice processor's own state and the output
+ * stage's buffers. apu_core.c owns it; apu_voice.c and apu_dsp.c work on it.
  *
- * Copyright (c) 2012 espes
- * Copyright (c) 2018-2019 Jannik Vogel
- * Copyright (c) 2019-2025 Matt Borgerson
- *
- * This library is free software; you can redistribute it and/or
- * modify it under the terms of the GNU Lesser General Public
- * License as published by the Free Software Foundation; either
- * version 2 of the License, or (at your option) any later version.
- *
- * This library is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
- * Lesser General Public License for more details.
- *
- * You should have received a copy of the GNU Lesser General Public
- * License along with this library; if not, see <http://www.gnu.org/licenses/>.
+ * AntBox's own file (MIT, see LICENSE), 2026-12-09. It replaced the
+ * xemu-derived state header (LGPL); the field names the toolkit's APU code
+ * uses are kept, and fields nothing used (worker-thread dispatch, the GP/EP
+ * register files and DSP markers, QEMU device and memory-region members,
+ * the throttle statistics) are gone.
  */
-
 #pragma once
 
 #include "apu_shim.h"
 #include "apu_regs.h"
 #include "apu_debug.h"
-
-/* ============================================================
- * The two DSP processors (GP, EP)
- *
- * Neither is emulated: apu_dsp.c mixes the bins itself and runs no DSP
- * program. All that is kept of a processor is a marker that it was set up,
- * which the GP/EP state below points at. This is this project's own
- * declaration; nothing of xemu's DSP56300 core (hw/xbox/mcpx/apu/dsp, GPL)
- * is here, neither its state nor its sizes.
- * ============================================================ */
-
-typedef enum ApuDspUnit {
-    APU_DSP_UNIT_GLOBAL = 1,    /* GP: effects */
-    APU_DSP_UNIT_ENCODE = 2,    /* EP: the output encoder */
-} ApuDspUnit;
-
-typedef struct ApuDspStandIn {
-    ApuDspUnit unit;
-} ApuDspStandIn;
-
-/* ============================================================
- * The voice processor's per-voice state: apu_voice.h (this project's own,
- * MIT; the voice processor itself is apu_voice.c). xemu's HRTF filter
- * (vp/hrtf.h) and its resampler state are no longer here.
- * ============================================================ */
-
-#include "apu_voice.h"
-
-/* ============================================================
- * ADPCM Decoder - from vp/adpcm.h
- * ============================================================ */
-
-static inline int adpcm_decode_block(int16_t *outbuf, const uint8_t *inbuf,
-                                      size_t inbufsize, int channels) {
-    #define ADPCM_CLIP(data, mn, mx) \
-        if ((data) > (mx)) data = mx; \
-        else if ((data) < (mn)) data = mn;
-
-    static const uint16_t step_table[89] = {
-        7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,
-        34,37,41,45,50,55,60,66,73,80,88,97,107,118,130,143,
-        157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,
-        724,796,876,963,1060,1166,1282,1411,1552,1707,1878,2066,2272,2499,2749,3024,
-        3327,3660,4026,4428,4871,5358,5894,6484,7132,7845,8630,9493,10442,11487,12635,13899,
-        15289,16818,18500,20350,22385,24623,27086,29794,32767
-    };
-    static const int index_table[] = { -1, -1, -1, -1, 2, 4, 6, 8 };
-
-    int samples = 1, chunks;
-    int32_t pcmdata[2];
-    int8_t index[2];
-
-    if (inbufsize < (uint32_t)channels * 4) return 0;
-
-    for (int ch = 0; ch < channels; ch++) {
-        *outbuf++ = pcmdata[ch] = (int16_t)(inbuf[0] | (inbuf[1] << 8));
-        /* The fourth header byte is RESERVED, not validated: the MCPX does not
-         * refuse a block over it, and titles ship blocks where it is non-zero
-         * (Jet Set Radio Future ends every ADPCM buffer in a 0x08 pad, and
-         * 3.5-4.4% of its blocks were silenced by this test). The step index
-         * is clamped for the same reason -- and it must be clamped, not
-         * trusted, because step_table has 89 entries. Refusing either returned
-         * 0 AFTER the first sample of each channel had been written. */
-        index[ch] = (int8_t)inbuf[2];
-        ADPCM_CLIP(index[ch], 0, 88);
-        inbufsize -= 4;
-        inbuf += 4;
-    }
-
-    chunks = (int)(inbufsize / (channels * 4));
-    samples += chunks * 8;
-
-    while (chunks--) {
-        for (int ch = 0; ch < channels; ++ch) {
-            for (int i = 0; i < 4; ++i) {
-                int step = step_table[index[ch]], delta = step >> 3;
-                if (*inbuf & 1) delta += (step >> 2);
-                if (*inbuf & 2) delta += (step >> 1);
-                if (*inbuf & 4) delta += step;
-                if (*inbuf & 8) delta = -delta;
-                pcmdata[ch] += delta;
-                index[ch] += index_table[*inbuf & 0x7];
-                ADPCM_CLIP(index[ch], 0, 88);
-                ADPCM_CLIP(pcmdata[ch], -32768, 32767);
-                outbuf[i * 2 * channels] = (int16_t)pcmdata[ch];
-
-                step = step_table[index[ch]]; delta = step >> 3;
-                if (*inbuf & 0x10) delta += (step >> 2);
-                if (*inbuf & 0x20) delta += (step >> 1);
-                if (*inbuf & 0x40) delta += step;
-                if (*inbuf & 0x80) delta = -delta;
-                pcmdata[ch] += delta;
-                index[ch] += index_table[(*inbuf >> 4) & 0x7];
-                ADPCM_CLIP(index[ch], 0, 88);
-                ADPCM_CLIP(pcmdata[ch], -32768, 32767);
-                outbuf[(i * 2 + 1) * channels] = (int16_t)pcmdata[ch];
-                inbuf++;
-            }
-            outbuf++;
-        }
-        outbuf += channels * 7;
-    }
-    #undef ADPCM_CLIP
-    return samples;
-}
-
-/* ============================================================
- * VP State (from vp/vp.h)
- * ============================================================ */
+#include "apu_adpcm.h"   /* adpcm_decode_block (BSD-3-Clause) */
+#include "apu_voice.h"   /* ApuVoiceRun, HRTF_NUM_TAPS */
 
 typedef struct MCPXAPUState MCPXAPUState;
 
+/* ---- Voice processor --------------------------------------------------- */
+
+/* A stream voice's two scatter-gather lists (SSL A and B): where each
+ * list's entries start, how many there are, and the one playing. */
 typedef struct MCPXAPUVPSSLData {
     uint32_t base[MCPX_HW_SSLS_PER_VOICE];
     uint8_t count[MCPX_HW_SSLS_PER_VOICE];
-    int ssl_index;
-    int ssl_seg;
+    int ssl_index;              /* the list playing: 0 = A, 1 = B */
+    int ssl_seg;                /* the entry within it */
 } MCPXAPUVPSSLData;
 
-
-typedef struct VoiceWorkItem {
-    int voice;
-    int list;
-} VoiceWorkItem;
-
-typedef struct VoiceWorker {
-    QemuThread thread;
-    float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME];
-    float sample_buf[NUM_SAMPLES_PER_FRAME][2];
-    VoiceWorkItem queue[MCPX_HW_MAX_VOICES];
-    int queue_len;
-} VoiceWorker;
-
-typedef struct VoiceWorkDispatch {
-    QemuMutex lock;
-    int num_workers;
-    VoiceWorker *workers;
-    bool workers_should_exit;
-    QemuCond work_pending;
-    uint64_t workers_pending;
-    QemuCond work_finished;
-    float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME];
-    VoiceWorkItem queue[MCPX_HW_MAX_VOICES];
-    int queue_len;
-} VoiceWorkDispatch;
-
 typedef struct MCPXAPUVPState {
-    MemoryRegion mmio;
-    VoiceWorkDispatch voice_work_dispatch;
-    ApuVoiceRun voice_run[MCPX_HW_MAX_VOICES];   /* apu_voice.h */
-
-    int ssl_base_page;
+    ApuVoiceRun voice_run[MCPX_HW_MAX_VOICES];  /* running state per voice */
     MCPXAPUVPSSLData ssl[MCPX_HW_MAX_VOICES];
+    int ssl_base_page;
+
+    /* Headroom (a right shift) per mixbin, and the HRTF routes' own. */
+    uint8_t submix_headroom[NUM_MIXBINS];
     uint8_t hrtf_headroom;
     uint8_t hrtf_submix[4];
-    uint8_t submix_headroom[NUM_MIXBINS];
-    float sample_buf[NUM_SAMPLES_PER_FRAME][2];
-    uint64_t voice_locked[4];
-    /* Locked voices the frame stopped waiting for (vp_wait_voice_unlocked):
-     * mixed as they stand until the title unlocks them. */
-    uint64_t lock_wait_exempt[4];
-    uint16_t idle_trap_last;   /* the idle voice trapped last; see mcpx_apu_vp_frame */
 
+    /* Voices the title holds with VOICE_LOCK, one bit each, and those the
+     * frame stopped waiting for (mixed as they stand until unlocked). */
+    uint64_t voice_locked[4];
+    uint64_t lock_wait_exempt[4];
+    uint16_t idle_trap_last;    /* the idle voice trapped last */
+
+    /* HRTF filter table the title loads: per entry, two ears' taps and the
+     * interaural delay. */
     struct {
         int current_entry;
         struct {
@@ -195,96 +56,63 @@ typedef struct MCPXAPUVPState {
         } entries[HRTF_ENTRY_COUNT];
     } hrtf;
 
+    float sample_buf[NUM_SAMPLES_PER_FRAME][2];   /* the frame's monitor mix */
+
     uint32_t inbuf_sge_handle;
     uint32_t outbuf_sge_handle;
 } MCPXAPUVPState;
 
-/* ============================================================
- * GP/EP State (from dsp/gp_ep.h)
- * ============================================================ */
+/* ---- GP and EP ---------------------------------------------------------
+ * No DSP program runs (apu_dsp.c); each processor only reports that it is
+ * not real-time. */
+typedef struct MCPXAPUGPState { bool realtime; } MCPXAPUGPState;
+typedef struct MCPXAPUEPState { bool realtime; } MCPXAPUEPState;
 
-typedef struct MCPXAPUGPState {
-    bool realtime;
-    MemoryRegion mmio;
-    ApuDspStandIn *dsp;
-    uint32_t regs[0x10000];
-} MCPXAPUGPState;
-
-typedef struct MCPXAPUEPState {
-    bool realtime;
-    MemoryRegion mmio;
-    ApuDspStandIn *dsp;
-    uint32_t regs[0x10000];
-} MCPXAPUEPState;
-
-/* ============================================================
- * Main APU State (from apu_int.h)
- * ============================================================ */
-
+/* ---- The APU ------------------------------------------------------------ */
 struct MCPXAPUState {
-    /*< private >*/
-    PCIDevice parent_obj;
-    /*< public >*/
-
-    bool exiting;
-    bool set_irq;
-
+    /* The frame thread and its hand-shakes with the title's threads. */
     QemuThread apu_thread;
     QemuMutex lock;
     QemuCond cond;
     QemuCond idle_cond;
+    bool exiting;
+    bool set_irq;               /* re-evaluate the interrupt line after the frame */
     bool pause_requested;
     bool host_paused;           /* the in-game overlay (kernel_pause.h) */
     bool is_idle;
 
-    MemoryRegion *ram;
-    uint8_t *ram_ptr;
-    MemoryRegion mmio;
+    uint8_t *ram_ptr;           /* the guest's RAM */
 
     MCPXAPUVPState vp;
     MCPXAPUGPState gp;
     MCPXAPUEPState ep;
 
-    uint32_t regs[0x20000];
+    uint32_t regs[0x20000];     /* the MMIO block, one word per byte offset */
 
+    /* Frame timing: 8 frames of 32 samples make one EP period. */
     int ep_frame_div;
     int sleep_acc_us;
     int frame_count;
     int64_t frame_count_time_ms;
     int64_t next_frame_time_us;
 
-    struct {
-        struct {
-            int backoff, ok, speedup;
-        } pacing;
-        struct {
-            int64_t last_us;
-            int64_t min_us, max_us, sum_us;
-            int count;
-        } deviation;
-        int queued_bytes_min, queued_bytes_max;
-        int64_t queued_bytes_sum;
-        int queued_bytes_count;
-    } throttle;
-
+    /* What the host hears. */
     struct {
         McpxApuDebugMonitorPoint point;
         int16_t frame_buf[256][2];
-        /* 5.1 (channels 6): the DSP stage writes the six speaker feeds here
-         * instead of frame_buf (apu_speakers.h order). channels is the
+        /* 5.1 (channels 6): the output stage writes the six speaker feeds
+         * here instead of frame_buf (apu_speakers.h order). channels is the
          * layout the title mixes for, fixed at init: 2 or 6. */
         int channels;
         int16_t frame_buf6[256][6];
-        void *stream; /* SDL_AudioStream* - stubbed */
+        void *stream;           /* unused by the backends; kept NULL */
         int queued_bytes_low, queued_bytes_high;
     } monitor;
 };
 
-/* ============================================================
- * Forward declarations for APU sub-module functions
- * ============================================================ */
+/* ---- Entry points between the APU's files ---------------------------- */
 
-/* VP functions */
+/* Voice processor (apu_voice.c) */
 void mcpx_apu_vp_init(MCPXAPUState *d);
 void mcpx_apu_vp_finalize(MCPXAPUState *d);
 void mcpx_apu_vp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME]);
@@ -293,12 +121,14 @@ void mcpx_apu_vp_reset(MCPXAPUState *d);
 /* FECTL was written: runs the methods queued while the front end was trapped
  * (apu_voice.c). */
 void mcpx_apu_fe_resumed(MCPXAPUState *d);
+/* The voices the HRTF filtered since start-up, and voice-frames (apu_voice.c). */
+void mcpx_apu_vp_hrtf_stats(unsigned *voices, unsigned *frames);
 
 /* XGSCNT, the global sample counter: advanced by the frame thread, one
  * frame's samples at a time (apu_core.c). */
 void mcpx_apu_xgscnt_advance(MCPXAPUState *d, uint32_t samples);
 
-/* DSP functions (stubbed) */
+/* Output stage (apu_dsp.c): no DSP program runs */
 void mcpx_apu_dsp_init(MCPXAPUState *d);
 void mcpx_apu_update_dsp_preference(MCPXAPUState *d);
 void mcpx_apu_dsp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME]);

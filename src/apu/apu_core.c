@@ -1,22 +1,14 @@
 /*
- * MCPX APU Core - Standalone extraction from xemu
+ * The APU's core: its register file and MMIO dispatch, the interrupt line,
+ * the frame thread that renders one 32-sample frame after another (voice
+ * processor, output stage, host monitor) at the host device's pace, the
+ * host output backends' bring-up, and the software mixer DirectSound's
+ * bridge plays through.
  *
- * Copyright (c) 2012 espes
- * Copyright (c) 2018-2019 Jannik Vogel
- * Copyright (c) 2019-2025 Matt Borgerson
- *
- * This library is free software; you can redistribute it and/or
- * modify it under the terms of the GNU Lesser General Public
- * License as published by the Free Software Foundation; either
- * version 2 of the License, or (at your option) any later version.
- *
- * This library is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
- * Lesser General Public License for more details.
- *
- * You should have received a copy of the GNU Lesser General Public
- * License along with this library; if not, see <http://www.gnu.org/licenses/>.
+ * AntBox's own file (MIT, see LICENSE). It began as an extraction of xemu's
+ * hw/xbox/mcpx/apu/apu.c (LGPL); on 2026-12-09 every line still from that
+ * extraction was rewritten from a behaviour spec (ANTBOX.md, "Spec:
+ * apu_core.c's inherited parts", C1-C10), so none of it is left.
  */
 
 #include "apu_state.h"
@@ -25,7 +17,6 @@
 #include "apu_xaudio2.h"
 #include "apu_speakers.h"
 #include "apu_wav.h"
-#include "fpconv.h"
 #include "../kernel/xbox_memory_layout.h"   /* XBOX_WORKER_STACK_TOP */
 #include "../kernel/kernel_prof.h"          /* RECOMP_TRACE=dpc: ISR, se_frame */
 #include "../kernel/kernel_pause.h"         /* xbox_HostPauseListener */
@@ -33,25 +24,28 @@
 #include "../platform/timeline_trace.h"     /* RECOMP_TRACE=timeline */
 #include "../platform/recomp_exit_hook.h"   /* the window's way out (BO-206) */
 
-/* ============================================================
- * Globals
- * ============================================================ */
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
 
-uint8_t *g_apu_ram_ptr = NULL;
+/* ---- Shared state -------------------------------------------------------- */
 
-MCPXAPUState *g_state = NULL;
+uint8_t *g_apu_ram_ptr;              /* the guest's RAM (apu_shim.h accessors) */
+MCPXAPUState *g_state;               /* the one APU, once brought up */
 
-/* Forward declarations for software mixer */
+/* The software mixer (the end of this file). */
 static void mixer_init(void);
-static void mixer_render(int16_t frame_buf[][2], int num_samples);
+static void mixer_render(int16_t out[][2], int n);
 static APUMixerVoice g_mixer_voices[APU_MIXER_MAX_VOICES];
-static volatile int g_mixer_active_count = 0;
+static volatile int g_mixer_active_count;
 static CRITICAL_SECTION g_mixer_cs;
-static bool g_mixer_initialized = false;
+static bool g_mixer_initialized;
+
+/* The debug view (apu_debug.h) and its solo/mute controls. */
 struct McpxApuDebug g_dbg;
 struct McpxApuDebug g_dbg_cache;
-int g_dbg_voice_monitor = -1;
-uint64_t g_dbg_muted_voices[4] = { 0 };
+int g_dbg_voice_monitor = -1;        /* -1: every voice is mixed */
+uint64_t g_dbg_muted_voices[4];
 
 /* Global audio mute — disables all AWD/mixer sound playback */
 volatile int g_audio_muted = 0;  /* 0 = audio enabled */
@@ -71,16 +65,44 @@ static int64_t guest_clock_us(void)
     return qemu_clock_get_us(QEMU_CLOCK_REALTIME) + (int64_t)(xbox_GuestSkewNs() / 1000u);
 }
 
-/* ============================================================
- * Debug frame markers (minimal stubs)
- * ============================================================ */
+/* The HRTF switch: -1 until set, then taken from RECOMP_APU_HRTF (on unless
+ * "0") the first time it is asked. */
+static volatile int s_hrtf = -1;
 
+void mcpx_apu_set_hrtf(int on)
+{
+    s_hrtf = on != 0;
+}
+
+int mcpx_apu_hrtf_on(void)
+{
+    int on = s_hrtf;
+    if (on < 0) {
+        const char *e = recomp_env(RENV_APU_HRTF);
+        on = !(e && e[0] == '0');
+        s_hrtf = on;
+    }
+    return on;
+}
+
+/* One line a run for the logs: how many voices the HRTF filtered. */
+static void hrtf_report(void)
+{
+    static int done;
+    unsigned voices = 0, frames = 0;
+    if (done)
+        return;
+    done = 1;
+    mcpx_apu_vp_hrtf_stats(&voices, &frames);
+    fprintf(stderr, "[APU] HRTF %s: %u voices used it this run (%u voice-frames)\n",
+            mcpx_apu_hrtf_on() ? "on" : "off", voices, frames);
+}
+
+/* Frame markers for a profiler; nothing listens to them. */
 void mcpx_debug_begin_frame(void) {}
 void mcpx_debug_end_frame(void) {}
 
-/* ============================================================
- * IRQ handling (stubbed - no PCI bus in standalone)
- * ============================================================ */
+/* ---- The interrupt line ------------------------------------------------- */
 
 /* Physical addresses, resolved much as the other bus masters here do it
  * (dma_resolve in nv2a_pb_exec.c, bus_resolve in usb/ohci.c) -- but not in
@@ -235,19 +257,21 @@ static volatile LONG s_irq_line;
  * (BO-351, int042 Dee2 and int044 Dee1 on Windows). xemu runs both under the
  * BQL (hw/xbox/mcpx/apu/apu.c: the frame thread takes it around update_irq,
  * and MMIO writes arrive with it). */
+/* C4: the line follows the status bits the title enabled, when the
+ * global enable (IEN bit 0) is on; ISTS bit 0 mirrors the line. */
 static void update_irq(MCPXAPUState *d)
 {
-    if ((d->regs[NV_PAPU_IEN] & NV_PAPU_ISTS_GINTSTS) &&
-        ((d->regs[NV_PAPU_ISTS] & ~NV_PAPU_ISTS_GINTSTS) &
-         d->regs[NV_PAPU_IEN])) {
+    const uint32_t en = d->regs[NV_PAPU_IEN];
+    const uint32_t cause = d->regs[NV_PAPU_ISTS] & en & ~NV_PAPU_ISTS_GINTSTS;
+    const int raise = (en & NV_PAPU_ISTS_GINTSTS) && cause;
+
+    if (!raise && mcpx_apu_irq_lower_hook)
+        mcpx_apu_irq_lower_hook(d);
+    if (raise)
         qatomic_or(&d->regs[NV_PAPU_ISTS], NV_PAPU_ISTS_GINTSTS);
-        InterlockedExchange(&s_irq_line, 1);
-    } else {
-        if (mcpx_apu_irq_lower_hook)
-            mcpx_apu_irq_lower_hook(d);
+    else
         qatomic_and(&d->regs[NV_PAPU_ISTS], ~NV_PAPU_ISTS_GINTSTS);
-        InterlockedExchange(&s_irq_line, 0);
-    }
+    InterlockedExchange(&s_irq_line, raise);
 }
 
 void (*mcpx_apu_irq_lower_hook)(MCPXAPUState *d);
@@ -484,9 +508,7 @@ static void apu_deliver_irq(MCPXAPUState *d)
     qemu_mutex_lock(&d->lock);
 }
 
-/* ============================================================
- * MMIO Read / Write
- * ============================================================ */
+/* ---- Core registers (C1-C3) ---------------------------------------------- */
 
 /* NV_PAPU_XGSCNT, the global sample counter: 48 kHz output samples while
  * the sample engine runs (cdetv 144473ba6, MIT). xemu now reads it as
@@ -515,69 +537,66 @@ static int xgscnt_wall(void)
     return on;
 }
 
+/* A core register read: its word; XGSCNT is the frame-counted sample count,
+ * or with apu_xgscnt_wall a 10 MHz tick of the guest's clock. size is not
+ * looked at: every byte offset is its own word. */
 uint64_t mcpx_apu_read(void *opaque, hwaddr addr, unsigned int size)
 {
     MCPXAPUState *d = (MCPXAPUState *)opaque;
-    uint64_t r = 0;
-
-    switch (addr) {
-    case NV_PAPU_XGSCNT:
-        if (xgscnt_wall())
-            r = (uint64_t)((qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)
-                            + (int64_t)xbox_GuestSkewNs()) / 100);
-        else
-            r = qatomic_read(&d->regs[NV_PAPU_XGSCNT]);
-        break;
-    default:
-        if (addr < 0x20000) {
-            r = qatomic_read(&d->regs[addr]);
-        }
-        break;
-    }
-
-    /* Uncomment for register tracing:
-     * fprintf(stderr, "[APU] read  [0x%05llX] size=%u -> 0x%08llX\n",
-     *         (unsigned long long)addr, size, (unsigned long long)r);
-     */
     (void)size;
-    return r;
+    if (addr == NV_PAPU_XGSCNT && xgscnt_wall())
+        return (uint64_t)((qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)
+                           + (int64_t)xbox_GuestSkewNs()) / 100);
+    return addr < 0x20000 ? qatomic_read(&d->regs[addr]) : 0;
 }
 
-void mcpx_apu_write(void *opaque, hwaddr addr, uint64_t val,
-                     unsigned int size)
+/* SECTL and FECTL together say whether the title has its APU running:
+ * sample counters on and the front end not halted. */
+static bool title_runs_apu(const MCPXAPUState *d)
+{
+    uint32_t sectl = qatomic_read(&d->regs[NV_PAPU_SECTL]);
+    uint32_t fectl = qatomic_read(&d->regs[NV_PAPU_FECTL]);
+    return (sectl & NV_PAPU_SECTL_XCNTMODE) != NV_PAPU_SECTL_XCNTMODE_OFF
+        && (fectl & NV_PAPU_FECTL_FEMETHMODE) != NV_PAPU_FECTL_FEMETHMODE_HALTED;
+}
+
+/* A core register write (C3). size is not looked at. */
+void mcpx_apu_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
 {
     MCPXAPUState *d = (MCPXAPUState *)opaque;
-
-    /* Uncomment for register tracing:
-     * fprintf(stderr, "[APU] write [0x%05llX] size=%u <- 0x%08llX\n",
-     *         (unsigned long long)addr, size, (unsigned long long)val);
-     */
+    const uint32_t v = (uint32_t)val;
     (void)size;
 
-    switch (addr) {
-    case NV_PAPU_ISTS:
-        /* Under d->lock, as the frame thread's update_irq is (see there).
-         * The frame thread never holds it while it waits on a guest thread:
-         * it drops it before delivering or posting (apu_deliver_irq), and
-         * VP method writes already take it from the same threads. */
+    if (addr >= 0x20000)
+        return;
+
+    if (addr == NV_PAPU_ISTS) {
+        /* Write 1 to clear. Under d->lock, as the frame thread's update_irq
+         * is (see there). The frame thread never holds it while it waits on
+         * a guest thread: it drops it before delivering or posting
+         * (apu_deliver_irq), and VP method writes already take it from the
+         * same threads. */
         qemu_mutex_lock(&d->lock);
-        qatomic_and(&d->regs[NV_PAPU_ISTS], ~(uint32_t)val);
+        qatomic_and(&d->regs[NV_PAPU_ISTS], ~v);
         update_irq(d);
         qemu_cond_broadcast(&d->cond);
         qemu_mutex_unlock(&d->lock);
-        break;
-    case NV_PAPU_IEN:
+        return;
+    }
+
+    if (addr == NV_PAPU_FEMEMDATA)      /* the notifier's "magic write" */
+        stl_le_phys(address_space_memory, d->regs[NV_PAPU_FEMEMADDR], v);
+
+    qatomic_set(&d->regs[addr], v);
+
+    if (addr == NV_PAPU_IEN) {
         /* The line is a level: unmasking a status bit already set raises it
          * now. Without this a trap latched while it was masked stayed
          * pending with the line low (MA2's log: ISTS 10, IEN D9, line 0), and
          * nothing raised it until the next status change, which a trapped
          * front end never makes. */
-        qatomic_set(&d->regs[addr], (uint32_t)val);
         update_irq(d);
-        break;
-    case NV_PAPU_FECTL:
-    case NV_PAPU_SECTL:
-        qatomic_set(&d->regs[addr], (uint32_t)val);
+    } else if (addr == NV_PAPU_FECTL || addr == NV_PAPU_SECTL) {
         /* Starting the APU has to start the frame thread.
          *
          * The thread idles on pause_requested, which init sets and only the
@@ -591,48 +610,28 @@ void mcpx_apu_write(void *opaque, hwaddr addr, uint64_t val,
          *
          * Resume whenever the write is not switching the block off; the thread
          * re-checks FECTL itself and idles again if it is halted or trapped. */
-        {
-            uint32_t sectl = qatomic_read(&d->regs[NV_PAPU_SECTL]);
-            uint32_t fectl = qatomic_read(&d->regs[NV_PAPU_FECTL]);
-            bool running =
-                ((sectl & NV_PAPU_SECTL_XCNTMODE) != NV_PAPU_SECTL_XCNTMODE_OFF)
-                && ((fectl & NV_PAPU_FECTL_FEMETHMODE)
-                    != NV_PAPU_FECTL_FEMETHMODE_HALTED);
-            if (running && d->pause_requested) {
-                d->pause_requested = false;
-                fprintf(stderr, "[APU] started by the title"
-                                " (SECTL=%08X FECTL=%08X)\n", sectl, fectl);
-            }
+        if (d->pause_requested && title_runs_apu(d)) {
+            d->pause_requested = false;
+            fprintf(stderr, "[APU] started by the title (SECTL=%08X FECTL=%08X)\n",
+                    qatomic_read(&d->regs[NV_PAPU_SECTL]),
+                    qatomic_read(&d->regs[NV_PAPU_FECTL]));
         }
         /* Methods the title sent while the front end was trapped run now
-         * (apu_voice.c, mcpx_apu_vp_write). */
+         * (apu_voice.c). */
         if (addr == NV_PAPU_FECTL)
             mcpx_apu_fe_resumed(d);
         qemu_cond_broadcast(&d->cond);
-        break;
-    case NV_PAPU_FEMEMDATA:
-        /* 'magic write' - value written to FEMEMADDR on notify completion */
-        stl_le_phys(address_space_memory, d->regs[NV_PAPU_FEMEMADDR], (uint32_t)val);
-        qatomic_set(&d->regs[addr], (uint32_t)val);
-        break;
-    default:
-        if (addr < 0x20000) {
-            qatomic_set(&d->regs[addr], (uint32_t)val);
-        }
-        break;
     }
 }
 
-/* ============================================================
- * Test tone state (used by monitor and test tone functions)
- * ============================================================ */
-
+/* ---- The test tone (C9) ---------------------------------------------------
+ * A sine the host monitor writes over the period while it is on. */
 static struct {
     bool active;
-    double phase;
-    double phase_inc;
+    double phase;               /* radians, kept in [0, 2 pi) */
+    double phase_inc;           /* radians per output sample */
     int16_t amplitude;
-} g_test_tone = { false, 0.0, 0.0, 0 };
+} g_test_tone;
 
 /* The settings overlay's speaker test (mcpx_apu_speaker_test): about a
  * second of white noise on one speaker (a 60 Hz tone on the LFE), put in at
@@ -810,9 +809,7 @@ int mcpx_apu_speaker_test_playing(int *via_map)
     return sp;
 }
 
-/* ============================================================
- * Monitor - Audio output (XAudio2 primary, waveOut fallback)
- * ============================================================ */
+/* ---- Host output: XAudio2 (or its SDL2 stand-in), else waveOut (C8) ----- */
 
 #if defined(_WIN32)
 #include <mmsystem.h>
@@ -822,26 +819,27 @@ int mcpx_apu_speaker_test_playing(int *via_map)
 /* On Linux, waveOut* are inert stubs from win32_compat.h: the APU's
  * waveOut fallback path stays inactive and never produces audio. */
 
-/* Ring of waveOut buffers for double-buffering */
+/* The waveOut fallback plays a ring of WAVEOUT_NUM_BUFS buffers, each
+ * WAVEOUT_BUF_SAMPLES stereo frames (about 43 ms) filled one EP period
+ * (MIXER_FRAME_SAMPLES, the 256 frames of frame_buf) at a time. */
 #define WAVEOUT_NUM_BUFS 4
-#define WAVEOUT_BUF_SAMPLES 2048  /* ~42.7ms at 48kHz, matches 8-frame delivery rate */
-#define MIXER_FRAME_SAMPLES 256  /* Internal mixing frame size (matches frame_buf) */
+#define WAVEOUT_BUF_SAMPLES 2048
+#define MIXER_FRAME_SAMPLES 256
 /* monitor.queued_bytes_low/high are the pacing marks in bytes of stereo
  * s16 output; pacing compares them in samples (SAMPLE_BYTES each), so a
  * device buffer that is not a multiple of the 256-sample EP period keeps
  * exact marks. */
 #define SAMPLE_BYTES (2 * (int)sizeof(int16_t))
 
-typedef struct {
+/* The fallback's device, its ring and where the next period goes. */
+static struct {
+    bool initialized;
     HWAVEOUT hwo;
-    WAVEHDR  hdrs[WAVEOUT_NUM_BUFS];
-    int16_t  bufs[WAVEOUT_NUM_BUFS][WAVEOUT_BUF_SAMPLES][2];
-    int      next_buf;
-    bool     initialized;
-    int      frames_written;
-} WaveOutState;
-
-static WaveOutState g_waveout = { 0 };
+    int next_buf;               /* the ring buffer being filled */
+    int frames_written;         /* buffers handed to the device */
+    WAVEHDR hdrs[WAVEOUT_NUM_BUFS];
+    int16_t bufs[WAVEOUT_NUM_BUFS][WAVEOUT_BUF_SAMPLES][2];
+} g_waveout;
 
 /* The layout the title mixes for, 2 or 6; 0 until mcpx_apu_monitor_init
  * has decided it. The kernel reports it as the dashboard's audio setting
@@ -864,10 +862,57 @@ uint32_t mcpx_apu_xc_audio(void)
     return apu_spk_xc_audio(mcpx_apu_title_channels());
 }
 
+/* Opens the default device at 48 kHz, stereo, s16, and prepares the ring.
+ * On failure the fallback stays off (no output). */
+static void waveout_open(void)
+{
+    WAVEFORMATEX fmt;
+    memset(&fmt, 0, sizeof(fmt));
+    fmt.wFormatTag = WAVE_FORMAT_PCM;
+    fmt.nChannels = 2;
+    fmt.wBitsPerSample = 16;
+    fmt.nSamplesPerSec = 48000;
+    fmt.nBlockAlign = (WORD)(fmt.nChannels * (fmt.wBitsPerSample / 8));
+    fmt.nAvgBytesPerSec = fmt.nSamplesPerSec * fmt.nBlockAlign;
+
+    MMRESULT err = waveOutOpen(&g_waveout.hwo, WAVE_MAPPER, &fmt, 0, 0, CALLBACK_NULL);
+    if (err != MMSYSERR_NOERROR) {
+        fprintf(stderr, "[APU] waveOutOpen failed (error %u)\n", err);
+        g_waveout.initialized = false;
+        return;
+    }
+    for (int b = 0; b < WAVEOUT_NUM_BUFS; b++) {
+        WAVEHDR *h = &g_waveout.hdrs[b];
+        memset(h, 0, sizeof(*h));
+        h->lpData = (LPSTR)g_waveout.bufs[b];
+        h->dwBufferLength = (DWORD)sizeof(g_waveout.bufs[b]);
+        waveOutPrepareHeader(g_waveout.hwo, h, sizeof(*h));
+    }
+    g_waveout.next_buf = 0;
+    g_waveout.frames_written = 0;
+    g_waveout.initialized = true;
+    fprintf(stderr, "[APU] waveOut audio output initialized (48kHz stereo 16-bit, %d buffers)\n",
+            WAVEOUT_NUM_BUFS);
+}
+
+static void waveout_close(void)
+{
+    if (!g_waveout.initialized)
+        return;
+    waveOutReset(g_waveout.hwo);
+    for (int b = 0; b < WAVEOUT_NUM_BUFS; b++)
+        waveOutUnprepareHeader(g_waveout.hwo, &g_waveout.hdrs[b], sizeof(WAVEHDR));
+    waveOutClose(g_waveout.hwo);
+    g_waveout.initialized = false;
+    fprintf(stderr, "[APU] waveOut audio output shut down (%d frames written)\n",
+            g_waveout.frames_written);
+}
+
 void mcpx_apu_monitor_init(MCPXAPUState *d, Error **errp)
 {
     (void)errp;
     d->monitor.stream = NULL;
+    /* Pacing marks until a backend sets its own (bytes of stereo s16). */
     d->monitor.queued_bytes_low = 1024;
     d->monitor.queued_bytes_high = 3072;
 
@@ -922,56 +967,17 @@ void mcpx_apu_monitor_init(MCPXAPUState *d, Error **errp)
     }
     fprintf(stderr, "[APU] %s unavailable, falling back to waveOut\n", XA2_BACKEND_NAME);
 
-    WAVEFORMATEX wfx = { 0 };
-    wfx.wFormatTag      = WAVE_FORMAT_PCM;
-    wfx.nChannels       = 2;
-    wfx.nSamplesPerSec  = 48000;
-    wfx.wBitsPerSample  = 16;
-    wfx.nBlockAlign     = wfx.nChannels * wfx.wBitsPerSample / 8;
-    wfx.nAvgBytesPerSec = wfx.nSamplesPerSec * wfx.nBlockAlign;
-
-    MMRESULT mr = waveOutOpen(&g_waveout.hwo, WAVE_MAPPER, &wfx,
-                               0, 0, CALLBACK_NULL);
-    if (mr != MMSYSERR_NOERROR) {
-        fprintf(stderr, "[APU] waveOutOpen failed (error %u)\n", mr);
-        g_waveout.initialized = false;
-        return;
-    }
-
-    /* Prepare all headers */
-    for (int i = 0; i < WAVEOUT_NUM_BUFS; i++) {
-        memset(&g_waveout.hdrs[i], 0, sizeof(WAVEHDR));
-        g_waveout.hdrs[i].lpData = (LPSTR)g_waveout.bufs[i];
-        g_waveout.hdrs[i].dwBufferLength = WAVEOUT_BUF_SAMPLES * 2 * sizeof(int16_t);
-        waveOutPrepareHeader(g_waveout.hwo, &g_waveout.hdrs[i], sizeof(WAVEHDR));
-    }
-
-    g_waveout.next_buf = 0;
-    g_waveout.initialized = true;
-    g_waveout.frames_written = 0;
-
-    fprintf(stderr, "[APU] waveOut audio output initialized (48kHz stereo 16-bit, %d buffers)\n",
-            WAVEOUT_NUM_BUFS);
+    waveout_open();
 }
 
 void mcpx_apu_monitor_finalize(MCPXAPUState *d)
 {
     (void)d;
     apu_wav_close();
-    if (xa2_is_active()) {
+    if (xa2_is_active())
         xa2_shutdown();
-        return;
-    }
-    if (!g_waveout.initialized) return;
-
-    waveOutReset(g_waveout.hwo);
-    for (int i = 0; i < WAVEOUT_NUM_BUFS; i++) {
-        waveOutUnprepareHeader(g_waveout.hwo, &g_waveout.hdrs[i], sizeof(WAVEHDR));
-    }
-    waveOutClose(g_waveout.hwo);
-    g_waveout.initialized = false;
-    fprintf(stderr, "[APU] waveOut audio output shut down (%d frames written)\n",
-            g_waveout.frames_written);
+    else
+        waveout_close();
 }
 
 /* ============================================================
@@ -1133,34 +1139,44 @@ static void mix_into(int16_t dst[][2], const int16_t src[][2], int n)
  * device buffers are larger than a period, so periods accumulate in the
  * current buffer and it is written when full: every sample rendered is
  * written once, none is rendered twice. */
+/* The test tone into both channels of n frames (C9). */
+static void tone_render(int16_t out[][2], int n)
+{
+    const double turn = 2.0 * M_PI;
+    double ph = g_test_tone.phase;
+    for (int i = 0; i < n; i++) {
+        out[i][0] = out[i][1] = (int16_t)(sin(ph) * g_test_tone.amplitude);
+        ph += g_test_tone.phase_inc;
+        if (ph >= turn)
+            ph -= turn;
+    }
+    g_test_tone.phase = ph;
+}
+
 static void waveout_submit(MCPXAPUState *d, const int16_t period[][2])
 {
-    static int fill;                     /* samples already in next_buf */
-    int idx = g_waveout.next_buf;
-    WAVEHDR *hdr = &g_waveout.hdrs[idx];
+    static int filled;                  /* frames already in the current buffer */
+    const int b = g_waveout.next_buf;
+    WAVEHDR *h = &g_waveout.hdrs[b];
 
-    if (fill == 0) {
-        /* Wait if this buffer is still playing (with timeout) */
-        int wait_loops = 0;
-        while (!(hdr->dwFlags & WHDR_DONE) && (hdr->dwFlags & WHDR_INQUEUE)) {
-            qemu_mutex_unlock(&d->lock);
-            Sleep(1);
-            qemu_mutex_lock(&d->lock);
-            if (++wait_loops > 50) break;
-        }
+    /* Starting a buffer: let the device finish playing it first, 1 ms at a
+     * time with the APU lock dropped, giving up after 50 tries. */
+    for (int tries = 0; filled == 0 && (h->dwFlags & WHDR_INQUEUE)
+                        && !(h->dwFlags & WHDR_DONE) && tries <= 50; tries++) {
+        qemu_mutex_unlock(&d->lock);
+        Sleep(1);
+        qemu_mutex_lock(&d->lock);
     }
 
-    memcpy(g_waveout.bufs[idx][fill], period,
-           MIXER_FRAME_SAMPLES * 2 * sizeof(int16_t));
-    fill += MIXER_FRAME_SAMPLES;
-    if (fill < WAVEOUT_BUF_SAMPLES)
+    memcpy(g_waveout.bufs[b][filled], period, sizeof(int16_t) * 2 * MIXER_FRAME_SAMPLES);
+    filled += MIXER_FRAME_SAMPLES;
+    if (filled < WAVEOUT_BUF_SAMPLES)
         return;
-
-    hdr->dwFlags &= ~WHDR_DONE;
-    waveOutWrite(g_waveout.hwo, hdr, sizeof(WAVEHDR));
-    g_waveout.next_buf = (idx + 1) % WAVEOUT_NUM_BUFS;
+    filled = 0;
+    h->dwFlags &= ~WHDR_DONE;
+    waveOutWrite(g_waveout.hwo, h, sizeof(*h));
+    g_waveout.next_buf = (b + 1) % WAVEOUT_NUM_BUFS;
     g_waveout.frames_written++;
-    fill = 0;
 }
 
 /* The 5.1 arm of mcpx_apu_monitor_frame: the six feeds the DSP stage wrote
@@ -1207,16 +1223,8 @@ static void monitor_frame_51(MCPXAPUState *d)
         cue_skip(MIXER_FRAME_SAMPLES);
     } else {
         memset(extra, 0, sizeof(extra));
-        if (g_test_tone.active) {
-            for (int i = 0; i < MIXER_FRAME_SAMPLES; i++) {
-                int16_t s = (int16_t)(sin(g_test_tone.phase) * g_test_tone.amplitude);
-                extra[i][0] = s;
-                extra[i][1] = s;
-                g_test_tone.phase += g_test_tone.phase_inc;
-                if (g_test_tone.phase >= 2.0 * M_PI)
-                    g_test_tone.phase -= 2.0 * M_PI;
-            }
-        }
+        if (g_test_tone.active)
+            tone_render(extra, MIXER_FRAME_SAMPLES);
         mixer_render(extra, MIXER_FRAME_SAMPLES);
         cue_render(extra, MIXER_FRAME_SAMPLES);
         for (int i = 0; i < MIXER_FRAME_SAMPLES; i++) {
@@ -1267,16 +1275,8 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
         cue_skip(MIXER_FRAME_SAMPLES);
     } else {
         memset(extra, 0, sizeof(extra));
-        if (g_test_tone.active) {
-            for (int i = 0; i < MIXER_FRAME_SAMPLES; i++) {
-                int16_t s = (int16_t)(sin(g_test_tone.phase) * g_test_tone.amplitude);
-                extra[i][0] = s;
-                extra[i][1] = s;
-                g_test_tone.phase += g_test_tone.phase_inc;
-                if (g_test_tone.phase >= 2.0 * M_PI)
-                    g_test_tone.phase -= 2.0 * M_PI;
-            }
-        }
+        if (g_test_tone.active)
+            tone_render(extra, MIXER_FRAME_SAMPLES);
         mixer_render(extra, MIXER_FRAME_SAMPLES);
         cue_render(extra, MIXER_FRAME_SAMPLES);
         mix_into(period, (const int16_t (*)[2])extra, MIXER_FRAME_SAMPLES);
@@ -1293,9 +1293,7 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
         waveout_submit(d, (const int16_t (*)[2])period);
 }
 
-/* ============================================================
- * Throttle (timing control for frame pacing)
- * ============================================================ */
+/* ---- Pacing: when the frame thread renders the next period -------------- */
 
 /* One pacing decision, taken at an EP-period boundary. Returns 0 to render
  * the next period now, or how many microseconds to wait before asking again.
@@ -1404,46 +1402,48 @@ static void throttle(MCPXAPUState *d)
     d->sleep_acc_us += (int)(qemu_clock_get_us(QEMU_CLOCK_REALTIME) - start_us);
 }
 
-/* ============================================================
- * se_frame - Process one audio frame (VP -> GP -> EP pipeline)
- * ============================================================ */
+/* ---- One frame (C5) ---------------------------------------------------- */
 
-static void se_frame(MCPXAPUState *d)
+/* The debug view's once-a-second figures: how much of the time the frame
+ * thread slept, and frames per second. */
+static void frame_stats(MCPXAPUState *d)
 {
-    mcpx_apu_update_dsp_preference(d);
-    mcpx_debug_begin_frame();
-    g_dbg.gp_realtime = d->gp.realtime;
-    g_dbg.ep_realtime = d->ep.realtime;
-
-    int64_t now_ms = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
-    int64_t elapsed_ms = now_ms - d->frame_count_time_ms;
-    if (elapsed_ms >= 1000) {
-        g_dbg.utilization = 1.0f - d->sleep_acc_us / (elapsed_ms * 1000.0f);
-        g_dbg.frames_processed = (int)(d->frame_count * 1000.0 / elapsed_ms + 0.5);
-        d->frame_count_time_ms = now_ms;
+    const int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+    const int64_t span = now - d->frame_count_time_ms;
+    if (span >= 1000) {
+        g_dbg.utilization = 1.0f - d->sleep_acc_us / (span * 1000.0f);
+        g_dbg.frames_processed = (int)(d->frame_count * 1000.0 / span + 0.5);
+        d->frame_count_time_ms = now;
         d->frame_count = 0;
         d->sleep_acc_us = 0;
     }
     d->frame_count++;
+}
+
+/* 32 samples through the whole chain: voices into the mixbins, the output
+ * stage, the sample counter, the host monitor. */
+static void se_frame(MCPXAPUState *d)
+{
+    float bins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME];
+
+    mcpx_apu_update_dsp_preference(d);
+    mcpx_debug_begin_frame();
+    g_dbg.gp_realtime = d->gp.realtime;
+    g_dbg.ep_realtime = d->ep.realtime;
+    frame_stats(d);
     apu_irq_stats.se_frames++;
 
-    /* Buffer for all mixbins for this frame */
-    float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME];
-    memset(mixbins, 0, sizeof(mixbins));
-
-    mcpx_apu_vp_frame(d, mixbins);
-    mcpx_apu_dsp_frame(d, mixbins);
+    memset(bins, 0, sizeof(bins));
+    mcpx_apu_vp_frame(d, bins);
+    mcpx_apu_dsp_frame(d, bins);
     mcpx_apu_xgscnt_advance(d, NUM_SAMPLES_PER_FRAME);
     mcpx_apu_monitor_frame(d);
-
     d->ep_frame_div++;
 
     mcpx_debug_end_frame();
 }
 
-/* ============================================================
- * APU frame thread (background processing)
- * ============================================================ */
+/* ---- The frame thread -------------------------------------------------------- */
 
 void xbox_log_thread_role(const char *role, uint32_t routine);
 
@@ -1511,9 +1511,10 @@ static void *mcpx_apu_frame_thread(void *arg)
             continue;
         }
 
-        /* Always run the audio output loop — the software mixer and test tone
-         * need continuous frame delivery regardless of APU register state.
-         * The VP/DSP pipeline (se_frame) only runs when registers allow it. */
+        /* A period goes to the host every time round, whatever the title's
+         * registers say: the software mixer, the tone and the cues need it.
+         * The voice chain itself (se_frame) runs only while the title has
+         * the APU running. */
         int64_t throttle_us = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
         uint64_t tl0 = xbox_TlNow();          /* RECOMP_TRACE=timeline */
         throttle(d);
@@ -1532,12 +1533,14 @@ static void *mcpx_apu_frame_thread(void *arg)
          * sub_002F805E polling the same doorbell it was acked on at init. */
         mcpx_apu_dsp_ack_poll(d);
 
+        /* Running: sample counters on and the front end free-running
+         * (FEMETHMODE 0; halted and trapped are both non-zero). */
         int xcntmode = GET_MASK(qatomic_read(&d->regs[NV_PAPU_SECTL]),
                                 NV_PAPU_SECTL_XCNTMODE);
         uint32_t fectl = qatomic_read(&d->regs[NV_PAPU_FECTL]);
-        bool apu_active = (xcntmode != NV_PAPU_SECTL_XCNTMODE_OFF) &&
-                          !(fectl & NV_PAPU_FECTL_FEMETHMODE_TRAPPED) &&
-                          !(fectl & NV_PAPU_FECTL_FEMETHMODE_HALTED);
+        bool apu_active = xcntmode != NV_PAPU_SECTL_XCNTMODE_OFF
+                       && !(fectl & (NV_PAPU_FECTL_FEMETHMODE_TRAPPED
+                                     | NV_PAPU_FECTL_FEMETHMODE_HALTED));
 
         bool fe_trapped = (xcntmode != NV_PAPU_SECTL_XCNTMODE_OFF) &&
                           (fectl & NV_PAPU_FECTL_FEMETHMODE_TRAPPED) &&
@@ -1582,7 +1585,6 @@ static void *mcpx_apu_frame_thread(void *arg)
             mcpx_apu_monitor_frame(d);
             d->ep_frame_div++;
         } else if (apu_active && !g_test_tone.active) {
-            /* Full pipeline: VP voices → DSP → monitor → waveOut */
             if (xbox_ProfOn()) {
                 long long t0 = xbox_ProfNowUs();
                 se_frame(d);
@@ -1605,7 +1607,7 @@ static void *mcpx_apu_frame_thread(void *arg)
             apu_irq_stats.fe_trapped_frames++;
             fe_trap_watch(d);
         } else {
-            /* Lightweight: just monitor frame (test tone + software mixer) */
+            /* Not running: a period of the mixer, tone and cues alone. */
             mcpx_apu_monitor_frame(d);
             d->ep_frame_div++;
         }
@@ -1665,6 +1667,8 @@ static void apu_quit_hook(int stage)
     MCPXAPUState *d = g_state;
     int waited = 0, locked = 0;
 
+    if (stage == RECOMP_QUIT_HELPERS && d)
+        hrtf_report();
     if (stage != RECOMP_QUIT_HELPERS || !d || !s_frame_thread_started
         || qatomic_read(&s_frame_thread_done))
         return;
@@ -1709,17 +1713,15 @@ static void apu_host_pause(int paused)
     qemu_mutex_unlock(&d->lock);
 }
 
-/* ============================================================
- * Wait for idle / resume helpers
- * ============================================================ */
+/* ---- Parking the frame thread, reset (C6) --------------------------------- */
 
+/* Ask the frame thread to park and wait until it has (d->lock held). */
 static void mcpx_apu_wait_for_idle(MCPXAPUState *d)
 {
     d->pause_requested = true;
     qemu_cond_signal(&d->cond);
-    while (!d->is_idle) {
+    while (!d->is_idle)
         qemu_cond_wait(&d->idle_cond, &d->lock);
-    }
 }
 
 static void mcpx_apu_resume(MCPXAPUState *d)
@@ -1728,34 +1730,27 @@ static void mcpx_apu_resume(MCPXAPUState *d)
     qemu_cond_signal(&d->cond);
 }
 
-/* ============================================================
- * Reset
- * ============================================================ */
-
+/* Registers to zero and the voice processor to its reset state; no
+ * interrupt re-evaluation left pending. The GP and EP run no program, so
+ * there is nothing of theirs to reset (apu_dsp.c). d->lock held. */
 static void mcpx_apu_reset_locked(MCPXAPUState *d)
 {
     memset(d->regs, 0, sizeof(d->regs));
     mcpx_apu_vp_reset(d);
-
-    /* Nothing of the GP or EP to reset: no DSP program runs (apu_dsp.c). */
     d->set_irq = false;
 }
 
-/* ============================================================
- * Public API: Init / Shutdown
- * ============================================================ */
+/* ---- Bring-up and shutdown (C7) -------------------------------------------- */
 
 MCPXAPUState *mcpx_apu_init_standalone(uint8_t *ram_ptr)
 {
-    MCPXAPUState *d = (MCPXAPUState *)calloc(1, sizeof(MCPXAPUState));
+    MCPXAPUState *d = (MCPXAPUState *)calloc(1, sizeof(*d));
     if (!d) {
         XR_ERROR( "[APU] Failed to allocate MCPXAPUState\n");
         return NULL;
     }
-
-    g_apu_ram_ptr = ram_ptr;
+    d->ram_ptr = g_apu_ram_ptr = ram_ptr;
     g_state = d;
-    d->ram_ptr = ram_ptr;
 
     /* RECOMP_DEBUG=apu_solo=<voice>: mute every other voice in the mix, for
      * telling which voice a sound (or a noise) comes from. */
@@ -1768,38 +1763,29 @@ MCPXAPUState *mcpx_apu_init_standalone(uint8_t *ram_ptr)
         }
     }
 
-    d->set_irq = false;
-    d->exiting = false;
-    d->is_idle = false;
+    /* Parked until the title (or the tone, the mixer, the overlay) starts it. */
     d->pause_requested = true;
-    d->host_paused = false;
+    d->exiting = d->is_idle = d->host_paused = d->set_irq = false;
     xbox_HostPauseListener(apu_host_pause);
 
     qemu_mutex_init(&d->lock);
-    qemu_mutex_lock(&d->lock);
     qemu_cond_init(&d->cond);
     qemu_cond_init(&d->idle_cond);
+    qemu_mutex_lock(&d->lock);
 
     /* RECOMP_APU_TRACE reporter: here, not on the first trapped access. */
     apu_hook_trace_start();
 
-    /* Init VP (voice processor) */
-    mcpx_apu_vp_init(d);
-
-    /* Init DSP (GP/EP - stubbed) */
-    mcpx_apu_dsp_init(d);
-
-    /* Init software mixer for DirectSound bridge */
-    mixer_init();
-
-    /* Init monitor (waveOut output) */
-    Error *local_err = NULL;
-    mcpx_apu_monitor_init(d, &local_err);
-    if (local_err) {
-        warn_reportf_err(local_err, "mcpx_apu_monitor_init failed: ");
+    mcpx_apu_vp_init(d);                /* voice processor (apu_voice.c) */
+    mcpx_apu_dsp_init(d);               /* output stage (apu_dsp.c) */
+    mixer_init();                       /* DirectSound's software mixer */
+    {
+        Error *err = NULL;              /* host output */
+        mcpx_apu_monitor_init(d, &err);
+        if (err)
+            warn_reportf_err(err, "mcpx_apu_monitor_init failed: ");
     }
 
-    /* Start background frame thread */
     qemu_thread_create(&d->apu_thread, "mcpx.apu_thread",
                        mcpx_apu_frame_thread, d, QEMU_THREAD_JOINABLE);
     s_frame_thread_started = 1;
@@ -1817,59 +1803,43 @@ MCPXAPUState *mcpx_apu_init_standalone(uint8_t *ram_ptr)
 
 void mcpx_apu_shutdown(MCPXAPUState *d)
 {
-    if (!d) return;
-
+    if (!d)
+        return;
     fprintf(stderr, "[APU] Shutting down MCPX APU...\n");
 
     qemu_mutex_lock(&d->lock);
-    mcpx_apu_wait_for_idle(d);
+    mcpx_apu_wait_for_idle(d);          /* park, then tell it to leave */
     qatomic_set(&d->exiting, true);
     qemu_cond_signal(&d->cond);
     qemu_mutex_unlock(&d->lock);
-
     qemu_thread_join(&d->apu_thread);
+
+    hrtf_report();
     mcpx_apu_vp_finalize(d);
     mcpx_apu_monitor_finalize(d);
-
-    free(d);
     g_state = NULL;
+    free(d);
     fprintf(stderr, "[APU] Shutdown complete\n");
 }
 
-/* ============================================================
- * VP MMIO handlers (sub-region at +0x20000)
- *
- * These are called when the game writes to the VP PIO registers
- * to configure voices, SSL, etc.
- * ============================================================ */
+/* ---- The MMIO window (C1) ---------------------------------------------------
+ * Offsets from the APU's base (physical 0xFE800000): the core registers
+ * below 0x20000, the front end's PIO from 0x20000 to 0x2FFFF (apu_voice.c),
+ * then the GP and EP, which run nothing here (writes dropped, reads 0). */
 
 uint64_t mcpx_apu_vp_read(void *opaque, hwaddr addr, unsigned int size);
 void mcpx_apu_vp_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size);
 
-/* Dispatch a VP-region access (offset 0x20000-0x2FFFF from APU base) */
 void mcpx_apu_dispatch_mmio(MCPXAPUState *d, hwaddr addr, uint64_t val,
-                             unsigned int size, bool is_write)
+                            unsigned int size, bool is_write)
 {
-    if (addr >= 0x20000 && addr < 0x30000) {
-        /* VP region */
-        hwaddr vp_addr = addr - 0x20000;
-        if (is_write) {
-            mcpx_apu_vp_write(d, vp_addr, val, size);
-        }
-        /* VP reads handled by caller if needed */
-    } else if (addr < 0x20000) {
-        /* Main APU registers */
-        if (is_write) {
-            mcpx_apu_write(d, addr, val, size);
-        }
-    }
-    /* GP (0x30000) and EP (0x50000) regions ignored for now */
+    if (!is_write)
+        return;                         /* reads go through mcpx_apu_mmio_read */
+    if (addr < 0x20000)
+        mcpx_apu_write(d, addr, val, size);
+    else if (addr < 0x30000)
+        mcpx_apu_vp_write(d, addr - 0x20000, val, size);
 }
-
-/* ============================================================
- * Public MMIO API (called from VEH or MMIO hook)
- * addr is offset from APU base (0xFE800000)
- * ============================================================ */
 
 /* RECOMP_ORACLE_CAP (apu_oracle_cap.c). */
 int apu_ocap_on(void);
@@ -1877,176 +1847,184 @@ void apu_ocap_mmio(uint32_t addr, uint32_t val, unsigned size, int is_write);
 
 uint64_t mcpx_apu_mmio_read(MCPXAPUState *d, uint64_t addr, unsigned int size)
 {
-    if (!d) return 0;
-    if (addr >= 0x30000 && apu_ocap_on())
-        apu_ocap_mmio((uint32_t)addr, 0, size, 0);
-    if (addr >= 0x20000 && addr < 0x30000) {
-        return mcpx_apu_vp_read(d, addr - 0x20000, size);
-    } else if (addr < 0x20000) {
-        return mcpx_apu_read(d, (hwaddr)addr, size);
+    if (!d)
+        return 0;
+    if (addr >= 0x30000) {
+        if (apu_ocap_on())
+            apu_ocap_mmio((uint32_t)addr, 0, size, 0);
+        return 0;
     }
-    return 0;
+    return addr >= 0x20000 ? mcpx_apu_vp_read(d, addr - 0x20000, size)
+                           : mcpx_apu_read(d, (hwaddr)addr, size);
 }
 
 void mcpx_apu_mmio_write(MCPXAPUState *d, uint64_t addr, uint64_t val, unsigned int size)
 {
-    if (!d) return;
+    if (!d)
+        return;
+    /* The capture sees the window from 0x2000 up (as it always has: that
+     * takes in the core's upper registers too). */
     if (addr >= 0x2000 && apu_ocap_on())
         apu_ocap_mmio((uint32_t)addr, (uint32_t)val, size, 1);
     mcpx_apu_dispatch_mmio(d, (hwaddr)addr, val, size, true);
 }
 
-/* ============================================================
- * APU Test Tone - Direct waveOut sine generator
- *
- * Bypasses the VP pipeline entirely and writes a 440Hz sine wave
- * directly to the monitor frame_buf. This verifies that waveOut
- * output works correctly.
- * ============================================================ */
+/* ---- The test tone switch ------------------------------------------------- */
 
-#ifndef M_PI
-#define M_PI 3.14159265358979323846
-#endif
-
+/* Each call switches the tone (C9: 440 Hz, amplitude 6000) on or off. Turning
+ * it on also sets the core going as a title would (sample counters on, the
+ * front end free-running, the three voice lists empty) so frames run. */
 void mcpx_apu_play_test_tone(MCPXAPUState *d)
 {
     if (!d) {
         fprintf(stderr, "[APU-TEST] No APU state\n");
         return;
     }
-
     if (g_test_tone.active) {
-        /* Toggle off */
         g_test_tone.active = false;
         fprintf(stderr, "[APU-TEST] Test tone OFF\n");
         return;
     }
-
-    /* 440Hz at 48kHz sample rate */
+    g_test_tone.amplitude = 6000;
     g_test_tone.phase = 0.0;
     g_test_tone.phase_inc = 2.0 * M_PI * 440.0 / 48000.0;
-    g_test_tone.amplitude = 6000;  /* ~18% of full scale */
     g_test_tone.active = true;
 
-    /* Make sure waveOut is running - enable SECTL and resume APU thread */
     qemu_mutex_lock(&d->lock);
     d->regs[NV_PAPU_SECTL] = NV_PAPU_SECTL_XCNTMODE & ~NV_PAPU_SECTL_XCNTMODE_OFF;
     d->regs[NV_PAPU_FECTL] = NV_PAPU_FECTL_FEMETHMODE_FREE_RUNNING;
-    /* Initialize empty voice lists so VP frame doesn't crash */
-    d->regs[NV_PAPU_TVL2D] = 0xFFFF;
-    d->regs[NV_PAPU_TVL3D] = 0xFFFF;
-    d->regs[NV_PAPU_TVLMP] = 0xFFFF;
+    d->regs[NV_PAPU_TVL2D] = d->regs[NV_PAPU_TVL3D] = d->regs[NV_PAPU_TVLMP] = 0xFFFF;
     mcpx_apu_resume(d);
     qemu_mutex_unlock(&d->lock);
-
     fprintf(stderr, "[APU-TEST] Test tone ON - 440Hz sine, amplitude=%d\n",
             g_test_tone.amplitude);
 }
 
-/* ============================================================
- * Software mixer - mixes DirectSound buffers to waveOut
- *
- * This bypasses the VP hardware voice pipeline entirely.
- * DirectSound buffers register PCM data here, and the APU
- * frame thread mixes them into the monitor frame_buf.
- * ============================================================ */
+/* ---- The software mixer (C10) --------------------------------------------------
+ * PCM buffers DirectSound's bridge plays without a hardware voice; the host
+ * monitor adds them to each period after the APU's own mix. */
 
 static void mixer_init(void)
 {
-    if (g_mixer_initialized) return;
+    if (g_mixer_initialized)
+        return;
     InitializeCriticalSection(&g_mixer_cs);
     memset(g_mixer_voices, 0, sizeof(g_mixer_voices));
     g_mixer_initialized = true;
 }
 
+static int mixer_slot_ok(int slot)
+{
+    return slot >= 0 && slot < APU_MIXER_MAX_VOICES;
+}
+
+/* A slot stops playing (mixer lock held). */
+static void mixer_unplay(APUMixerVoice *m)
+{
+    if (m->active) {
+        m->active = 0;
+        InterlockedDecrement((volatile LONG *)&g_mixer_active_count);
+    }
+}
+
 int apu_mixer_alloc_voice(void)
 {
-    if (!g_mixer_initialized) mixer_init();
+    int found = -1;
+    if (!g_mixer_initialized)
+        mixer_init();
     EnterCriticalSection(&g_mixer_cs);
-    for (int i = 0; i < APU_MIXER_MAX_VOICES; i++) {
-        if (!g_mixer_voices[i].active && !g_mixer_voices[i].pcm_data) {
-            g_mixer_voices[i].volume = 1.0f;
-            g_mixer_voices[i].sample_rate = 44100;
-            g_mixer_voices[i].num_channels = 2;
-            LeaveCriticalSection(&g_mixer_cs);
-            return i;
-        }
+    for (int s = 0; s < APU_MIXER_MAX_VOICES && found < 0; s++) {
+        APUMixerVoice *m = &g_mixer_voices[s];
+        if (m->active || m->pcm_data)
+            continue;
+        m->volume = 1.0f;           /* defaults the bridge may overwrite */
+        m->sample_rate = 44100;
+        m->num_channels = 2;
+        found = s;
     }
     LeaveCriticalSection(&g_mixer_cs);
-    return -1;
+    return found;
 }
 
 void apu_mixer_free_voice(int slot)
 {
-    if (slot < 0 || slot >= APU_MIXER_MAX_VOICES) return;
+    if (!mixer_slot_ok(slot))
+        return;
     EnterCriticalSection(&g_mixer_cs);
-    apu_mixer_stop(slot);
-    g_mixer_voices[slot].pcm_data = NULL;
-    g_mixer_voices[slot].pcm_bytes = 0;
-    g_mixer_voices[slot].play_offset = 0;
+    APUMixerVoice *m = &g_mixer_voices[slot];
+    mixer_unplay(m);
+    m->pcm_data = NULL;
+    m->pcm_bytes = 0;
+    m->play_offset = 0;
     LeaveCriticalSection(&g_mixer_cs);
 }
 
 APUMixerVoice *apu_mixer_get_voice(int slot)
 {
-    if (slot < 0 || slot >= APU_MIXER_MAX_VOICES) return NULL;
-    return &g_mixer_voices[slot];
+    return mixer_slot_ok(slot) ? &g_mixer_voices[slot] : NULL;
 }
 
 int apu_mixer_set_position(int slot, uint32_t byte_offset)
 {
-    if (slot < 0 || slot >= APU_MIXER_MAX_VOICES) return 0;
+    int ok;
+    if (!mixer_slot_ok(slot))
+        return 0;
     EnterCriticalSection(&g_mixer_cs);
-    APUMixerVoice *v = &g_mixer_voices[slot];
-    uint32_t frame_bytes = v->num_channels * sizeof(int16_t);
-    int valid = (v->num_channels == 1 || v->num_channels == 2) &&
-                byte_offset < v->pcm_bytes &&
-                byte_offset / frame_bytes < v->pcm_bytes / frame_bytes;
-    if (valid) v->play_offset = ((uint64_t)(byte_offset / frame_bytes)) << 16;
+    APUMixerVoice *m = &g_mixer_voices[slot];
+    uint32_t frame = m->num_channels * (uint32_t)sizeof(int16_t);
+    ok = (m->num_channels == 1 || m->num_channels == 2)
+      && byte_offset < m->pcm_bytes
+      && byte_offset / frame < m->pcm_bytes / frame;
+    if (ok)
+        m->play_offset = (uint64_t)(byte_offset / frame) << 16;
     LeaveCriticalSection(&g_mixer_cs);
-    return valid;
+    return ok;
 }
 
 void apu_mixer_get_state(int slot, uint32_t *byte_offset, int *active, int *looping)
 {
-    if (byte_offset) *byte_offset = 0;
-    if (active) *active = 0;
-    if (looping) *looping = 0;
-    if (slot < 0 || slot >= APU_MIXER_MAX_VOICES) return;
-    EnterCriticalSection(&g_mixer_cs);
-    APUMixerVoice *v = &g_mixer_voices[slot];
-    if (byte_offset) *byte_offset = (uint32_t)(v->play_offset >> 16) *
-                                    v->num_channels * sizeof(int16_t);
-    if (active) *active = v->active;
-    if (looping) *looping = v->active && v->looping;
-    LeaveCriticalSection(&g_mixer_cs);
+    uint32_t at = 0;
+    int on = 0, loop = 0;
+    if (mixer_slot_ok(slot)) {
+        EnterCriticalSection(&g_mixer_cs);
+        const APUMixerVoice *m = &g_mixer_voices[slot];
+        at = (uint32_t)(m->play_offset >> 16) * m->num_channels * (uint32_t)sizeof(int16_t);
+        on = m->active;
+        loop = m->active && m->looping;
+        LeaveCriticalSection(&g_mixer_cs);
+    }
+    if (byte_offset) *byte_offset = at;
+    if (active) *active = on;
+    if (looping) *looping = loop;
 }
 
 void apu_mixer_play(int slot, int looping)
 {
-    if (g_audio_muted) return;
-    if (slot < 0 || slot >= APU_MIXER_MAX_VOICES) return;
-    EnterCriticalSection(&g_mixer_cs);
-    APUMixerVoice *v = &g_mixer_voices[slot];
-    if (!v->pcm_data || (v->num_channels != 1 && v->num_channels != 2) ||
-        v->pcm_bytes < v->num_channels * sizeof(int16_t)) {
-        LeaveCriticalSection(&g_mixer_cs);
+    static int s_logged;
+    if (g_audio_muted || !mixer_slot_ok(slot))
         return;
-    }
-    v->looping = looping;
-    if (!v->active) InterlockedIncrement((volatile LONG *)&g_mixer_active_count);
-    v->active = 1;
-
-    static int play_log_count = 0;
-    if (play_log_count < 20) {
-        fprintf(stderr, "[APU-MIX] Play voice %d: %u bytes, %u ch, %u Hz, vol=%.2f, loop=%d\n",
-                slot, v->pcm_bytes, v->num_channels, v->sample_rate, v->volume, looping);
-        play_log_count++;
+    EnterCriticalSection(&g_mixer_cs);
+    APUMixerVoice *m = &g_mixer_voices[slot];
+    int playable = m->pcm_data && (m->num_channels == 1 || m->num_channels == 2)
+                && m->pcm_bytes >= m->num_channels * sizeof(int16_t);
+    if (playable) {
+        m->looping = looping;
+        if (!m->active)
+            InterlockedIncrement((volatile LONG *)&g_mixer_active_count);
+        m->active = 1;
+        if (s_logged < 20) {
+            s_logged++;
+            fprintf(stderr, "[APU-MIX] Play voice %d: %u bytes, %u ch, %u Hz, vol=%.2f, loop=%d\n",
+                    slot, m->pcm_bytes, m->num_channels, m->sample_rate, m->volume, looping);
+        }
     }
     LeaveCriticalSection(&g_mixer_cs);
+    if (!playable)
+        return;
 
-    /* The frame thread takes the APU lock before the mixer lock. */
-    extern MCPXAPUState *g_state;
+    /* Wake the frame thread if it is parked. The APU lock is taken only
+     * now, with the mixer lock released: the frame thread takes them in
+     * the other order. */
     if (g_state) {
         qemu_mutex_lock(&g_state->lock);
         g_state->pause_requested = false;
@@ -2057,82 +2035,67 @@ void apu_mixer_play(int slot, int looping)
 
 void apu_mixer_stop(int slot)
 {
-    if (slot < 0 || slot >= APU_MIXER_MAX_VOICES) return;
+    if (!mixer_slot_ok(slot))
+        return;
     EnterCriticalSection(&g_mixer_cs);
-    if (g_mixer_voices[slot].active) {
-        g_mixer_voices[slot].active = 0;
-        InterlockedDecrement((volatile LONG *)&g_mixer_active_count);
-    }
+    mixer_unplay(&g_mixer_voices[slot]);
     LeaveCriticalSection(&g_mixer_cs);
 }
 
-/* Mix all active voices into frame_buf. Called from mcpx_apu_monitor_frame.
- * Keep 16 fractional bits in a wide offset so buffers can exceed 65536 frames. */
-static void mixer_render(int16_t frame_buf[][2], int num_samples)
+static inline int16_t mixer_add_s16(int16_t a, int32_t b)
 {
-    if (!g_mixer_initialized) return;
-    EnterCriticalSection(&g_mixer_cs);
+    int32_t x = a + b;
+    return (int16_t)(x > 32767 ? 32767 : x < -32768 ? -32768 : x);
+}
 
-    for (int v = 0; v < APU_MIXER_MAX_VOICES; v++) {
-        APUMixerVoice *voice = &g_mixer_voices[v];
-        if (!voice->active || !voice->pcm_data || voice->pcm_bytes == 0)
+/* Adds every playing slot to the period (out, n stereo frames), called by
+ * the host monitor. Nearest source frame, no interpolation; the position is
+ * 16.16 in source frames, 64-bit so a buffer may pass 65536 frames. */
+static void mixer_render(int16_t out[][2], int n)
+{
+    if (!g_mixer_initialized)
+        return;
+    EnterCriticalSection(&g_mixer_cs);
+    for (int s = 0; s < APU_MIXER_MAX_VOICES; s++) {
+        APUMixerVoice *m = &g_mixer_voices[s];
+        if (!m->active || !m->pcm_data || !m->pcm_bytes)
+            continue;
+        uint32_t frames = m->pcm_bytes / (uint32_t)sizeof(int16_t);
+        if (m->num_channels == 2)
+            frames /= 2;
+        if (!frames)
             continue;
 
-        uint32_t total_frames = voice->pcm_bytes / sizeof(int16_t);
-        if (voice->num_channels == 2) total_frames /= 2;
-        if (total_frames == 0) continue;
+        const int16_t *pcm = m->pcm_data;
+        const int two = m->num_channels >= 2;
+        const float g = m->volume;
+        const uint64_t len = (uint64_t)frames << 16;
+        const uint64_t step = ((uint64_t)m->sample_rate << 16) / 48000;
+        uint64_t at = m->play_offset;
 
-        /* Fixed-point 16.16 increment per output sample */
-        uint64_t inc = ((uint64_t)voice->sample_rate << 16) / 48000;
-        uint64_t pos = voice->play_offset;
-        uint64_t end = (uint64_t)total_frames << 16;
-        float vol = voice->volume;
-
-        for (int i = 0; i < num_samples; i++) {
-            uint32_t src_frame = pos >> 16;
-
-            if (src_frame >= total_frames) {
-                if (voice->looping) {
-                    pos %= end;
-                    src_frame = (uint32_t)(pos >> 16);
-                } else {
-                    pos = 0;
-                    voice->active = 0;
-                    InterlockedDecrement((volatile LONG *)&g_mixer_active_count);
+        for (int i = 0; i < n; i++, at += step) {
+            if ((at >> 16) >= frames) {
+                if (!m->looping) {      /* a one-shot ends here */
+                    at = 0;
+                    mixer_unplay(m);
                     break;
                 }
+                at %= len;
             }
-
-            int32_t left, right;
-            if (voice->num_channels >= 2) {
-                left  = (int32_t)(voice->pcm_data[src_frame * 2] * vol);
-                right = (int32_t)(voice->pcm_data[src_frame * 2 + 1] * vol);
-            } else {
-                left = right = (int32_t)(voice->pcm_data[src_frame] * vol);
-            }
-
-            /* Accumulate (mix) into frame_buf with clamping */
-            int32_t mixed_l = frame_buf[i][0] + left;
-            int32_t mixed_r = frame_buf[i][1] + right;
-            if (mixed_l > 32767) mixed_l = 32767;
-            if (mixed_l < -32768) mixed_l = -32768;
-            if (mixed_r > 32767) mixed_r = 32767;
-            if (mixed_r < -32768) mixed_r = -32768;
-            frame_buf[i][0] = (int16_t)mixed_l;
-            frame_buf[i][1] = (int16_t)mixed_r;
-
-            pos += inc;
+            uint32_t f = (uint32_t)(at >> 16);
+            int32_t l = (int32_t)(pcm[two ? 2 * f : f] * g);
+            int32_t r = two ? (int32_t)(pcm[2 * f + 1] * g) : l;
+            out[i][0] = mixer_add_s16(out[i][0], l);
+            out[i][1] = mixer_add_s16(out[i][1], r);
         }
 
-        voice->play_offset = pos;
-        uint32_t end_frame = pos >> 16;
-        if (end_frame >= total_frames) {
-            if (voice->looping) {
-                voice->play_offset = pos % end;
-            } else if (voice->active) {
-                voice->play_offset = 0;
-                voice->active = 0;
-                InterlockedDecrement((volatile LONG *)&g_mixer_active_count);
+        m->play_offset = at;
+        if ((at >> 16) >= frames) {
+            if (m->looping)
+                m->play_offset = at % len;
+            else if (m->active) {
+                m->play_offset = 0;
+                mixer_unplay(m);
             }
         }
     }

@@ -1,93 +1,50 @@
 /*
- * QEMU MCPX Audio Processing Unit implementation
+ * The APU's debug view: a per-frame snapshot the voice processor and the
+ * output stage write for inspection (a debugger, a trace), and the monitor
+ * point that chooses which stage the host hears.
  *
- * Copyright (c) 2020-2021 Matt Borgerson
- *
- * This library is free software; you can redistribute it and/or
- * modify it under the terms of the GNU Lesser General Public
- * License as published by the Free Software Foundation; either
- * version 2 of the License, or (at your option) any later version.
- *
- * This library is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
- * Lesser General Public License for more details.
- *
- * You should have received a copy of the GNU Lesser General Public
- * License along with this library; if not, see <http://www.gnu.org/licenses/>.
+ * AntBox's own file (MIT, see LICENSE), 2026-12-09. Only what the APU code
+ * writes is here; nothing in the toolkit reads the snapshot back yet.
  */
-
 #ifndef MCPX_APU_DEBUG_H
 #define MCPX_APU_DEBUG_H
 
 #include <stdbool.h>
 #include <stdint.h>
 
-#define MAX_VOICE_WORKERS 16
-
+/* Which stage's output reaches the host. The state starts zeroed, so the
+ * first value (the normal output) is the default; MON_VP means the voice
+ * processor's mix is heard directly and the output stage stays out of it. */
 typedef enum McpxApuDebugMonitorPoint {
-    MCPX_APU_DEBUG_MON_AC97,
+    MCPX_APU_DEBUG_MON_AC97 = 0,
     MCPX_APU_DEBUG_MON_VP,
     MCPX_APU_DEBUG_MON_GP,
     MCPX_APU_DEBUG_MON_EP,
     MCPX_APU_DEBUG_MON_GP_OR_EP
 } McpxApuDebugMonitorPoint;
 
-struct McpxApuDebugVoice
-{
-    bool active;
-    bool paused;
-    bool stereo;
-    uint8_t bin[8];
-    uint16_t vol[8];
-
-    bool stream;
-    bool loop;
-    bool persist;
-    bool multipass;
-    bool linked;
+/* One voice as the voice processor last played it. */
+struct McpxApuDebugVoice {
+    bool active, paused, stereo, multipass;
     uint8_t multipass_bin;
-    uint16_t multipass_dst_voice;
-    int container_size, sample_size;
-    unsigned int samples_per_block;
-    uint32_t ebo, cbo, lbo, ba;
-    float rate;
+    uint8_t bin[8];        /* the eight routes' mixbins */
+    uint16_t vol[8];       /* and their volumes, as the voice holds them */
+    float rate;            /* the playback rate the voice processor worked out */
 };
 
-struct McpxApuDebugVp
-{
+struct McpxApuDebugVp {
     struct McpxApuDebugVoice v[256];
-    int num_workers;
-    struct {
-        int num_voices;
-        int time_us;
-    } workers[MAX_VOICE_WORKERS];
-    int total_worker_time_us;
 };
 
-struct McpxApuDebugDsp
-{
-    int cycles;
+struct McpxApuDebugDsp {
+    int cycles;            /* always 0: no DSP program runs */
 };
 
-struct McpxApuDebug
-{
+struct McpxApuDebug {
     struct McpxApuDebugVp vp;
     struct McpxApuDebugDsp gp, ep;
     int frames_processed;
     float utilization;
-    struct {
-        struct {
-            float backoff, ok, speedup;
-        } pacing;
-        struct {
-            int64_t min_us, avg_us, max_us;
-        } deviation;
-        struct {
-            float min_ms, avg_ms, max_ms;
-            float low_ms, high_ms;
-        } latency;
-    } throttle;
     bool gp_realtime, ep_realtime;
 };
 
@@ -95,10 +52,11 @@ struct McpxApuDebug
 extern "C" {
 #endif
 
+/* Per-voice mute for debugging: none is muted. */
 static inline bool mcpx_apu_debug_is_muted(uint16_t v) { (void)v; return false; }
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif
+#endif /* MCPX_APU_DEBUG_H */

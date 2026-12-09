@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.20)
+project(apu_regs_check C)
+set(CMAKE_C_STANDARD 11)
+add_executable(apu_regs_check test_main.c)
+target_include_directories(apu_regs_check PRIVATE ../../src/apu)
+enable_testing()
+add_test(NAME apu_regs_check COMMAND apu_regs_check)

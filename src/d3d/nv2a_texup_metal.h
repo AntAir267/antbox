@@ -1,9 +1,10 @@
 /**
  * nv2a_texup_metal.h - the texture upscalers on Metal (nv2a_texup.h, BO-245).
  *
- * The compute pipelines (one a pass, from the .metal files of the shader
- * folder, compiled off the render thread) and one job: the title's texture
- * in, a new texture out whose level 0 is the model's (4x: levels 0 and 1)
+ * The compute pipelines (AMD FSR 1's EASU and RCAS and the recombine: the
+ * film filter's MSL, nv2a_filmup_shaders.h, compiled off the render thread)
+ * and one job: the title's texture in, a new texture out whose level 0 is
+ * the filter's (4x: levels 0 and 1)
  * and whose further levels are the title's, copied on the GPU. A job is
  * encoded in chunks of rows into command buffers the caller commits; the
  * caller decides how many predicted milliseconds a buffer may hold.
@@ -16,13 +17,13 @@
 #import <Metal/Metal.h>
 #include <stdint.h>
 
-/* Compiles every pass from dir (synchronous: call it on a thread of its
- * own). 1: ready. fp32: 32-bit intermediates (RECOMP_DEBUG=texup_fp32). */
-int  tum_load(id<MTLDevice> dev, const char *dir, int fp32);
+/* Compiles every pass (synchronous: call it on a thread of its own) and
+ * gives nv2a_texup_set_shaders their version. 1: ready. fp32: 32-bit intermediates (RECOMP_DEBUG=texup_fp32). */
+int  tum_load(id<MTLDevice> dev, int fp32);
 /* 0 not yet, 1 ready, -1 failed. */
 int  tum_state(void);
 /* tum_load on a background thread, once. */
-void tum_load_async(id<MTLDevice> dev, const char *dir, int fp32);
+void tum_load_async(id<MTLDevice> dev, int fp32);
 
 typedef struct TumJob TumJob;
 
@@ -71,14 +72,14 @@ id<MTLTexture> tum_from_file(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLT
  * class (nv2a_texup_pass) and *texels its domain, or -1 when none is left. */
 int tum_job_encode_pass(TumJob *j, id<MTLCommandBuffer> cb, double *texels);
 
-/* Tests: the job's intermediate image i (0: the luma; FSRCNNX 7: SUBCONV1
- * after the last hook; NNEDI3 1: the 2x luma), nil past the end. */
+/* Tests: the job's intermediate image i (0: EASU's 2x luma, 1: after RCAS;
+ * 4x: 2 and 3 the second round's), nil past the end. */
 id<MTLTexture> tum_job_scratch(const TumJob *j, int i);
 
 /* ── films (BO-136, nv2a_filmup.h) ──────────────────────────────────────
  * The film passes (deblock, FSR 1's EASU and RCAS, the recombine; MIT,
  * compiled into the program: nv2a_filmup_shaders.h) on a thread of their
- * own, once; Best also takes the FSRCNNX passes tum_load made. A TumFilm
+ * own, once. A TumFilm
  * holds one film size's intermediates and a ring of results. */
 void tum_film_load_async(id<MTLDevice> dev);
 /* 0 not yet, 1 ready, -1 failed. */
@@ -91,9 +92,8 @@ uint32_t tum_film_w(const TumFilm *f);
 uint32_t tum_film_h(const TumFilm *f);
 /* Encodes the filter of src (the frame, w x h) into cb and returns the
  * result, 2w x 2h, one level (the film's: valid until the ring comes round,
- * three frames on; the caller retains it to keep it). mode: NV2A_FILMUP_*;
- * Best runs as Cheap while the FSRCNNX passes are not there. *ran: the mode
- * that ran. nil: nothing encoded. */
+ * three frames on; the caller retains it to keep it). mode: NV2A_FILMUP_*.
+ * *ran: the mode that ran. nil: nothing encoded. */
 id<MTLTexture> tum_film_encode(TumFilm *f, id<MTLCommandBuffer> cb, id<MTLTexture> src,
                                int mode, int *ran, int *sample);
 /* *sample (tum_film_encode; -1: none): the encoder's own GPU ms (stage-

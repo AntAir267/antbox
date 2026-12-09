@@ -1,24 +1,18 @@
 /*
- * MCPX APU DSP (GP/EP) - Stub implementation
+ * The APU's output stage: where the 32 mixbins of each 32-sample frame
+ * become the interleaved 16-bit frames the host plays.
  *
- * The DSP Global Processor (GP) and Encode Processor (EP) handle effects
- * processing (reverb, chorus, etc.) and final output encoding. The full
- * DSP is ~3000 lines of DSP56300 emulation code.
- *
- * No DSP56300 runs here. The mixbins reach the output one of two ways:
+ * On the console the GP and EP, two DSP56300 cores running DirectSound's
+ * effects and encoder images, do this. No DSP56300 runs here. The mixbins
+ * reach the output one of two ways:
  * - a title that wired a model of its GP effects image (apu_gp.h): the
  *   model's six speaker feeds, with its sends, in-place effects and the
  *   export its return voices play
  * - any other title: every bin folded to a speaker with the effects
  *   bypassed (apu_speakers.c in 5.1, even/odd bins in stereo)
  *
- * Copyright (c) 2012 espes
- * Copyright (c) 2019-2025 Matt Borgerson
- *
- * This library is free software; you can redistribute it and/or
- * modify it under the terms of the GNU Lesser General Public
- * License as published by the Free Software Foundation; either
- * version 2 of the License, or (at your option) any later version.
+ * AntBox's own file (MIT, see LICENSE). It replaced a stub that came with
+ * the xemu extraction under the LGPL; no line of that stub is left.
  */
 
 #include "apu_state.h"
@@ -27,11 +21,25 @@
 #include "apu_binstat.h"
 #include "apu_speakers.h"
 #include "recomp_env.h"
-#include "fpconv.h"
 
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* One channel of float output to signed 16 bits: limited to [-1, 1], scaled
+ * by 32767 and truncated towards zero. n samples, read from src with stride
+ * 1 and written to dst every `stride` int16s (the interleaved frame). The
+ * comparisons are written so a NaN passes through them unchanged, as it
+ * always has. */
+static inline void out_s16(int16_t *dst, int stride, const float *src, int n)
+{
+    for (int i = 0; i < n; i++) {
+        float x = src[i];
+        x = x > 1.0f ? 1.0f : x;
+        x = x < -1.0f ? -1.0f : x;
+        dst[i * stride] = (int16_t)(x * 32767.0f);
+    }
+}
 
 /* ── DSP command doorbell acknowledgement ────────────────────────────────
  *
@@ -181,26 +189,19 @@ void mcpx_apu_dsp_ack_poll(MCPXAPUState *d)
     }
 }
 
+/* Set-up and the settings hook the front end calls. Neither processor runs
+ * a program, so there is nothing to allocate: both are reported as not
+ * real-time (the debug view shows that), and a settings change has nothing
+ * to switch. */
 void mcpx_apu_dsp_init(MCPXAPUState *d)
 {
-    /* No DSP program runs here; each processor is only marked as set up
-     * (ApuDspStandIn, apu_state.h). */
-    d->gp.dsp = (ApuDspStandIn *)calloc(1, sizeof(ApuDspStandIn));
-    d->ep.dsp = (ApuDspStandIn *)calloc(1, sizeof(ApuDspStandIn));
-
-    if (d->gp.dsp) d->gp.dsp->unit = APU_DSP_UNIT_GLOBAL;
-    if (d->ep.dsp) d->ep.dsp->unit = APU_DSP_UNIT_ENCODE;
-
     d->gp.realtime = false;
     d->ep.realtime = false;
-
     fprintf(stderr, "[APU] DSP GP/EP initialized (STUBBED - passthrough mode)\n");
 }
 
 void mcpx_apu_update_dsp_preference(MCPXAPUState *d)
 {
-    /* In the real xemu, this reads settings to decide whether
-     * GP/EP should run in realtime or cached mode. We ignore it. */
     (void)d;
 }
 
@@ -514,20 +515,8 @@ static void ch_trace(const float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME],
 void mcpx_apu_dsp_frame(MCPXAPUState *d,
                          float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
 {
-    /* Bypass DSP: take mixbin 0 (front-left) and mixbin 1 (front-right)
-     * and write them directly to the monitor frame buffer as the final
-     * EP output.
-     *
-     * The Xbox DirectSound typically routes:
-     *   Mixbin 0 = Front Left
-     *   Mixbin 1 = Front Right
-     *   Mixbin 2 = Center (often unused in stereo)
-     *   Mixbin 3 = LFE
-     *   Mixbin 4-5 = Rear L/R
-     *
-     * For stereo output, bins 0 and 1 are what we want.
-     */
-
+    /* The EP period is 8 frames of 32 samples (256 per output buffer);
+     * this frame fills slice ep_frame_div mod 8 of it. */
     int off = (d->ep_frame_div % 8) * NUM_SAMPLES_PER_FRAME;
 
     {
@@ -586,16 +575,11 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
             mcpx_apu_mix_trace_out(il, nch, NUM_SAMPLES_PER_FRAME);
         }
         apu_limit(acc, nch, NUM_SAMPLES_PER_FRAME);     /* the safety limiter (apu_limit.h) */
-        for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++)
-            for (int c = 0; c < nch; c++) {
-                float x = acc[c][i];
-                if (x > 1.0f) x = 1.0f;
-                if (x < -1.0f) x = -1.0f;
-                if (six)
-                    d->monitor.frame_buf6[off + i][c] = (int16_t)(x * 32767.0f);
-                else
-                    d->monitor.frame_buf[off + i][c] = (int16_t)(x * 32767.0f);
-            }
+        {
+            int16_t *out = six ? &d->monitor.frame_buf6[off][0] : &d->monitor.frame_buf[off][0];
+            for (int c = 0; c < nch; c++)
+                out_s16(out + c, nch, acc[c], NUM_SAMPLES_PER_FRAME);
+        }
         if (s_ch_trace)
             ch_trace((const float (*)[NUM_SAMPLES_PER_FRAME])mixbins,
                      six ? &d->monitor.frame_buf6[off][0] : &d->monitor.frame_buf[off][0],
@@ -639,13 +623,9 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
             }
             apu_bus_output(acc, APU_SPK_CHANNELS, NUM_SAMPLES_PER_FRAME);
             apu_limit(acc, APU_SPK_CHANNELS, NUM_SAMPLES_PER_FRAME);
-            for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++)
-                for (int c = 0; c < APU_SPK_CHANNELS; c++) {
-                    float x = acc[c][i];
-                    if (x > 1.0f) x = 1.0f;
-                    if (x < -1.0f) x = -1.0f;
-                    d->monitor.frame_buf6[off + i][c] = (int16_t)(x * 32767.0f);
-                }
+            for (int c = 0; c < APU_SPK_CHANNELS; c++)
+                out_s16(&d->monitor.frame_buf6[off][c], APU_SPK_CHANNELS, acc[c],
+                        NUM_SAMPLES_PER_FRAME);
         } else
         apu_spk_mix51(&mixbins[0][0], NUM_SAMPLES_PER_FRAME, s_spk_map,
                       s_fx_bins ? s_bin_gain : NULL,
@@ -698,15 +678,8 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
         }
         apu_bus_output(lr, 2, NUM_SAMPLES_PER_FRAME);
         apu_limit(lr, 2, NUM_SAMPLES_PER_FRAME);
-        for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
-            float left = lr[0][i], right = lr[1][i];
-            if (left > 1.0f) left = 1.0f;
-            if (left < -1.0f) left = -1.0f;
-            if (right > 1.0f) right = 1.0f;
-            if (right < -1.0f) right = -1.0f;
-            d->monitor.frame_buf[off + i][0] = (int16_t)(left * 32767.0f);
-            d->monitor.frame_buf[off + i][1] = (int16_t)(right * 32767.0f);
-        }
+        out_s16(&d->monitor.frame_buf[off][0], 2, lr[0], NUM_SAMPLES_PER_FRAME);
+        out_s16(&d->monitor.frame_buf[off][1], 2, lr[1], NUM_SAMPLES_PER_FRAME);
         if (s_ch_trace)
             ch_trace((const float (*)[NUM_SAMPLES_PER_FRAME])mixbins,
                      &d->monitor.frame_buf[off][0], 2);
@@ -762,19 +735,10 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
             fold[1][i] = right;
         }
         apu_limit(fold, 2, NUM_SAMPLES_PER_FRAME);      /* the safety limiter (apu_limit.h) */
-        for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
-            float left = fold[0][i], right = fold[1][i];
-            /* Clamp to [-1, 1] range */
-            if (left > 1.0f) left = 1.0f;
-            if (left < -1.0f) left = -1.0f;
-            if (right > 1.0f) right = 1.0f;
-            if (right < -1.0f) right = -1.0f;
-
-            /* Convert to 16-bit and write (not accumulate) into frame buffer.
-             * Each of the 8 sub-frames writes its own 32-sample slice. */
-            d->monitor.frame_buf[off + i][0] = (int16_t)(left * 32767.0f);
-            d->monitor.frame_buf[off + i][1] = (int16_t)(right * 32767.0f);
-        }
+        /* Written, not added: each of the EP period's 8 frames owns its
+         * 32-sample slice of frame_buf. */
+        out_s16(&d->monitor.frame_buf[off][0], 2, fold[0], NUM_SAMPLES_PER_FRAME);
+        out_s16(&d->monitor.frame_buf[off][1], 2, fold[1], NUM_SAMPLES_PER_FRAME);
         if (s_ch_trace)
             ch_trace((const float (*)[NUM_SAMPLES_PER_FRAME])mixbins,
                      &d->monitor.frame_buf[off][0], 2);

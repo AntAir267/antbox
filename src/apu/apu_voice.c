@@ -1832,6 +1832,29 @@ static inline float svf_step(ApuSvfState *s, float f, float q, float in)
     return s->low;
 }
 
+/* What the HRTF did this run, for the one log line (apu_core.c): the voices
+ * it filtered (each counted once) and voice-frames. The first one is logged
+ * as it happens. Frame thread only. */
+static uint64_t s_hrtf_seen[MCPX_HW_MAX_VOICES / 64];
+static unsigned s_hrtf_voices, s_hrtf_frames;
+
+static void hrtf_count(uint16_t v, uint16_t handle)
+{
+    s_hrtf_frames++;
+    if (s_hrtf_seen[v / 64] & (1ull << (v % 64)))
+        return;
+    s_hrtf_seen[v / 64] |= 1ull << (v % 64);
+    if (!s_hrtf_voices++)
+        fprintf(stderr, "[APU] HRTF: first 3D voice filtered (voice %u, entry %u)\n",
+                (unsigned)v, (unsigned)handle);
+}
+
+void mcpx_apu_vp_hrtf_stats(unsigned *voices, unsigned *frames)
+{
+    *voices = s_hrtf_voices;
+    *frames = s_hrtf_frames;
+}
+
 /* The HRTF's two ears for a frame of mono input (V14); taps and ITD move
  * from last frame's to the entry's across the frame. */
 static void hrtf_run(ApuVoiceRun *r, const float taps[2][HRTF_NUM_TAPS], float itd,
@@ -2533,18 +2556,16 @@ static void voice_process(MCPXAPUState *d, float mixbins[NUM_MIXBINS][FRAME],
         }
     }
 
-    /* The ears (V14). RECOMP_APU_HRTF=0 turns the filter off. */
+    /* The ears (V14). audio.hrtf / RECOMP_APU_HRTF=0 turns the filter off
+     * (mcpx_apu_hrtf_on, apu_core.c); the ears then hear the voice. */
     if (spatial) {
-        static int hrtf_on = -1;
-        if (hrtf_on < 0) {
-            const char *e = getenv("RECOMP_APU_HRTF");
-            hrtf_on = !(e && e[0] == '0');
-        }
-        if (g_config.audio.hrtf && hrtf_on && handle < HRTF_ENTRY_COUNT)
+        if (handle < HRTF_ENTRY_COUNT && mcpx_apu_hrtf_on()) {
             hrtf_run(r, (const float (*)[HRTF_NUM_TAPS])d->vp.hrtf.entries[handle].hrir,
                      d->vp.hrtf.entries[handle].itd, (const float (*)[2])samples, ears);
-        else
+            hrtf_count(v, handle);
+        } else {
             memcpy(ears, samples, sizeof(ears));
+        }
     }
 
     /* Route gains (V2). */

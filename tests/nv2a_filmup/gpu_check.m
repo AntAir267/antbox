@@ -4,7 +4,7 @@
  *   - the result is 2x, finite, its alpha the frame's (nearest);
  *   - it stays near the frame (mean difference from a bilinear 2x);
  *   - the steps at the block edges are smaller than the bilinear 2x's;
- *   - the GPU time of a frame, Cheap and Best (median of 60).
+ *   - the GPU time of a frame (median of 60).
  * Manual retain/release, as the code it tests. */
 #import <Metal/Metal.h>
 #include "nv2a_texup_metal.h"
@@ -94,9 +94,9 @@ static int cmp_d(const void *a, const void *b)
 }
 
 /* film_gpu_check <frame.bgra> <w> <h> <out-prefix>: a real film frame (raw
- * BGRA, e.g. ffmpeg -pix_fmt bgra) through Cheap and Best, written as
- * <out-prefix>.cheap.bgra / .best.bgra (2w x 2h raw BGRA): same-frame
- * before/after pictures without the game. */
+ * BGRA, e.g. ffmpeg -pix_fmt bgra) through the filter, written as
+ * <out-prefix>.fsr.bgra (2w x 2h raw BGRA): a same-frame before/after
+ * picture without the game. */
 static int one_frame(const char *in, int w, int h, const char *prefix)
 {
     @autoreleasepool {
@@ -114,7 +114,6 @@ static int one_frame(const char *in, int w, int h, const char *prefix)
             return 1;
         }
         fclose(f);
-        tum_load(dev, TEXUP_SHADERS, 0);
         tum_film_load_async(dev);
         for (waited = 0; tum_film_state() == 0 && waited < 1000; waited++)
             usleep(10000);
@@ -129,7 +128,7 @@ static int one_frame(const char *in, int w, int h, const char *prefix)
         td.storageMode = MTLStorageModeShared;
         rb = [dev newTextureWithDescriptor:td];
         film = tum_film_new(dev, w, h);
-        for (mode = NV2A_FILMUP_CHEAP; mode <= NV2A_FILMUP_BEST; mode++) {
+        for (mode = NV2A_FILMUP_FSR; mode < NV2A_FILMUP_MODES; mode++) {
             id<MTLCommandBuffer> cb = [q commandBuffer];
             int ran = 0;
             id<MTLTexture> o = tum_film_encode(film, cb, src, mode, &ran, NULL);
@@ -174,8 +173,6 @@ int main(int argc, char **argv)
             return 0;
         }
         q = [dev newCommandQueue];
-        if (!tum_load(dev, TEXUP_SHADERS, 0))
-            fprintf(stderr, "FSRCNNX shaders not loaded: Best runs as Cheap\n");
         tum_film_load_async(dev);
         for (waited = 0; tum_film_state() == 0 && waited < 1000; waited++)
             usleep(10000);
@@ -194,7 +191,7 @@ int main(int argc, char **argv)
         rb = [dev newTextureWithDescriptor:td];
         f = tum_film_new(dev, W, H);
         printf("bilinear 2x: block-edge step %.3f\n", edge_steps(NULL, 1, px));
-        for (mode = NV2A_FILMUP_CHEAP; mode <= NV2A_FILMUP_BEST; mode++) {
+        for (mode = NV2A_FILMUP_FSR; mode < NV2A_FILMUP_MODES; mode++) {
             double ms[60], mad = 0, st;
             int ran = 0, bad = 0, alpha_bad = 0;
             for (i = 0; i < 60; i++) {
@@ -216,7 +213,7 @@ int main(int argc, char **argv)
                 if (ms[i] < 0)
                     ms[i] = ([cb GPUEndTime] - [cb GPUStartTime]) * 1000.0;
             }
-            CHECK(ran == mode || (mode == NV2A_FILMUP_BEST && tum_state() != 1));
+            CHECK(ran == mode);
             [rb getBytes:out bytesPerRow:W * 8 fromRegion:MTLRegionMake2D(0, 0, W * 2, H * 2)
              mipmapLevel:0];
             for (i = 0; i < W * H * 4; i++) {

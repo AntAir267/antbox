@@ -1,16 +1,12 @@
-# NV2A GPU Emulation Library
-# Extracted from xemu (https://github.com/xemu-project/xemu)
-#
-# Register handlers: PMC, PBUS, PTIMER, PFB, PCRTC, PRAMDAC, PFIFO, PGRAPH
-# MMIO interception via VEH (Vectored Exception Handling)
-# Push buffer parsing and command dispatch
+# xbox_nv2a: the frozen D3D11 push-buffer path (nv2a_pgraph_d3d11.c) and the
+# reference title's menu push-buffer replay (nv2a_pb_replay.c). Nothing in
+# the live runtime calls into it; the Vulkan path is src/kernel/nv2a_pb_*.
+# The xemu-derived register handlers, state and register file that used to
+# live here (LGPL) were dead code and were removed on 2026-12-09.
 
 add_library(xbox_nv2a STATIC
-    nv2a_core.c
     nv2a_pgraph_d3d11.c
     nv2a_pb_replay.c
-    nv2a_mmio_hook.c
-    nv2a_pb_test.c
 )
 
 target_include_directories(xbox_nv2a PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
@@ -34,11 +30,8 @@ if(WIN32)
     target_link_libraries(xbox_nv2a PRIVATE kernel32)
 endif()
 
-# Extracted from xemu, which QEMU builds with -fwrapv -fno-strict-aliasing
-# (qemu meson.build, "qemu_common_flags"): -fwrapv makes a left shift into
-# a signed int's sign bit well defined, which the register masks here rely on
-# (e.g. 0xF << 28; UBSan flagged the old apu_vp.c at four such masks). Same
-# dialect here, so the optimiser cannot take those shifts as unreachable.
+# Built with -fwrapv -fno-strict-aliasing as before (the D3D11 path was
+# written against that dialect; frozen code is not re-audited).
 if(NOT MSVC)
     target_compile_options(xbox_nv2a PRIVATE -fwrapv -fno-strict-aliasing)
 endif()

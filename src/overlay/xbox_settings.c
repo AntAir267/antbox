@@ -59,9 +59,9 @@ static const char *const k_scale[]    = { "1", "1.5", "2", "3", "4", NULL };
 static const char *const k_aniso[]    = { "off", "2x", "4x", "8x", "16x", NULL };
 static const char *const k_aniso_env[] = { "1", "2", "4", "8", "16", NULL };
 static const char *const k_ui_scale[] = { "off", "2x", "4x", NULL };
-static const char *const k_texup[]    = { "off", "fsrcnnx", "nnedi3", NULL };
+static const char *const k_texup[]    = { "off", "fsr", NULL };
 static const char *const k_texup_sc[] = { "2x", "4x", NULL };
-static const char *const k_filmup[]   = { "off", "cheap", "best", NULL };
+static const char *const k_filmup[]   = { "off", "fsr", NULL };
 static const char *const k_lod[]      = { "off", "auto", "-0.5", "-1", "-1.5", NULL };
 static const char *const k_lod_env[]  = { "0", "auto", "-0.5", "-1", "-1.5", NULL };
 static const char *const k_aa[]       = { "off", "fxaa", "smaa", NULL };
@@ -131,6 +131,9 @@ static xs_setting s_set[XS_COUNT] = {
     [XS_AUDIO_MUTE]         = SETTING("audio.mute", XS_BOOL, 0, RENV_AUDIO_MUTE, NULL, NULL, 0, 0, 0),
     [XS_AUDIO_MUTE_BG]      = SETTING("audio.mute_background", XS_BOOL, 0, RENV_AUDIO_MUTE_BG, NULL, NULL, 0, 0, 0),
     [XS_AUDIO_SPEAKERS]     = SETTING("audio.speakers", XS_CHOICE, XS_RESTART, RENV_AUDIO_SPEAKERS, k_speakers, NULL, 0, 0, 0),
+    /* The voice processor's HRTF (apu.h): on, as the console filters its
+     * 3D voices; off hears them unfiltered. Live. */
+    [XS_AUDIO_HRTF]         = SETTING("audio.hrtf", XS_BOOL, 0, RENV_APU_HRTF, NULL, NULL, 0, 0, 1),
     [XS_AUDIO_FX_LEVEL]     = SETTING("audio.fx_level", XS_FLOAT, 0, RENV_AUDIO_FX_LEVEL, NULL, NULL, 0, 1, 0.25),
     [XS_AUDIO_MIXER]        = SETTING("audio.mixer", XS_BOOL, 0, RENV_AUDIO_MIXER, NULL, NULL, 0, 0, 0),
     [XS_INPUT_DEADZONE]     = SETTING("input.deadzone", XS_INT, 0, RENV_PAD_DEADZONE, NULL, NULL, 0, 32767, 0),
@@ -233,7 +236,7 @@ static xs_setting s_set[XS_COUNT] = {
     [XS_GRAPHICS_TEXUP_PRELOAD] = SETTING("graphics.texture_upscale_preload", XS_BOOL, 0, RENV_GFX_TEXUP_PRELOAD, NULL, NULL, 0, 0, 1),
     /* BO-136: the machine's default (nv2a_filmup_default: best, cheap on
      * Android and ARM Linux; set at load). Live. */
-    [XS_GRAPHICS_FILMUP]    = SETTING("graphics.film_upscale", XS_CHOICE, 0, RENV_GFX_FILMUP, k_filmup, NULL, 0, 0, 2),
+    [XS_GRAPHICS_FILMUP]    = SETTING("graphics.film_upscale", XS_CHOICE, 0, RENV_GFX_FILMUP, k_filmup, NULL, 0, 0, 1),
     [XS_ONLINE_MODE]        = SETTING("online.mode", XS_CHOICE, XS_RESTART, RENV_ONLINE, k_online, NULL, 0, 0, 0),
     [XS_ONLINE_REACTIONS]   = SETTING("online.reactions", XS_BOOL, XS_RESTART, RENV_ONLINE_REACTIONS, NULL, NULL, 0, 0, 1),
     [XS_GRAPHICS_SOFTBODY]  = SETTING("graphics.softbody", XS_BOOL, XS_RESTART, RENV_GFX_SOFTBODY, NULL, NULL, 0, 0, 0),
@@ -424,6 +427,27 @@ void xbox_SettingEnvString(const xs_setting *s, double v, char *out, unsigned n)
     }
 }
 
+
+/* Choice values a setting no longer has, read as their successor: the
+ * upscalers' LGPL filters (FSRCNNX, NNEDI3) went on 2026-12-09, FSR 1 took
+ * their place, so a file or variable that asked for one still upscales. */
+static const struct { const char *key, *was, *now; } k_renamed[] = {
+    { "graphics.texture_upscale", "fsrcnnx", "fsr" },
+    { "graphics.texture_upscale", "nnedi3",  "fsr" },
+    { "graphics.film_upscale",    "cheap",   "fsr" },
+    { "graphics.film_upscale",    "best",    "fsr" },
+};
+
+/* v, or its successor when it is an old value of setting s. */
+static const char *renamed(const xs_setting *s, const char *v)
+{
+    unsigned i;
+    for (i = 0; v && i < sizeof k_renamed / sizeof k_renamed[0]; i++)
+        if (!strcmp(s->key, k_renamed[i].key) && !strcmp(v, k_renamed[i].was))
+            return k_renamed[i].now;
+    return v;
+}
+
 /* A knob's text as a value; 0 when it does not parse. */
 static int parse_env(const xs_setting *s, const char *v, double *out)
 {
@@ -452,6 +476,7 @@ static int parse_env(const xs_setting *s, const char *v, double *out)
         *out = clampd(s, d);
         return 1;
     default:
+        v = renamed(s, v);
         for (i = 0; s->choices[i]; i++)
             if (!strcmp(v, s->env_vals ? s->env_vals[i] : s->choices[i])
                     || !strcmp(v, s->choices[i])) {
@@ -641,6 +666,9 @@ static void apply(xs_id id)
         break;
     case XS_AUDIO_FX_LEVEL:
         mcpx_apu_set_fx_level((float)v);
+        break;
+    case XS_AUDIO_HRTF:
+        mcpx_apu_set_hrtf(v != 0.0);
         break;
     case XS_AUDIO_MIXER:
         apu_bus_enable(v != 0.0);
@@ -977,6 +1005,13 @@ static void load_file(void)
             break;
         default: {
             int ch = t == RCFG_STRING ? recomp_cfg_choice(c, s->key, s->choices, -1) : -1;
+            if (ch < 0 && t == RCFG_STRING) {
+                const char *was = recomp_cfg_string(c, s->key, NULL), *now = renamed(s, was);
+                for (ch = 0; now != was && s->choices[ch] && strcmp(now, s->choices[ch]); ch++)
+                    ;
+                if (now == was || !s->choices[ch])
+                    ch = -1;
+            }
             if (ch >= 0) v = ch; else want = "one of its choices";
             break;
         }

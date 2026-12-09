@@ -17,7 +17,8 @@
  */
 
 #include "nv2a_pgraph_d3d11.h"
-#include "nv2a_state.h"
+#include <stdint.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 

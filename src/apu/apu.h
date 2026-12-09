@@ -1,7 +1,11 @@
 /*
- * MCPX APU Audio Emulation - Public API
+ * The APU as the rest of the toolkit sees it: bring-up and shutdown, the
+ * MMIO entry points the fault handler calls, the settings and overlay hooks,
+ * and the software mixer DirectSound's bridge feeds.
  *
- * Extracted from xemu (LGPL v2+), adapted for standalone use.
+ * AntBox's own file (MIT, see LICENSE), 2026-12-09; it replaced a header
+ * that came with the xemu extraction. The names are kept: the games call
+ * mcpx_apu_init_standalone and read g_apu_state.
  */
 #pragma once
 
@@ -23,18 +27,16 @@ typedef void (*mcpx_apu_emit_fn)(const char *fmt, ...);
  * it only reads. */
 void mcpx_apu_dump_state(MCPXAPUState *d, mcpx_apu_emit_fn emit);
 
-/* Initialize the APU emulation.
- * ram_ptr: pointer to the base of Xbox physical RAM (64MB).
- * Returns the APU state, or NULL on failure. */
+/* Bring the APU up over the guest's RAM (its physical base). NULL if it
+ * could not be set up. */
 MCPXAPUState *mcpx_apu_init_standalone(uint8_t *ram_ptr);
 
-/* Shut down and free the APU state. */
+/* Stop the frame thread and release everything init made. */
 void mcpx_apu_shutdown(MCPXAPUState *d);
 
-/* MMIO read from APU register space (addr is offset from 0xFE800000). */
+/* A guest access to the APU's MMIO window; addr is the offset into it (the
+ * window starts at physical 0xFE800000). */
 uint64_t mcpx_apu_mmio_read(MCPXAPUState *d, uint64_t addr, unsigned int size);
-
-/* MMIO write to APU register space (addr is offset from 0xFE800000). */
 void mcpx_apu_mmio_write(MCPXAPUState *d, uint64_t addr, uint64_t val, unsigned int size);
 /* The frame thread's step after each frame (and the trapped wait): a pending
  * notification or trap (set_irq) becomes the interrupt line. d->lock held. */
@@ -110,6 +112,11 @@ void mcpx_apu_set_lfe_lowpass(int hz);
  * live, any thread. */
 void mcpx_apu_set_custom_level(int mode);
 
+/* The voice processor's HRTF (audio.hrtf, RECOMP_APU_HRTF; on unless set
+ * to 0): the ear filters of 3D voices with an HRTF entry. Live, any thread. */
+void mcpx_apu_set_hrtf(int on);
+int mcpx_apu_hrtf_on(void);
+
 /* The speaker map in use (mcpx_apu_set_speaker_map, or the default). */
 void mcpx_apu_speaker_map_get(int8_t map[32]);
 
@@ -126,38 +133,33 @@ float mcpx_apu_bin_feed_gain(int bin);
 void mcpx_apu_mix_trace_out(const float *acc, int nch, int n);
 int mcpx_apu_mix_trace_on(void);
 
-/* Play a 440Hz test tone through the APU pipeline to verify audio output.
- * Directly programs a voice without going through DirectSound. */
+/* A 440 Hz tone on the output, to check the host device works; it does not
+ * go through the title or DirectSound. */
 void mcpx_apu_play_test_tone(MCPXAPUState *d);
 
-/* ============================================================
- * Software mixer - DirectSound buffer bridge
- *
- * DirectSound buffers register here. The APU frame thread
- * mixes active buffers directly into the waveOut output,
- * bypassing the VP hardware voice pipeline.
- * ============================================================ */
+/* ---- The software mixer ------------------------------------------------
+ * DirectSound's bridge (src/audio) can play a buffer here instead of on a
+ * hardware voice: the frame thread adds every playing slot to the output
+ * after the APU's own mix. Up to APU_MIXER_MAX_VOICES at once. */
 
 #define APU_MIXER_MAX_VOICES 64
 
 typedef struct APUMixerVoice {
-    volatile int     active;       /* 1 = playing, 0 = stopped */
-    volatile int     looping;      /* 1 = loop, 0 = one-shot */
-    const int16_t   *pcm_data;     /* Pointer to 16-bit PCM samples */
-    uint32_t         pcm_bytes;    /* Total buffer size in bytes */
-    uint32_t         num_channels;  /* 1=mono, 2=stereo */
-    uint32_t         sample_rate;   /* e.g. 22050, 44100, 48000 */
+    volatile int     active;        /* playing */
+    volatile int     looping;       /* back to the start at the end */
+    const int16_t   *pcm_data;      /* signed 16-bit samples, interleaved */
+    uint32_t         pcm_bytes;     /* the buffer's length */
+    uint32_t         num_channels;  /* 1 or 2 */
+    uint32_t         sample_rate;   /* the buffer's rate in Hz */
     uint64_t         play_offset; /* Source frame position, 16 fractional bits */
-    float            volume;       /* 0.0 to 1.0 */
+    float            volume;        /* linear, 0..1 */
 } APUMixerVoice;
 
-/* Allocate a mixer voice slot. Returns slot index or -1 if full. */
+/* A free slot, or -1 when all are taken; give it back with _free_voice. */
 int apu_mixer_alloc_voice(void);
-
-/* Free a mixer voice slot. */
 void apu_mixer_free_voice(int slot);
 
-/* Get pointer to a mixer voice for configuration. */
+/* The slot itself, to fill in before _play. */
 APUMixerVoice *apu_mixer_get_voice(int slot);
 
 /* Seek in PCM bytes (rounded down to a whole frame). Returns 0 if invalid. */

@@ -3540,6 +3540,8 @@ static void ui_scale_use(TexEntry *e, const Stage *t, const uint8_t *mem)
             (unsigned long long)s_presents);
 }
 
+#include "nv2a_filmup_shaders.h"   /* the FSR passes: films and textures */
+
 /* ---- graphics.texture_upscale (BO-245, nv2a_texup.h), as Metal ------------
  *
  * The same steps as nv2a_pb_metal.m's section: a slot per texture, the disk
@@ -3560,16 +3562,14 @@ static void ui_scale_use(TexEntry *e, const Stage *t, const uint8_t *mem)
 
 enum { TU_NONE, TU_SEEN, TU_DISK, TU_WAIT, TU_BUSY, TU_UP, TU_NO };
 
-enum { TP_LUMA, TP_RECOMBINE, TP_NNEDI3, TP_FSR0, TP_N = TP_FSR0 + 13 };
-static const char *const k_tp_file[TP_N] = {
-    "luma", "recombine", "nnedi3",
-    "fsrcnnx_00", "fsrcnnx_01", "fsrcnnx_02", "fsrcnnx_03", "fsrcnnx_04", "fsrcnnx_05",
-    "fsrcnnx_06", "fsrcnnx_07", "fsrcnnx_08", "fsrcnnx_09", "fsrcnnx_10", "fsrcnnx_11",
-    "fsrcnnx_12",
-};
-/* Layout A: binding 0 a sampled image, 1 a storage image, 4 the output (luma,
- * recombine). Layout B: 0..2 storage images, 4 the output (FSRCNNX, NNEDI3). */
-static int tp_layout(int p) { return p == TP_LUMA || p == TP_RECOMBINE ? 0 : 1; }
+/* The passes: AMD FSR 1 (EASU 2x on the luma, RCAS), then the colour back,
+ * the film filter's own (nv2a_filmup_shaders.h), compiled in. */
+enum { TP_EASU, TP_RCAS, TP_RECOMBINE, TP_N };
+static const int k_tp_film[TP_N] = { FILM_P_EASU, FILM_P_RCAS, FILM_P_RECOMBINE };
+static const char *const k_tp_name[TP_N] = { "easu", "rcas", "recombine" };
+/* Layout A: binding 0 a sampled image, 1 a storage image, 4 the output (EASU,
+ * recombine). Layout B: 0..2 storage images, 4 the output (RCAS). */
+static int tp_layout(int p) { return p == TP_RCAS ? 1 : 0; }
 
 static VkDescriptorSetLayout s_tu_dsl[2];
 static VkPipelineLayout      s_tu_pl[2];
@@ -3579,53 +3579,24 @@ static int                   s_tu_state;      /* 0 not yet, 1 ready, -1 failed (
 
 struct tu_pc { int32_t origin[2], size[2], wrap[2], mode, pad0; };
 
-static int tu_file(const char *dir, const char *name, char **out)
-{
-    char path[1200];
-    FILE *f;
-    long n;
-    snprintf(path, sizeof path, "%s/%s.comp", dir, name);
-    f = fopen(path, "rb");
-    if (!f)
-        return 0;
-    fseek(f, 0, SEEK_END);
-    n = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    *out = (char *)malloc((size_t)n + 1);
-    if (!*out || fread(*out, 1, (size_t)n, f) != (size_t)n) {
-        fclose(f);
-        free(*out);
-        return 0;
-    }
-    (*out)[n] = 0;
-    fclose(f);
-    return 1;
-}
-
 static void *tu_load_main(void *arg)
 {
-    char *dir = (char *)arg;
     int i, ok = 1;
+    (void)arg;
     for (i = 0; i < TP_N && ok; i++) {
-        char *src = NULL, err[1024] = "";
+        char err[1024] = "";
         const uint32_t *w;
         size_t n;
         int compiled;
         VkShaderModuleCreateInfo mi;
         VkShaderModule mod = VK_NULL_HANDLE;
         VkComputePipelineCreateInfo ci;
-        if (!tu_file(dir, k_tp_file[i], &src)) {
-            fprintf(stderr, "[TEXUP] cannot read %s/%s.comp\n", dir, k_tp_file[i]);
+        if (!nvk_glsl_spirv(NVK_STAGE_COMPUTE, k_film_glsl[k_tp_film[i]], &w, &n, &compiled, err,
+                            sizeof err)) {
+            fprintf(stderr, "[TEXUP] %s: %s\n", k_tp_name[i], err);
             ok = 0;
             break;
         }
-        if (!nvk_glsl_spirv(NVK_STAGE_COMPUTE, src, &w, &n, &compiled, err, sizeof err)) {
-            fprintf(stderr, "[TEXUP] %s: %s\n", k_tp_file[i], err);
-            free(src);
-            ok = 0;
-            break;
-        }
-        free(src);
         memset(&mi, 0, sizeof mi);
         mi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
         mi.codeSize = n * 4;
@@ -3646,9 +3617,8 @@ static void *tu_load_main(void *arg)
             ok = 0;
         vkDestroyShaderModule(s_dev, mod, NULL);
     }
-    fprintf(stderr, "[TEXUP] shaders from %s: %s\n", dir, ok ? "ready" : "failed");
+    fprintf(stderr, "[TEXUP] FSR 1 shaders: %s\n", ok ? "ready" : "failed");
     __atomic_store_n(&s_tu_state, ok ? 1 : -1, __ATOMIC_RELEASE);
-    free(dir);
     return NULL;
 }
 
@@ -3659,7 +3629,7 @@ static int tu_state(void)
 
 /* The layouts and the sampler here (the render thread), the pipelines on a
  * thread of their own. */
-static void tu_pipes_async(const char *dir)
+static void tu_pipes_async(void)
 {
     static int started;
     VkDescriptorSetLayoutBinding b[5];
@@ -3668,7 +3638,6 @@ static void tu_pipes_async(const char *dir)
     VkPushConstantRange pr;
     VkSamplerCreateInfo sc;
     pthread_t th;
-    char *d;
     int l, i;
 
     if (started)
@@ -3714,9 +3683,7 @@ static void tu_pipes_async(const char *dir)
         s_tu_state = -1;
         return;
     }
-    d = strdup(dir);
-    if (!d || pthread_create(&th, NULL, tu_load_main, d) != 0) {
-        free(d);
+    if (pthread_create(&th, NULL, tu_load_main, NULL) != 0) {
         s_tu_state = -1;
         return;
     }
@@ -3743,7 +3710,6 @@ typedef struct {
     struct nvk_buffer rb;             /* level 0 (and 1) for the disk cache, then the title's
                                        * level 0 (the result check) */
     VkDeviceSize      rb_model;       /* the model's bytes at its start */
-    struct nvk_buffer db;             /* RECOMP_DEBUG=texup_dump: the luma and SUBCONV1 */
     uint32_t w, h, levels, scale, wrap;
     int      algo, nstep, cur, started, finished;
     int      src_owned;               /* the entry let go of src: freed with the job */
@@ -3883,8 +3849,6 @@ static void tu_job_free(TuJob *j)
         tu_pool_put_buffer(&j->rb);   /* its copy is done and read (BO-272) */
     else if (j->rb.buf)
         garbage_push(NULL, VK_NULL_HANDLE, &j->rb);
-    if (j->db.buf)
-        garbage_push(NULL, VK_NULL_HANDLE, &j->db);
     if (j->src_owned)
         garbage_push(&j->src, VK_NULL_HANDLE, NULL);
     /* Its sets are in command buffers that may still be out: the pool goes
@@ -3980,66 +3944,25 @@ static TuStep *tu_add(TuJob *j, int pipe, int cls, uint32_t dw, uint32_t dh, uin
     return s;
 }
 
-/* One 2x round: in (sampled view, w x h) to out (a storage view of dst). */
+/* One 2x round: in (sampled view, w x h) to out (a storage view of dst):
+ * EASU's 2x luma, RCAS over it, the colour back. */
 static int tu_round(TuJob *j, VkImageView in, VkImageView out, uint32_t w, uint32_t h)
 {
-    struct nvk_image *y = tu_scratch(j, w, h);
-    VkImageView v[3];
-    if (!y)
+    struct nvk_image *e2 = tu_scratch(j, w * 2, h * 2), *r2 = tu_scratch(j, w * 2, h * 2);
+    VkImageView v[2];
+    if (!e2 || !r2)
         return 0;
     v[0] = in;
-    if (!tu_add(j, TP_LUMA, NV2A_TEXUP_P_LUMA, w, h, w, h, 16, v, 1, y->view, y->img, 0))
+    if (!tu_add(j, TP_EASU, NV2A_TEXUP_P_EASU, w * 2, h * 2, w, h, 16, v, 1, e2->view, e2->img, 0))
         return 0;
-    if (j->algo == NV2A_TEXUP_FSRCNNX) {
-        struct nvk_image *f1 = tu_scratch(j, w, h), *f2 = tu_scratch(j, w, h);
-        struct nvk_image *a1 = tu_scratch(j, w, h), *a2 = tu_scratch(j, w, h);
-        struct nvk_image *b1 = tu_scratch(j, w, h), *b2 = tu_scratch(j, w, h);
-        struct nvk_image *io[13][4];
-        static const int cls[13] = {
-            NV2A_TEXUP_P_FSR_FEATURE, NV2A_TEXUP_P_FSR_FEATURE,
-            NV2A_TEXUP_P_FSR_MODEL, NV2A_TEXUP_P_FSR_MODEL, NV2A_TEXUP_P_FSR_MODEL,
-            NV2A_TEXUP_P_FSR_MODEL, NV2A_TEXUP_P_FSR_MODEL, NV2A_TEXUP_P_FSR_MODEL,
-            NV2A_TEXUP_P_FSR_MODEL, NV2A_TEXUP_P_FSR_MODEL, NV2A_TEXUP_P_FSR_MODEL,
-            NV2A_TEXUP_P_FSR_MODEL, NV2A_TEXUP_P_FSR_SUBCONV,
-        };
-        int i, k;
-        if (!f1 || !f2 || !a1 || !a2 || !b1 || !b2)
-            return 0;
-        {
-            struct nvk_image *t[13][4] = {
-                { y, NULL, NULL, f1 }, { y, NULL, NULL, f2 },
-                { f1, f2, NULL, a1 }, { f1, f2, NULL, a2 },
-                { a1, a2, NULL, b1 }, { a1, a2, NULL, b2 },
-                { b1, b2, NULL, a1 }, { b1, b2, NULL, a2 },
-                { a1, a2, NULL, b1 }, { a1, a2, NULL, b2 },
-                { b1, b2, f1, a1 }, { b1, b2, f2, a2 },
-                { a1, a2, NULL, b1 },
-            };
-            memcpy(io, t, sizeof io);
-        }
-        for (i = 0; i < 13; i++) {
-            for (k = 0; k < 3 && io[i][k]; k++)
-                v[k] = io[i][k]->view;
-            if (!tu_add(j, TP_FSR0 + i, cls[i], w, h, w, h, 16, v, k, io[i][3]->view,
-                        io[i][3]->img, 0))
-                return 0;
-        }
-        v[0] = in;
-        v[1] = b1->view;
-        return tu_add(j, TP_RECOMBINE, NV2A_TEXUP_P_RECOMBINE, w * 2, h * 2, w, h, 16, v, 2, out,
-                      j->dst.img, 0) != NULL;
-    } else {
-        struct nvk_image *y2 = tu_scratch(j, w * 2, h * 2);
-        if (!y2)
-            return 0;
-        v[0] = y->view;
-        if (!tu_add(j, TP_NNEDI3, NV2A_TEXUP_P_NNEDI3, w, h, w, h, 16, v, 1, y2->view, y2->img, 0))
-            return 0;
-        v[0] = in;
-        v[1] = y2->view;
-        return tu_add(j, TP_RECOMBINE, NV2A_TEXUP_P_RECOMBINE, w * 2, h * 2, w, h, 16, v, 2, out,
-                      j->dst.img, 1) != NULL;
-    }
+    v[0] = e2->view;
+    if (!tu_add(j, TP_RCAS, NV2A_TEXUP_P_RCAS, w * 2, h * 2, w * 2, h * 2, 16, v, 1, r2->view,
+                r2->img, 0))
+        return 0;
+    v[0] = in;
+    v[1] = r2->view;
+    return tu_add(j, TP_RECOMBINE, NV2A_TEXUP_P_RECOMBINE, w * 2, h * 2, w, h, 16, v, 2, out,
+                  j->dst.img, 0) != NULL;
 }
 
 static TuJob *tu_job_new(const struct nvk_image *src, uint32_t w, uint32_t h, uint32_t levels,
@@ -4090,15 +4013,6 @@ static TuJob *tu_job_new(const struct nvk_image *src, uint32_t w, uint32_t h, ui
                                VK_MEMORY_PROPERTY_HOST_CACHED_BIT))
         goto fail;
     j->rb_idle = 1;                   /* nothing recorded into it yet */
-    {
-        static int dumped;
-        const char *dd = recomp_env(RENV_TEXUP_DUMP);
-        if (dd && *dd && algo == NV2A_TEXUP_FSRCNNX && dumped < 3
-                && nvk_buffer_new(&j->db, (VkDeviceSize)w * h * 16u, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
-                                  | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0))
-            dumped++;
-    }
     if (scale == 2) {
         if (!tu_round(j, src->view, j->lv[0], w, h))
             goto fail;
@@ -4264,26 +4178,12 @@ static double tu_job_encode(TuJob *j, VkCommandBuffer cb, double budget, double 
         bc[n].imageExtent.height = j->h;
         n++;
         vkCmdCopyImageToBuffer(cb, j->dst.img, VK_IMAGE_LAYOUT_GENERAL, j->rb.buf, n, bc);
-        if (j->db.buf && j->nscratch > 5) {
-            /* RECOMP_DEBUG=texup_dump: the first round's luma and SUBCONV1
-             * (FSRCNNX's last hook), RGBA16F, w x h each. */
-            VkBufferImageCopy dc;
-            memset(&dc, 0, sizeof dc);
-            dc.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-            dc.imageSubresource.layerCount = 1;
-            dc.imageExtent.width = j->w;
-            dc.imageExtent.height = j->h;
-            dc.imageExtent.depth = 1;
-            vkCmdCopyImageToBuffer(cb, j->scratch[0].img, VK_IMAGE_LAYOUT_GENERAL, j->db.buf, 1, &dc);
-            dc.bufferOffset = (VkDeviceSize)j->w * j->h * 8u;
-            vkCmdCopyImageToBuffer(cb, j->scratch[5].img, VK_IMAGE_LAYOUT_GENERAL, j->db.buf, 1, &dc);
-        }
         nvk_image_to(cb, &j->dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         j->finished = 1;
         j->rb_idle = 0;               /* the copy above writes it; idle again once read */
         /* BO-272: its scratch for the next job (recorded after this one on
          * the same queue, behind the barrier its chunks begin with). */
-        if (!j->db.buf) {
+        {
             int i;
             for (i = 0; i < j->nscratch; i++)
                 tu_pool_put_image(&j->scratch[i]);
@@ -4423,36 +4323,12 @@ static void texup_init(void)
 
 static void texup_init_once(void)
 {
-    char sh[1024], dir[900], sub[1000], ver[64] = "";
-    char c0[1024] = "", c1[1024] = "", c2[1024] = "";
-    const char *cand[4];
-    const char *exe = recomp_exe_dir(), *xd = getenv("XDG_DATA_HOME"), *home = getenv("HOME");
-    FILE *f;
+    char dir[900], sub[1000];
     s_tu_inited = 1;
     nv2a_texup_gov_init(&s_gov);
     tq_init();
-    if (xd && *xd)
-        snprintf(c0, sizeof c0, "%s/%s/shaders/upscale", xd, nv2a_pcache_app());
-    else if (home && *home)
-        snprintf(c0, sizeof c0, "%s/.local/share/%s/shaders/upscale", home, nv2a_pcache_app());
-    if (exe && *exe) {
-        snprintf(c1, sizeof c1, "%s/shaders/upscale", exe);
-        snprintf(c2, sizeof c2, "%s/../share/takedawn/shaders/upscale", exe);
-    }
-    cand[0] = c0; cand[1] = c1; cand[2] = c2; cand[3] = NULL;
-    if (!nv2a_texup_shader_dir(cand, sh, sizeof sh)) {
-        fprintf(stderr, "[TEXUP] no shader files found: texture upscale stays off\n");
-        s_tu_state = -1;
-        return;
-    }
-    snprintf(sub, sizeof sub, "%s/VERSION", sh);
-    if ((f = fopen(sub, "rb")) != NULL) {
-        if (!fgets(ver, sizeof ver, f))
-            ver[0] = 0;
-        fclose(f);
-    }
-    nv2a_texup_set_shaders(sh, strtoull(ver, NULL, 16));
-    tu_pipes_async(sh);
+    nv2a_texup_set_shaders(NV2A_FILMUP_SHADERS_VERSION);
+    tu_pipes_async();
     if (nvk_cache_dir(dir, sizeof dir)) {
         snprintf(sub, sizeof sub, "%s/texup", dir);
         nv2a_texup_store_dir(sub);
@@ -4804,27 +4680,6 @@ static void tu_save(TuSlot *s)
     if (!tu_check(s))
         return;
     t0 = tu_log() ? now_ns() : 0;
-    if (j->db.map) {
-        /* RECOMP_DEBUG=texup_dump: half floats out as floats. */
-        const char *dd = recomp_env(RENV_TEXUP_DUMP);
-        const uint16_t *hp = (const uint16_t *)j->db.map;
-        int part;
-        for (part = 0; part < 2 && dd; part++) {
-            char path[1200];
-            FILE *f;
-            size_t i, n = (size_t)j->w * j->h * 4u;
-            snprintf(path, sizeof path, "%s/%016llx_%ux%u_w%u_%s.f32", dd,
-                     (unsigned long long)s->k.hash, j->w, j->h, j->wrap, part ? "model" : "luma");
-            if ((f = fopen(path, "wb")) == NULL)
-                continue;
-            for (i = 0; i < n; i++) {
-                float v = hdr_h2f(hp[part * n + i]);
-                fwrite(&v, 4, 1, f);
-            }
-            fclose(f);
-            fprintf(stderr, "[TEXUP] dump %s\n", path);
-        }
-    }
     nv2a_texup_save_rgba(&s->k, (const uint32_t *)j->rb.map, bytes);
     if (t0)
         s_tu_ns_save += now_ns() - t0;
@@ -5491,17 +5346,15 @@ static void pack_flip(void)
  * A film frame is filtered at its upload, on the upload command buffer
  * (s_up, submitted ahead of the frame's): the uploaded image is copied into
  * the film's own input image (so every descriptor set is made once), then
- * the deblock, FSRCNNX (Best, BO-245's pipelines) or FSR 1 (Cheap) and the
- * recombine write one image of a ring of three, which tex_bind returns in
+ * the deblock, FSR 1 (EASU 2x + RCAS) and the recombine write one image of a ring of three, which tex_bind returns in
  * place of the entry's own (the entry keeps its image; the ring is the
  * film's). Barriers: transfer/compute -> compute before, compute -> fragment
  * after (the ring image's layout change). Off: film_frame is never called. */
-#include "nv2a_filmup_shaders.h"
 
 #define FILM_MAX  2
 #define FILM_RING 3
 #define FQ_N      8                /* timestamp pairs */
-enum { FV_D1, FV_D2, FV_Y, FV_F1, FV_F2, FV_A1, FV_A2, FV_B1, FV_B2, FV_E2, FV_R2, FV_N };
+enum { FV_D1, FV_D2, FV_E2, FV_R2, FV_N };
 
 static VkDescriptorSetLayout s_fv_dsl[2];
 static VkPipelineLayout      s_fv_pl[2];
@@ -5518,9 +5371,8 @@ typedef struct {
     uint32_t         w, h;
     struct nvk_image in, s[FV_N], out[FILM_RING];
     VkDescriptorPool pool;
-    VkDescriptorSet  db[2], cheap[2], cheap_rc[FILM_RING], best_luma, best_fsr[13],
-                     best_rc[FILM_RING];
-    int              have_cheap, have_best, next, failed;
+    VkDescriptorSet  db[2], fsr[2], fsr_rc[FILM_RING];
+    int              have_fsr, next, failed;
 } VkFilm;
 static VkFilm s_vfilm[FILM_MAX];
 
@@ -5742,60 +5594,24 @@ static int fv_film_make(VkFilm *f, uint32_t w, uint32_t h)
     return 1;
 }
 
-static int fv_cheap_sets(VkFilm *f)
+static int fv_fsr_sets(VkFilm *f)
 {
     VkImageView v[3];
     int i;
-    if (f->have_cheap)
+    if (f->have_fsr)
         return 1;
     v[0] = f->s[FV_D2].view; v[1] = f->s[FV_D1].view;
-    f->cheap[0] = fv_set(f, s_fv_dsl[0], 1, v, 2, f->s[FV_E2].view);
+    f->fsr[0] = fv_set(f, s_fv_dsl[0], 1, v, 2, f->s[FV_E2].view);
     v[0] = f->s[FV_E2].view;
-    f->cheap[1] = fv_set(f, s_fv_dsl[1], 0, v, 1, f->s[FV_R2].view);
-    if (!f->cheap[0] || !f->cheap[1])
+    f->fsr[1] = fv_set(f, s_fv_dsl[1], 0, v, 1, f->s[FV_R2].view);
+    if (!f->fsr[0] || !f->fsr[1])
         return 0;
     for (i = 0; i < FILM_RING; i++) {
         v[0] = f->s[FV_D2].view; v[1] = f->s[FV_R2].view;
-        if (!(f->cheap_rc[i] = fv_set(f, s_fv_dsl[0], 1, v, 2, f->out[i].view)))
+        if (!(f->fsr_rc[i] = fv_set(f, s_fv_dsl[0], 1, v, 2, f->out[i].view)))
             return 0;
     }
-    f->have_cheap = 1;
-    return 1;
-}
-
-static const int k_fv_fsr_io[13][4] = {
-    { FV_Y, -1, -1, FV_F1 }, { FV_Y, -1, -1, FV_F2 },
-    { FV_F1, FV_F2, -1, FV_A1 }, { FV_F1, FV_F2, -1, FV_A2 },
-    { FV_A1, FV_A2, -1, FV_B1 }, { FV_A1, FV_A2, -1, FV_B2 },
-    { FV_B1, FV_B2, -1, FV_A1 }, { FV_B1, FV_B2, -1, FV_A2 },
-    { FV_A1, FV_A2, -1, FV_B1 }, { FV_A1, FV_A2, -1, FV_B2 },
-    { FV_B1, FV_B2, FV_F1, FV_A1 }, { FV_B1, FV_B2, FV_F2, FV_A2 },
-    { FV_A1, FV_A2, -1, FV_B1 },
-};
-
-/* Best's sets, with the texture upscaler's layouts (its pipelines). */
-static int fv_best_sets(VkFilm *f)
-{
-    VkImageView v[3];
-    int i, k;
-    if (f->have_best)
-        return 1;
-    v[0] = f->s[FV_D2].view; v[1] = f->s[FV_D1].view;
-    f->best_luma = fv_set(f, s_tu_dsl[0], 1, v, 2, f->s[FV_Y].view);
-    if (!f->best_luma)
-        return 0;
-    for (i = 0; i < 13; i++) {
-        for (k = 0; k < 3 && k_fv_fsr_io[i][k] >= 0; k++)
-            v[k] = f->s[k_fv_fsr_io[i][k]].view;
-        if (!(f->best_fsr[i] = fv_set(f, s_tu_dsl[1], 0, v, k, f->s[k_fv_fsr_io[i][3]].view)))
-            return 0;
-    }
-    for (i = 0; i < FILM_RING; i++) {
-        v[0] = f->s[FV_D2].view; v[1] = f->s[FV_B1].view;
-        if (!(f->best_rc[i] = fv_set(f, s_tu_dsl[0], 1, v, 2, f->out[i].view)))
-            return 0;
-    }
-    f->have_best = 1;
+    f->have_fsr = 1;
     return 1;
 }
 
@@ -5857,7 +5673,7 @@ static void fv_poll(void)
  * Sets e->film and e->film_view (the ring image tex_bind returns). */
 static void film_frame(TexEntry *e, const Stage *t, uint64_t flip)
 {
-    int mode = nv2a_filmup_mode(), best, q = -1;
+    int mode = nv2a_filmup_mode(), q = -1;
     VkCommandBuffer cb;
     VkImageCopy ic;
     VkFilm *f;
@@ -5868,12 +5684,7 @@ static void film_frame(TexEntry *e, const Stage *t, uint64_t flip)
             || !nv2a_filmup_changed(flip, &e->film_flip, &e->film_n))
         return;
     fv_init();
-    if (mode == NV2A_FILMUP_BEST)
-        texup_init();   /* the FSRCNNX shader files (BO-245's) */
-    if (fv_state() != 1 || !e->im.img || !(f = fv_film_of(w, h)))
-        return;
-    best = mode == NV2A_FILMUP_BEST && tu_state() == 1 && fv_best_sets(f);
-    if (!best && !fv_cheap_sets(f))
+    if (fv_state() != 1 || !e->im.img || !(f = fv_film_of(w, h)) || !fv_fsr_sets(f))
         return;
     ensure_up();
     cb = s_up;
@@ -5900,25 +5711,15 @@ static void film_frame(TexEntry *e, const Stage *t, uint64_t flip)
     tu_mem_barrier(cb);
     fv_dispatch(cb, s_fv_pipe[FILM_P_DEBLOCK], s_fv_pl[0], f->db[0], w, h, w, h, 0);
     fv_dispatch(cb, s_fv_pipe[FILM_P_DEBLOCK], s_fv_pl[0], f->db[1], w, h, w, h, 1);
-    if (best) {
-        int i;
-        fv_dispatch(cb, s_tu_pipe[TP_LUMA], s_tu_pl[0], f->best_luma, w, h, w, h, 0);
-        for (i = 0; i < 13; i++)
-            fv_dispatch(cb, s_tu_pipe[TP_FSR0 + i], s_tu_pl[1], f->best_fsr[i], w, h, w, h, 0);
-        fv_dispatch(cb, s_tu_pipe[TP_RECOMBINE], s_tu_pl[0], f->best_rc[f->next], w * 2, h * 2,
-                    w, h, 0);
-    } else {
-        fv_dispatch(cb, s_fv_pipe[FILM_P_EASU], s_fv_pl[0], f->cheap[0], w * 2, h * 2, w, h, 0);
-        fv_dispatch(cb, s_fv_pipe[FILM_P_RCAS], s_fv_pl[1], f->cheap[1], w * 2, h * 2, w * 2,
-                    h * 2, 0);
-        fv_dispatch(cb, s_fv_pipe[FILM_P_RECOMBINE], s_fv_pl[0], f->cheap_rc[f->next], w * 2,
-                    h * 2, w, h, 0);
-    }
+    fv_dispatch(cb, s_fv_pipe[FILM_P_EASU], s_fv_pl[0], f->fsr[0], w * 2, h * 2, w, h, 0);
+    fv_dispatch(cb, s_fv_pipe[FILM_P_RCAS], s_fv_pl[1], f->fsr[1], w * 2, h * 2, w * 2, h * 2, 0);
+    fv_dispatch(cb, s_fv_pipe[FILM_P_RECOMBINE], s_fv_pl[0], f->fsr_rc[f->next], w * 2, h * 2,
+                w, h, 0);
     nvk_image_to(cb, &f->out[f->next], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     if (q >= 0) {
         vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s_fq, (uint32_t)q * 2 + 1);
         s_fq_flip[q] = s_presents ? s_presents : 1;
-        s_fq_mode[q] = best ? NV2A_FILMUP_BEST : NV2A_FILMUP_CHEAP;
+        s_fq_mode[q] = NV2A_FILMUP_FSR;
     }
     e->film_view = f->out[f->next].view;
     e->film = (uint8_t)mode;

@@ -11,7 +11,7 @@ project(xboxrecomp VERSION 0.9.0 LANGUAGES C)
 #   xbox_dsound    - DirectSound → software mixer compatibility
 #   xbox_input     - Xbox gamepad → XInput compatibility
 #   xbox_apu       - MCPX APU audio emulation (extracted from xemu)
-#   xbox_nv2a      - NV2A GPU emulation (extracted from xemu)
+#   xbox_nv2a      - frozen D3D11 push-buffer path (unused by the runtime)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -240,6 +240,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # A test that links only the runtime (pb_tex_cache, nv2a_backend_smoke,
     # nv2a_pb_walk) had libxbox_d3d8.a last, after the kernel's final copy.
     target_link_libraries(xbox_d3d8 PUBLIC xbox_kernel)
+    # And the APU calls back into the kernel (the interrupt line, the guest
+    # registers it runs the ISR with, the MCPX window): without this edge a
+    # test that links only the runtime (apu_bus, apu_dump, apu_irq,
+    # apu_mixdown, apu_monitor) had libxbox_apu.a after the kernel's last copy.
+    target_link_libraries(xbox_apu PUBLIC xbox_kernel)
     set_property(TARGET xbox_kernel xbox_video xbox_apu xbox_d3d8
                  PROPERTY LINK_INTERFACE_MULTIPLICITY 3)
     if(XBOXRECOMP_HAVE_OVERLAY)

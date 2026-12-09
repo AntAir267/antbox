@@ -42,6 +42,9 @@ struct McpxApuDebug g_dbg, g_dbg_cache;
 int g_dbg_voice_monitor = -1;
 uint64_t g_dbg_muted_voices[4];
 uint8_t *g_apu_ram_ptr;
+/* The HRTF switch (apu_core.c in the program): the test turns it. */
+static int s_test_hrtf = 1;
+int mcpx_apu_hrtf_on(void) { return s_test_hrtf; }
 /* And from the profiler (src/kernel/kernel_prof.c): off. */
 int xbox_prof_state_ = 0;
 long long xbox_ProfNowUs(void) { return 0; }
@@ -646,6 +649,68 @@ static void hw_3d_voice_routes(void)
     }
 }
 
+/* V14 through a whole frame: a mono 3D voice with an HRTF entry goes
+ * through the filter, each ear getting the entry's taps. With tap 0 alone
+ * and no interaural delay, an ear is exactly tap x the voice, so routes 0-1
+ * (left) and 2-3 (right) are the HRTF-off output times the ear's tap, and
+ * routes 4-7 (the voice) do not change. HRTF off: the ears are the voice. */
+static void hrtf_3d_setup(MCPXAPUState *d, uint16_t v3, float tap_l, float tap_r)
+{
+    setup_pcm_voice(d, 64, true);
+    memcpy(s_ram + VOICE_BASE + v3 * NV_PAVS_SIZE, s_ram + VOICE_BASE + TV * NV_PAVS_SIZE, NV_PAVS_SIZE);
+    d->regs[NV_PAPU_TVL2D] = 0xFFFF;
+    d->regs[NV_PAPU_TVL3D] = v3;
+    set_voice_reg(v3, NV_PAVS_VOICE_CFG_FMT,
+                  ((uint32_t)NV_PAVS_VOICE_CFG_FMT_CONTAINER_SIZE_B16 << 30) |
+                  ((uint32_t)NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_S16 << 28) |
+                  NV_PAVS_VOICE_CFG_FMT_LOOP | 6u | (7u << 5));
+    set_voice_reg(v3, NV_PAVS_VOICE_CFG_VBIN, (4u << 21) | (5u << 26));
+    set_voice_reg(v3, NV_PAVS_VOICE_CFG_HRTF_TARGET, 3);      /* entry 3 */
+    for (int k = 0; k < 4; k++)
+        d->vp.hrtf_submix[k] = (uint8_t)(10 + k);
+    memset(&d->vp.hrtf.entries[3], 0, sizeof(d->vp.hrtf.entries[3]));
+    d->vp.hrtf.entries[3].hrir[0][0] = tap_l;
+    d->vp.hrtf.entries[3].hrir[1][0] = tap_r;
+    d->vp.hrtf.entries[3].itd = 0.0f;
+}
+
+static void hw_3d_voice_hrtf(void)
+{
+    static MCPXAPUState d;
+    static float off[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME], on[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME];
+    const float tap_l = 1.0f / 16.0f, tap_r = 31.0f / 32.0f;   /* V14 minifloats 0x40, 0x7F */
+    unsigned voices0, frames0, voices1, frames1;
+
+    s_test_hrtf = 0;
+    hrtf_3d_setup(&d, 5, tap_l, tap_r);
+    run_frame(&d, off);
+    mcpx_apu_vp_hrtf_stats(&voices0, &frames0);
+
+    s_test_hrtf = 1;
+    hrtf_3d_setup(&d, 5, tap_l, tap_r);
+    run_frame(&d, on);
+    mcpx_apu_vp_hrtf_stats(&voices1, &frames1);
+
+    CHECK(off[10][16] != 0.0f && off[12][16] != 0.0f, "HRTF off: the ears are silent");
+    CHECK(off[10][16] == off[4][16], "HRTF off: the left ear is not the voice");
+    CHECK(frames1 == frames0 + 1, "the HRTF did not run (%u voice-frames, was %u)", frames1, frames0);
+    CHECK(voices1 >= 1, "no voice counted as filtered");
+    for (unsigned i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+        for (int b = 10; b < 14; b++) {
+            float want = off[b][i] * (b < 12 ? tap_l : tap_r);
+            if (fabsf(on[b][i] - want) > 1e-6f) {
+                CHECK(0, "bin %d sample %u through the HRTF is %f, expected %f", b, i, on[b][i], want);
+                return;
+            }
+        }
+        for (int b = 4; b < 8; b++)
+            if (on[b][i] != off[b][i]) {
+                CHECK(0, "route bin %d changed with the HRTF on (%f, %f)", b, on[b][i], off[b][i]);
+                return;
+            }
+    }
+}
+
 /* V15: a multipass voice reads its bin rounded to 24 bits and scaled by its
  * format headroom. */
 static void hw_multipass_read(void)
@@ -846,6 +911,7 @@ int main(void)
     hw_front_end_methods();
     hw_gain_ramp();
     hw_3d_voice_routes();
+    hw_3d_voice_hrtf();
     hw_multipass_read();
     fe_methods_wait_while_trapped();
     fedec_only_by_trap();
@@ -860,7 +926,7 @@ int main(void)
     puts("PASS: ADPCM blocks up to the hardware limit decode, wider ones are "
          "refused; the frame waits (bounded) for a locked voice; EBO's sample "
          "plays; a one-shot's last frame is mixed; the hardware's resampler, "
-         "attenuation curve, envelopes, HRIR taps, gain ramps, 3D routes and "
+         "attenuation curve, envelopes, HRIR taps, gain ramps, 3D routes, the HRTF on a 3D voice and "
          "multipass read; LFO methods stored; methods wait while the front end is trapped and "
          "PIO_FREE counts them; only a trap writes FEDECMETH/PARAM; a "
          "self-linked idle voice is cut out; a link past the table ends the "

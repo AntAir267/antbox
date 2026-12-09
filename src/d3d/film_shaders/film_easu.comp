@@ -1,9 +1,10 @@
-// AMD FidelityFX Super Resolution 1.0.2, EASU, on the luma of a film frame,
-// 2x (BO-136, graphics.film_upscale Cheap). The filter is AMD's (MIT,
+// AMD FidelityFX Super Resolution 1.0.2, EASU, on the luma of a film frame
+// or a texture, 2x (BO-136 graphics.film_upscale, BO-245
+// graphics.texture_upscale). The filter is AMD's (MIT,
 // Copyright (c) 2021 Advanced Micro Devices, Inc.), as agyild's mpv port
 // runs it on one plane (MIT); written here as a compute pass: the 12 taps
 // are texel fetches of the frame (source, binding 0) turned into BT.709
-// luma, the edge rule clamps. Output: the 2x luma (x), destination.
+// luma, the edge rule is the image's (common.glsl). Output: the 2x luma (x), destination.
 #include "common.glsl"
 layout(set = 0, binding = 0) uniform sampler2D source;
 layout(set = 0, binding = 4, rgba16f) writeonly uniform image2D destination;
@@ -55,7 +56,7 @@ void FsrEasuSet(inout vec2 dir, inout float len, float w,
 
 void main()
 {
-    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy) + pc.origin;
     if (any(greaterThanEqual(q, pc.size * 2)))
         return;
     //    b c

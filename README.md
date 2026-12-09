@@ -100,5 +100,8 @@ AntBox is built on [sp00nznet/xboxrecomp](https://github.com/sp00nznet/xboxrecom
 [Takedawn](https://github.com/xenophobentx/takedawn). [CONTRIBUTORS.md](CONTRIBUTORS.md)
 records who did what upstream.
 
-The toolkit is [MIT licensed](LICENSE). Some parts carry other licenses, such as LGPL code
-from xemu: see [NOTICE](NOTICE) and [LICENSES](LICENSES).
+The toolkit is [MIT licensed](LICENSE). A few third-party parts carry their own licences (the
+BSD-3-Clause ADPCM decoder, the XbSymbolDatabase data under the ODbL, AMD's MIT FSR 1 in the
+upscalers): see [NOTICE](NOTICE) and [LICENSES](LICENSES). Nothing is under the LGPL: the code
+once taken from xemu has been rewritten in AntBox's own code, and the LGPL upscaler shaders were
+replaced by FSR 1.

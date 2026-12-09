@@ -4,7 +4,7 @@ set(CMAKE_C_STANDARD 11)
 # nv2a_filmup - the films upscaled on the GPU (src/kernel/nv2a_filmup.c,
 # graphics.film_upscale, BO-136): the setting, the film rule, the cost
 # window, no GPU. On macOS also film_gpu_check: the Metal film filters
-# (Cheap and Best) on a synthetic blocky frame: sizes, alpha, the deblock
+# (deblock + FSR 1) on a synthetic blocky frame: sizes, alpha, the deblock
 # against the block steps, and their GPU time.
 # Standalone: cmake -S tests/nv2a_filmup -B build && ctest --test-dir build.
 set(XR_SRC ${CMAKE_CURRENT_LIST_DIR}/../../src)
@@ -26,8 +26,6 @@ if(APPLE)
         ${XR_SRC}/platform/recomp_env.c)
     target_include_directories(film_gpu_check PRIVATE
         ${XR_SRC}/kernel ${XR_SRC}/platform ${XR_SRC} ${XR_SRC}/d3d)
-    target_compile_definitions(film_gpu_check PRIVATE
-        "TEXUP_SHADERS=\"${CMAKE_CURRENT_LIST_DIR}/../../third_party/upscale_shaders\"")
     target_link_libraries(film_gpu_check PRIVATE "-framework Metal" "-framework Foundation"
         Threads::Threads)
     add_test(NAME nv2a_filmup_gpu COMMAND film_gpu_check)

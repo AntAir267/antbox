@@ -1,7 +1,8 @@
-// A film frame's 2x colour from its 2x luma (BO-136, Cheap; own code, MIT):
+// A film frame's or texture's 2x colour from its 2x luma (BO-136, BO-245;
+// own code, MIT):
 // the bilinear 2x of the (deblocked) frame, moved by the filter's luma minus
-// its own (BT.709), as the texture upscaler's recombine does; alpha the
-// frame's, nearest. source: the frame (binding 0), luma2x (binding 1) the
+// its own (BT.709), as the texture upscaler's recombine did; alpha the
+// image's, nearest. source: the frame (binding 0), luma2x (binding 1) the
 // 2x luma; size: the frame's.
 #include "common.glsl"
 layout(set = 0, binding = 0) uniform sampler2D source;
@@ -12,7 +13,7 @@ vec4 src(ivec2 p) { return texelFetch(source, edge(p, pc.size), 0); }
 
 void main()
 {
-    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy) + pc.origin;
     if (any(greaterThanEqual(q, pc.size * 2)))
         return;
     float ym = imageLoad(luma2x, q).x;

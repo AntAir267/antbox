@@ -1,8 +1,10 @@
 /* nv2a_filmup (BO-136): the setting, the film rule, the cost window. */
 #include "nv2a_filmup.h"
+#include "recomp_env.h"
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static int s_fail, s_n;
 #define CHECK(c) do { s_n++; if (!(c)) { s_fail++; fprintf(stderr, "FAIL %s:%d: %s\n", \
@@ -18,9 +20,25 @@ int main(void)
     /* The default and the environment. */
     nv2a_filmup_reset_for_test();
     CHECK(nv2a_filmup_mode() == nv2a_filmup_default());
-    CHECK(nv2a_filmup_default() == NV2A_FILMUP_BEST || nv2a_filmup_default() == NV2A_FILMUP_CHEAP);
-    nv2a_filmup_set_mode(NV2A_FILMUP_CHEAP);
-    CHECK(nv2a_filmup_mode() == NV2A_FILMUP_CHEAP);
+    CHECK(nv2a_filmup_default() == NV2A_FILMUP_OFF);   /* AntBox: off unless asked for */
+    nv2a_filmup_set_mode(NV2A_FILMUP_FSR);
+    CHECK(nv2a_filmup_mode() == NV2A_FILMUP_FSR);
+    CHECK(!strcmp(nv2a_filmup_mode_name(NV2A_FILMUP_FSR), "fsr"));
+    /* The environment, and the two names from before 2026-12-09. */
+    {
+        static const char *const on[] = { "fsr", "cheap", "best", "1", "2" };
+        unsigned k;
+        for (k = 0; k < sizeof on / sizeof on[0]; k++) {
+            recomp_env_set(RENV_GFX_FILMUP, on[k]);
+            nv2a_filmup_reset_for_test();
+            CHECK(nv2a_filmup_mode() == NV2A_FILMUP_FSR);
+        }
+        recomp_env_set(RENV_GFX_FILMUP, "off");
+        nv2a_filmup_reset_for_test();
+        CHECK(nv2a_filmup_mode() == NV2A_FILMUP_OFF);
+        recomp_env_set(RENV_GFX_FILMUP, NULL);
+        nv2a_filmup_reset_for_test();
+    }
     nv2a_filmup_set_mode(7);
     CHECK(nv2a_filmup_mode() == NV2A_FILMUP_OFF);
 
@@ -44,12 +62,12 @@ int main(void)
     CHECK(st.frames == 0 && st.gpu_ms == 0);
     for (i = 0; i < 400; i++) {
         if (!(i & 1))
-            nv2a_filmup_frame_done(NV2A_FILMUP_BEST, i == 100 ? 2.0 : 1.0);
+            nv2a_filmup_frame_done(NV2A_FILMUP_FSR, i == 100 ? 2.0 : 1.0);
         nv2a_filmup_flip((uint64_t)i, 16.667);
     }
     nv2a_filmup_stats(&st);
     CHECK(st.frames == 200);
-    CHECK(st.mode == NV2A_FILMUP_BEST);
+    CHECK(st.mode == NV2A_FILMUP_FSR);
     CHECK(st.gpu_ms > 0.99 && st.gpu_ms < 1.02);
     CHECK(st.gpu_max_ms > 1.99 && st.gpu_max_ms < 2.01);
     CHECK(st.frame_ms > 16.6 && st.frame_ms < 16.7);

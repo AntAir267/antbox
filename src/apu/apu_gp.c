@@ -414,12 +414,16 @@ void apu_gp_drive_run(int32_t *st, int32_t *x, int n)
     st[18] = band;
 }
 
+/* A mixbin sample as the GP's signed 24-bit word: limited to the word's
+ * range, otherwise rounded to nearest with exact halves going up (towards
+ * +infinity), as the MCPX does [xemu PR #3105, raddad772: measured on a
+ * console; not re-measured here]. Before 2026-12-09 halves went to even. */
 static inline int32_t f_to_s24(float v)
 {
     double s = (double)v * 8388608.0;
     if (s >= 8388607.0) return 0x7FFFFF;
     if (s <= -8388608.0) return -0x800000;
-    return (int32_t)lrint(s);
+    return (int32_t)floor(s + 0.5);
 }
 
 void apu_gp_frame(const apu_gp_mem *m, float bins[APU_GP_BINS][APU_GP_FRAME],

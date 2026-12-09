@@ -106,7 +106,7 @@ typedef enum {
     XS_DISPLAY_FRAME_PACING, /* auto / low_latency / smooth: the present queue (fb_present_vulkan.c, BO-110) */
     XS_GAME_RACE_CLOCK,      /* an opt-in guest patch: a race keeps real time on a slow host from its start, off as shipped */
     XS_AUDIO_CUSTOM_AT_START, /* BO-230: with a music folder, start on the custom soundtrack last chosen, on as shipped */
-    XS_GRAPHICS_TEXUP,       /* BO-245: the world's textures upscaled on the GPU: off / fsrcnnx / nnedi3 (nv2a_texup.h) */
+    XS_GRAPHICS_TEXUP,       /* BO-245: the world's textures upscaled on the GPU: off / fsr (nv2a_texup.h) */
     XS_GRAPHICS_TEXUP_SCALE, /* and its factor: 2x / 4x */
     XS_GRAPHICS_TEXUP_ROADS, /* and the road surfaces too (off: the title's road skip list) */
     XS_DISPLAY_CRASHNAV_MAP, /* BO-222: with the widescreen HUD, a title's map screen full width or 4:3 */
@@ -117,6 +117,7 @@ typedef enum {
     XS_ONLINE_REACTIONS,     /* BO-352: show the quick reactions other players send, on by default; read at the start */
     XS_GAME_LANGUAGE,        /* the dashboard language the kernel reports (XC_LANGUAGE); a row only where the title has more than one */
     XS_GRAPHICS_SOFTBODY,    /* a title's soft-body vehicle damage (drawn only), off as shipped; read at start */
+    XS_AUDIO_HRTF,           /* the voice processor's HRTF on 3D voices, on as the console does (apu.h); live */
 #if defined(__ANDROID__)
     XS_INPUT_VIBRATION,      /* pad motors or the device's vibrator (android_vibration.c) */
     XS_INPUT_TOUCH,          /* the on-screen controls: auto / always / off (touch_pad.h) */

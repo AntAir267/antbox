@@ -196,10 +196,12 @@ the file, or just say so on the issue.
 
 This project is licensed under the **MIT License**. By submitting a contribution, you agree that your work will be released under the same license.
 
-The exception is the xemu-derived code under `src/apu/` and
-`src/nv2a/nv2a_regs.h`, which is LGPL-2.1-or-later and stays that way — see
-[NOTICE](NOTICE). If you patch those files, your change is LGPL too, and the
-existing copyright headers must stay intact.
+The code once taken from xemu (LGPL) has been rewritten in this project's own
+code, and the LGPL upscaler shaders were replaced by AMD's FSR 1 (MIT), so
+there is no LGPL source left to patch. Third-party pieces with their
+own licences are listed in [NOTICE](NOTICE). Code from xemu, or any other
+copyleft project, may be read for how the hardware behaves but must not be
+copied in.
 
 ### Where your code comes from
 

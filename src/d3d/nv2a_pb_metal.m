@@ -2320,41 +2320,14 @@ static void texup_init(void)
         texup_init_once();
 }
 
-/* Once, when the setting is first on: the shader files (compiled on a
- * thread of their own), the disk cache's directory. */
+/* Once, when the setting is first on: the FSR passes (compiled in; built
+ * on a thread of their own), the disk cache's directory. */
 static void texup_init_once(void)
 {
-    char sh[1024], dir[900], sub[1000], ver[64] = "";
-    const char *cand[5];
-    char c0[1024] = "", c1[1024] = "", c2[1024] = "";
-    const char *home = getenv("HOME");
-    const char *exe = recomp_exe_dir();
-    FILE *f;
+    char dir[900], sub[1000];
     s_tu_inited = 1;
     nv2a_texup_gov_init(&s_gov);
-    if (home)
-        snprintf(c0, sizeof c0, "%s/Library/Application Support/%s/shaders/upscale", home,
-                 nv2a_pcache_app());
-    @autoreleasepool {
-        NSString *res = [[NSBundle mainBundle] resourcePath];
-        if (res)
-            snprintf(c1, sizeof c1, "%s/shaders/upscale", [res UTF8String]);
-    }
-    if (exe && *exe)
-        snprintf(c2, sizeof c2, "%s/shaders/upscale", exe);
-    cand[0] = c0; cand[1] = c1; cand[2] = c2; cand[3] = NULL;
-    if (!nv2a_texup_shader_dir(cand, sh, sizeof sh)) {
-        fprintf(stderr, "[TEXUP] no shader files found: texture upscale stays off\n");
-        return;
-    }
-    snprintf(sub, sizeof sub, "%s/VERSION", sh);
-    if ((f = fopen(sub, "rb")) != NULL) {
-        if (!fgets(ver, sizeof ver, f))
-            ver[0] = 0;
-        fclose(f);
-    }
-    nv2a_texup_set_shaders(sh, strtoull(ver, NULL, 16));
-    tum_load_async(s_dev, sh, recomp_env(RENV_TEXUP_FP32) != NULL);
+    tum_load_async(s_dev, recomp_env(RENV_TEXUP_FP32) != NULL);   /* and the key's version */
     if (nv2a_pcache_dir(nv2a_host_opts()->shader_cache, nv2a_pcache_app(), dir, sizeof dir)) {
         snprintf(sub, sizeof sub, "%s/texup", dir);
         nv2a_texup_store_dir(sub);
@@ -3248,8 +3221,6 @@ static TumFilm *film_of(uint32_t w, uint32_t h)
     return NULL;
 }
 
-static void texup_init(void);
-
 static void film_frame(TexEntry *e, const Stage *t, uint64_t flip)
 {
     int mode = nv2a_filmup_mode(), ran = 0, sample = -1;
@@ -3261,8 +3232,6 @@ static void film_frame(TexEntry *e, const Stage *t, uint64_t flip)
             || !nv2a_filmup_changed(flip, &e->film_flip, &e->film_n))
         return;
     tum_film_load_async(s_dev);
-    if (mode == NV2A_FILMUP_BEST)
-        texup_init();   /* the FSRCNNX shader files (BO-245's) */
     if (tum_film_state() != 1 || !(f = film_of(t->width, t->height)))
         return;
     cb = [s_queue commandBuffer];

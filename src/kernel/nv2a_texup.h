@@ -5,19 +5,21 @@
  * PPSSPP's way: a texture the title draws its 3D world with is shown as it
  * is at first sight; once it has stayed the same for two flips it becomes a
  * job. The job looks in a disk cache first; on a miss a GPU backend runs a
- * compute upscaler over it (FSRCNNX x2 8-0-4-1 or NNEDI3, LGPL-3.0 shader
- * files loaded at runtime, third_party/upscale_shaders) in small chunks of
- * rows, as many a frame as a frame-time governor allows, and swaps the
+ * compute upscaler over it (AMD FidelityFX FSR 1, EASU 2x + RCAS, MIT,
+ * compiled in: the film filter's passes, src/d3d/film_shaders) in small
+ * chunks of rows, as many a frame as a frame-time governor allows, and swaps the
  * result in when it is complete. Nothing waits: a frame never waits on a
  * chunk, a file or a fence, and a texture that does not get its turn stays
  * the title's.
  *
- * The result: level 0 is the model's output (4x: levels 0 and 1, the two
+ * The result: level 0 is the filter's output (4x: levels 0 and 1, the two
  * 2x steps), the title's own levels follow unchanged, and the sampler's LOD
- * clamps move down by the levels added. Colour: the model runs on the
+ * clamps move down by the levels added. Colour: the filter runs on the
  * BT.709 luma of the gamma-coded RGB; the bilinear 2x colour is moved by the
- * model's luma minus its own. Alpha: the title's, nearest, never the model's
- * (alpha kill, cut-outs and shine masks stay what they are).
+ * filter's luma minus its own. Alpha: the title's, nearest, never filtered
+ * (alpha kill, cut-outs and shine masks stay what they are). Until
+ * 2026-12-09 the filter was FSRCNNX or NNEDI3 (LGPL-3.0 shader files); the
+ * old setting values select FSR.
  *
  * This file is the shared, OS-free part: the settings, the rule, the keys,
  * the governor's arithmetic, the memory cap and the disk store (a worker
@@ -39,12 +41,11 @@ extern "C" {
 /* ── the settings ─────────────────────────────────────────────────────── */
 
 enum nv2a_texup_algo {
-    NV2A_TEXUP_OFF     = 0,
-    NV2A_TEXUP_FSRCNNX = 1,
-    NV2A_TEXUP_NNEDI3  = 2,
+    NV2A_TEXUP_OFF = 0,
+    NV2A_TEXUP_FSR = 1,
     NV2A_TEXUP_ALGOS
 };
-const char *nv2a_texup_algo_name(int algo);   /* "off", "fsrcnnx", "nnedi3" */
+const char *nv2a_texup_algo_name(int algo);   /* "off", "fsr" */
 
 /* graphics.texture_upscale; any thread. */
 void nv2a_texup_set_algo(int algo);
@@ -161,16 +162,11 @@ struct nv2a_texup_key {
 uint64_t nv2a_texup_key_id(const struct nv2a_texup_key *k);
 void     nv2a_texup_key_name(const struct nv2a_texup_key *k, char *out, size_t n);
 
-/* The shaders: the directory they were loaded from and the 64-bit version
- * of what is there (VERSION). set_ by the backend that loaded them. */
-void        nv2a_texup_set_shaders(const char *dir, uint64_t version);
+/* The shaders' 64-bit version (a hash of the compiled-in text,
+ * NV2A_FILMUP_SHADERS_VERSION in src/d3d/nv2a_filmup_shaders.h), part of
+ * every key. set_ by the backend that built them. */
+void        nv2a_texup_set_shaders(uint64_t version);
 uint64_t    nv2a_texup_shader_version(void);
-/* The directory to load the shader files from: RECOMP_DEBUG=texup_shaders,
- * else the user's override folder when it has a VERSION file, else the
- * first of `candidates` (NULL-terminated; the backend's bundle and
- * executable folders) with one, else the source tree's (a build from
- * source). 0: none found. */
-int nv2a_texup_shader_dir(const char *const *candidates, char *out, size_t n);
 
 /* ── the governor ─────────────────────────────────────────────────────── */
 
@@ -250,11 +246,8 @@ int nv2a_texup_swap_fits(size_t bytes, size_t left, size_t full);
  * Apple M5; RECOMP_DEBUG=texup_cost=<scale> multiplies them). pass: the
  * backend's pass index (nv2a_texup_pass). */
 enum nv2a_texup_pass {
-    NV2A_TEXUP_P_LUMA = 0,
-    NV2A_TEXUP_P_FSR_FEATURE,    /* FSRCNNX hooks 0, 1 (5x5 on the luma) */
-    NV2A_TEXUP_P_FSR_MODEL,      /* hooks 2..11 (3x3 on two images) */
-    NV2A_TEXUP_P_FSR_SUBCONV,    /* hook 12 */
-    NV2A_TEXUP_P_NNEDI3,         /* per input texel */
+    NV2A_TEXUP_P_EASU = 0,       /* per output texel: 12 taps of the luma */
+    NV2A_TEXUP_P_RCAS,           /* per output texel: 5 taps */
     NV2A_TEXUP_P_RECOMBINE,      /* per output texel */
     NV2A_TEXUP_PASSES
 };
@@ -267,9 +260,9 @@ void   nv2a_texup_set_pass_cost(int pass, double ms_per_64k);
  * title's level 0 (w x h, RGBA8 bytes, as the backend blitted it into the
  * result's lower levels), on every fourth texel each way: the alpha must be
  * the title's under it (the shaders copy it, nearest), and the mean luma
- * within 0.15 of the title's (the model only sharpens). 1: keep it; 0: a
+ * within 0.15 of the title's (the filter only sharpens). 1: keep it; 0: a
  * broken result (a GPU fault or a lost submit leaves zeros, a NaN in the
- * model black), shown as the title's texture and not saved. */
+ * filter black), shown as the title's texture and not saved. */
 int nv2a_texup_result_ok(const uint8_t *res, const uint8_t *title, uint32_t w, uint32_t h,
                          unsigned scale);
 
