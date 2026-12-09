@@ -323,6 +323,18 @@ def _is_word_operand(op):
     return op.type == "mem" and op.mem_size == 2
 
 
+_SEGMENT_REGS = frozenset(("cs", "ds", "es", "fs", "gs", "ss"))
+
+
+def _is_word_segment(insn, op):
+    """A segment register push/pop with an operand-size prefix: 2 bytes.
+
+    Without the prefix it moves esp by 4 in 32-bit code (see _lift_push).
+    """
+    return (op.type == "reg" and op.reg in _SEGMENT_REGS
+            and getattr(insn, "bytes_hex", "").lower().startswith("66"))
+
+
 def _fmt_operand_write(op, value_expr):
     """Format writing to any operand type. Returns a C statement."""
     if op.type == "reg":
@@ -361,6 +373,35 @@ COND_MAP = {
     "jecxz": (None,      None,      "ecx is zero"),
     "jcxz":  (None,      None,      "cx is zero"),
 }
+
+# The EFLAGS bits a condition code reads. The translator's --join-flags uses
+# them to know which bits each edge into a join has to write to g_eflags.
+# Table from apexJCL/xboxrecomp 6a09f50 (MIT), lifter.py _CC_BITS.
+FLAG_CF, FLAG_PF, FLAG_ZF, FLAG_SF, FLAG_OF = 0x1, 0x4, 0x40, 0x80, 0x800
+FLAG_ALL = FLAG_CF | FLAG_PF | FLAG_ZF | FLAG_SF | FLAG_OF
+_CC_BITS = {
+    "b": FLAG_CF, "nae": FLAG_CF, "c": FLAG_CF,
+    "ae": FLAG_CF, "nb": FLAG_CF, "nc": FLAG_CF,
+    "e": FLAG_ZF, "z": FLAG_ZF, "ne": FLAG_ZF, "nz": FLAG_ZF,
+    "be": FLAG_CF | FLAG_ZF, "na": FLAG_CF | FLAG_ZF,
+    "a": FLAG_CF | FLAG_ZF, "nbe": FLAG_CF | FLAG_ZF,
+    "s": FLAG_SF, "ns": FLAG_SF, "o": FLAG_OF, "no": FLAG_OF,
+    "p": FLAG_PF, "pe": FLAG_PF, "np": FLAG_PF, "po": FLAG_PF,
+    "u": FLAG_PF, "nu": FLAG_PF,
+    "l": FLAG_SF | FLAG_OF, "nge": FLAG_SF | FLAG_OF,
+    "ge": FLAG_SF | FLAG_OF, "nl": FLAG_SF | FLAG_OF,
+    "le": FLAG_ZF | FLAG_SF | FLAG_OF, "ng": FLAG_ZF | FLAG_SF | FLAG_OF,
+    "g": FLAG_ZF | FLAG_SF | FLAG_OF, "nle": FLAG_ZF | FLAG_SF | FLAG_OF,
+}
+
+
+def cond_bits(mnemonic):
+    """The EFLAGS bits a jcc, setcc, cmovcc or fcmovcc reads; 0 for others."""
+    for prefix in ("fcmov", "cmov", "set", "j"):
+        if mnemonic.startswith(prefix):
+            return _CC_BITS.get(mnemonic[len(prefix):], 0)
+    return 0
+
 
 # Instructions that set arithmetic flags (primary set, fully handled)
 FLAG_SETTERS = frozenset({
@@ -1356,6 +1397,55 @@ _SEH_PROLOG_MAX_SIZE = 128
 _SEH_EPILOG_MAX_SIZE = 64
 
 
+# A guard bigger than this is not a switch bound worth trusting; the reader
+# falls back to its own cap.
+_SWITCH_GUARD_MAX = 4096
+
+
+def switch_guard_counts(instructions):
+    """Entry count proven by the bounds check in front of each indexed jmp.
+
+    MSVC guards a dense switch with
+
+        cmp  reg, imm
+        ja   default            ; unsigned: reg is 0..imm below here
+        jmp  [reg*4 + table]
+
+    so the table has exactly imm+1 entries (imm with jae). Without this the
+    readers took entries until one stopped looking like an arm, up to 256,
+    and a table followed by more in-function addresses (the next switch's
+    table, a pointer array) gained arms that are not part of it. Only the
+    straight-line shape counts: the compare, the branch and the jmp back to
+    back, on the jmp's own index register, so nothing between can change it.
+    Returns {jmp address: entry count}; a jmp without that guard is absent
+    and keeps the old cap.
+    """
+    counts = {}
+    for i in range(2, len(instructions)):
+        jmp = instructions[i]
+        if (jmp.mnemonic != "jmp" or jmp.jump_target is not None
+                or not jmp.operands or jmp.operands[0].type != "mem"):
+            continue
+        op = jmp.operands[0]
+        if (not op.mem_index or op.mem_base or op.mem_scale != 4
+                or op.mem_seg):
+            continue
+        jcc, cmp = instructions[i - 1], instructions[i - 2]
+        if (jcc.end_address != jmp.address
+                or cmp.end_address != jcc.address
+                or jcc.mnemonic not in ("ja", "jae", "jnbe", "jnb")
+                or cmp.mnemonic != "cmp" or len(cmp.operands) != 2
+                or cmp.operands[0].type != "reg"
+                or cmp.operands[0].reg != op.mem_index
+                or cmp.operands[1].type != "imm"):
+            continue
+        bound = cmp.operands[1].imm & 0xFFFFFFFF
+        count = bound + 1 if jcc.mnemonic in ("ja", "jnbe") else bound
+        if 0 < count <= _SWITCH_GUARD_MAX:
+            counts[jmp.address] = count
+    return counts
+
+
 def _as_addr_set(value):
     """None / one address / an iterable of them -> a set of addresses."""
     if value is None:
@@ -1595,6 +1685,9 @@ class Lifter:
         self.SETJMP_FN = setjmp_fn
         self.LONGJMP_FN = longjmp_fn
         self.jump_table_targets = {}
+        # jmp address -> table entry count proven by its bounds check, set
+        # per function by the translator (switch_guard_counts).
+        self.switch_guards = {}
         # call-site VA -> targets the title was measured reaching from it
         # (tools/recomp/output/icall_sites.json). A site whose whole recorded
         # set is small and translated is guarded with direct calls; the
@@ -2390,14 +2483,21 @@ class Lifter:
         if len(ops) < 1:
             return self._unimplemented(insn, insn.mnemonic, " (push: no operand)")
         val = _fmt_operand_read(ops[0])
-        if _is_word_operand(ops[0]):
+        if _is_word_operand(ops[0]) or _is_word_segment(insn, ops[0]):
             # A 66-prefixed push moves esp by 2, not 4.
             return [f"esp -= 2; MEM16(esp) = (uint16_t)({val});"]
+        # A segment register push in 32-bit code takes a full dword (Intel
+        # SDM, PUSH: the stack pointer moves by the operand size, 4, whatever
+        # the source's width), so `push es` ... `pop es` pairs and the frame
+        # offsets between them stay balanced. The selector itself is 0 here:
+        # the guest's flat segments are not modelled (_fmt_reg).
         return [f"PUSH32(esp, {val});"]
 
     def _lift_pop(self, insn, ops):
         if len(ops) < 1:
             return self._unimplemented(insn, insn.mnemonic, " (pop: no operand)")
+        if _is_word_segment(insn, ops[0]):
+            return [f"esp += 2; /* pop {ops[0].reg} - 16-bit segment register */"]
         if _is_word_operand(ops[0]):
             # `pop cx` used to emit POP32(esp, cx), which names no C variable.
             # esp moves first: x86 computes a pop's memory destination after
@@ -3120,11 +3220,12 @@ class Lifter:
             targets.append(val)
         return targets
 
-    def _analyze_switch_table(self, ops):
+    def _analyze_switch_table(self, ops, insn_address=None):
         """Detect if an indirect jmp operand is an intra-function switch table.
         Pattern: jmp [reg*scale + table_base] or jmp [reg + table_base]
         Returns (targets: list[int]) if ALL table entries are within the current
-        function, else empty list."""
+        function, else empty list. insn_address, when given, looks up the
+        jmp's bounds check (switch_guards) to size the table exactly."""
         if not ops or ops[0].type != "mem":
             return []
         op = ops[0]
@@ -3133,8 +3234,10 @@ class Lifter:
             return []
         table_va = op.mem_disp
         targets = self.jump_table_targets.get(table_va)
+        guard = self.switch_guards.get(insn_address)
         if targets is None:
-            targets = self._read_jump_table(table_va)
+            targets = self._read_jump_table(
+                table_va, max_entries=guard or 256)
         # Truncate at the first entry outside the function rather than
         # demanding that every entry be inside it.
         #
@@ -3159,11 +3262,15 @@ class Lifter:
         # as an indirect tail jump, its one live arm was unreachable.
         if len(inside) >= 2 or (
                 len(inside) == 1 and len(targets) == 1 and
-                self._table_word(table_va + 4) == 0):
+                (guard == 1 or self._table_word(table_va + 4) == 0)):
             return inside
         if table_va in self.jump_table_targets:
             # A census entry is authoritative (see _authoritative_jump_tables);
             # never rediscover arms it rejected.
+            return []
+        if guard:
+            # The unsigned bounds check proves the index is 0..count-1, so
+            # the arms start at the displacement; none sit beside it.
             return []
         # The displacement is not always where the table starts. MSVC's CRT
         # memcpy/memmove dispatch their lead and trail bytes with
@@ -3254,7 +3361,7 @@ class Lifter:
             return [f"goto loc_{insn.jump_target:08X};"]
         elif len(ops) >= 1:
             # Detect intra-function switch tables (computed gotos)
-            switch_targets = self._analyze_switch_table(ops)
+            switch_targets = self._analyze_switch_table(ops, insn.address)
             if switch_targets:
                 target_expr = _fmt_operand_read(ops[0])
                 unique_targets = sorted(set(switch_targets))
@@ -4346,8 +4453,10 @@ class Lifter:
         # div and sqrt, and the transcendentals always deliver 64 bits. The
         # 80-bit intermediates are not reproduced -- fp_stack is double -- which
         # is the same approximation every other op here makes.
-        # Every libm call goes through recomp_sin and friends (recomp_types.h),
-        # the host's libm unless a project defines RECOMP_PORTABLE_MATH.
+        # Every libm call goes through recomp_sin and friends (recomp_types.h):
+        # musl's, the same bits on every host, when RECOMP_PORTABLE_MATH is
+        # defined (the runtime's CMake does, XBOXRECOMP_PORTABLE_MATH), else
+        # the host's libm.
         if m == "fsin":
             return ["recomp_x87_fsin(&fp_top(), &g_fp_cc); /* fsin */"]
         if m == "fcos":
@@ -4383,11 +4492,11 @@ class Lifter:
             # is the difference between fmod and remainder.
             # C2 has to be written, not just described: the CRT's fmod and its
             # trig fallback loop `fprem; fnstsw ax; sahf; jp` until C2 clears,
-            # and an out-of-range fsin before it leaves C2 set. The quotient
-            # bits in C0/C3/C1 are not modelled.
-            fn = "fmod" if m == "fprem" else "remainder"
-            return [f"fp_top() = {fn}(fp_top(), fp_st1());"
-                    f" g_fp_cc &= (uint16_t)~0x0400u; /* {m} */"]
+            # and an out-of-range fsin before it leaves C2 set. The quotient's
+            # low bits go to C0/C3/C1 (recomp_x87_fprem): octant reductions
+            # read them (Gun Metal, maxscipio's XboxXBERecomp 0039247, MIT).
+            ieee = 0 if m == "fprem" else 1
+            return [f"recomp_x87_fprem(&fp_top(), fp_st1(), {ieee}, &g_fp_cc); /* {m} */"]
         if m == "fscale":
             return [f"fp_top() = ldexp(fp_top(), (int)fp_st1()); /* fscale */"]
         if m == "frndint":
@@ -4579,7 +4688,11 @@ def _is_rep_compare(insn):
                                    "scasb", "scasw", "scasd"))
 
 
-def publish_flags(state, note="flags across call boundary"):
+_READS_CF = re.compile(r"\b_cf\b")
+
+
+def publish_flags(state, note="flags across call boundary", want=FLAG_ALL,
+                  has_cf=True):
     """Write the tracked setter's CF/PF/ZF/SF/OF into g_eflags (upstream
     fdebc22b).
 
@@ -4590,6 +4703,10 @@ def publish_flags(state, note="flags across call boundary"):
     returns in reach the caller's jcc, and an entry that reads its caller's
     flags finds them. A state already in g_eflags (after popfd, or after a
     call) has nothing to write. pushfd builds its word with recomp_pushfd.
+
+    An edge into a --join-flags join writes only `want`, the bits the join
+    and the blocks after it read. has_cf False drops a bit whose rule reads
+    _cf, for a function that does not declare it.
     """
     if not state or state[0] == "popfd":
         return []
@@ -4597,8 +4714,10 @@ def publish_flags(state, note="flags across call boundary"):
     bits = []
     for condition, bit in (("jb", 1), ("jp", 4), ("je", 0x40),
                            ("js", 0x80), ("jo", 0x800)):
+        if not want & bit:
+            continue
         value = _make_condition(condition, *state)
-        if value:
+        if value and (has_cf or not _READS_CF.search(value[0])):
             mask |= bit
             bits.append(f"(({value[0]}) ? 0x{bit:X}u : 0u)")
     if not bits:
@@ -4633,12 +4752,42 @@ def lift_basic_block(lifter, bb, flag_state=None):
         last_flag_setter = None
         last_flag_ops = []
 
+    # What the block reads of the state it came in with, before anything of
+    # its own replaces that state (identity, not equality: a setter that
+    # happens to equal the incoming state is still a new state). The
+    # translator's --join-flags uses it to know which bits each edge into a
+    # join must write (adapted from apexJCL/xboxrecomp 6a09f50, MIT).
+    # incoming_reads: bits a condition needs exactly (jcc, setcc, cmovcc,
+    # fcmovcc, loope/loopne). incoming_soft: bits written as well as the
+    # edges can (pushfd, lahf, a publishing boundary, a rep compare's ZF in),
+    # which read a stale value before too. incoming_fallbacks: the readers the
+    # incoming state could not answer, which compiled against `_flags`.
+    in_setter, in_ops = last_flag_setter, last_flag_ops
+    live = True
+    lifter.incoming_reads = 0
+    lifter.incoming_soft = 0
+    lifter.incoming_fallbacks = []
+
+    def read_incoming(bits, mnemonic=None, answered=True, soft=False):
+        if not live:
+            return
+        if soft:
+            lifter.incoming_soft |= bits
+            return
+        lifter.incoming_reads |= bits
+        if not answered:
+            lifter.incoming_fallbacks.append(mnemonic)
+
     while i < len(insns):
         curr = insns[i]
+        if live and (last_flag_setter is not in_setter
+                     or last_flag_ops is not in_ops):
+            live = False
 
         # A call, ret or jump whose far side reads the flags publishes them
         # first (upstream fdebc22b).
         if curr.address in lifter.flag_publish_sites:
+            read_incoming(FLAG_ALL, soft=True)
             stmts.extend(publish_flags(
                 (last_flag_setter, last_flag_ops) if last_flag_setter else None))
 
@@ -4688,6 +4837,8 @@ def lift_basic_block(lifter, bb, flag_state=None):
                     last_flag_setter, last_flag_ops)
                 if probe:
                     zf_expr = probe[0]
+            if curr.mnemonic != "loop":
+                read_incoming(FLAG_ZF)
             stmts.extend(lifter._lift_loop(curr, zf_expr))
             i += 1
             continue
@@ -4700,6 +4851,8 @@ def lift_basic_block(lifter, bb, flag_state=None):
         # camera, every matrix and the stunt-distance readout went NaN.
         # The flags come from the tracked setter, through the same
         # conditions the jcc forms use. AF is not modelled and reads 0.
+        if curr.mnemonic == "lahf":
+            read_incoming(FLAG_CF | FLAG_PF | FLAG_ZF | FLAG_SF, soft=True)
         if curr.mnemonic == "lahf" and last_flag_setter:
             bits = []
             for jcc, bit in (("js", 0x80), ("je", 0x40), ("jp", 0x04),
@@ -4721,6 +4874,8 @@ def lift_basic_block(lifter, bb, flag_state=None):
         # naming those flags, so the gap is visible at run time and in the
         # translator's tally. After stc/clc/cmc only CF is known. After popfd,
         # g_eflags already holds every flag.
+        if curr.mnemonic == "pushfd":
+            read_incoming(FLAG_ALL, soft=True)
         if (curr.mnemonic == "pushfd" and last_flag_setter
                 and last_flag_setter != "popfd"):
             known, bits, missing = 0x010, [], []
@@ -4746,6 +4901,10 @@ def lift_basic_block(lifter, bb, flag_state=None):
             continue
 
         # Check if this instruction uses flags (jcc, setcc, cmovcc)
+        if curr.is_cond_jump:
+            read_incoming(cond_bits(curr.mnemonic), curr.mnemonic,
+                          bool(last_flag_setter and _make_condition(
+                              curr.mnemonic, last_flag_setter, last_flag_ops)))
         if curr.is_cond_jump and last_flag_setter:
             result = _make_condition(
                 curr.mnemonic, last_flag_setter, last_flag_ops)
@@ -4763,6 +4922,13 @@ def lift_basic_block(lifter, bb, flag_state=None):
         if (curr.mnemonic in ("sete", "setne", "setb", "setae", "setbe",
                               "seta", "setl", "setge", "setle", "setg",
                               "sets", "setns", "setp", "setnp", "setpe", "setpo")
+                and len(curr.operands) >= 1):
+            read_incoming(cond_bits(curr.mnemonic), curr.mnemonic,
+                          bool(last_flag_setter and _make_setcc_value(
+                              curr.mnemonic, last_flag_setter, last_flag_ops)))
+        if (curr.mnemonic in ("sete", "setne", "setb", "setae", "setbe",
+                              "seta", "setl", "setge", "setle", "setg",
+                              "sets", "setns", "setp", "setnp", "setpe", "setpo")
                 and last_flag_setter and len(curr.operands) >= 1):
             cond = _make_setcc_value(
                 curr.mnemonic, last_flag_setter, last_flag_ops)
@@ -4774,6 +4940,13 @@ def lift_basic_block(lifter, bb, flag_state=None):
                 i += 1
                 continue
 
+        if (curr.mnemonic in ("cmove", "cmovne", "cmovb", "cmovae",
+                              "cmovbe", "cmova", "cmovl", "cmovge",
+                              "cmovle", "cmovg", "cmovs", "cmovns", "cmovp", "cmovnp", "cmovpe", "cmovpo")
+                and len(curr.operands) >= 2):
+            read_incoming(cond_bits(curr.mnemonic), curr.mnemonic,
+                          bool(last_flag_setter and _make_cmovcc_cond(
+                              curr.mnemonic, last_flag_setter, last_flag_ops)))
         if (curr.mnemonic in ("cmove", "cmovne", "cmovb", "cmovae",
                               "cmovbe", "cmova", "cmovl", "cmovge",
                               "cmovle", "cmovg", "cmovs", "cmovns", "cmovp", "cmovnp", "cmovpe", "cmovpo")
@@ -4796,6 +4969,12 @@ def lift_basic_block(lifter, bb, flag_state=None):
         _FCMOV_JCC = {"fcmovb": "jb", "fcmove": "je", "fcmovbe": "jbe",
                       "fcmovu": "jp", "fcmovnb": "jae", "fcmovne": "jne",
                       "fcmovnbe": "ja", "fcmovnu": "jnp"}
+        if (curr.mnemonic in _FCMOV_JCC and curr.operands
+                and curr.operands[-1].type == "reg"):
+            read_incoming(cond_bits(curr.mnemonic), curr.mnemonic,
+                          bool(last_flag_setter and _make_condition(
+                              _FCMOV_JCC[curr.mnemonic],
+                              last_flag_setter, last_flag_ops)))
         if (curr.mnemonic in _FCMOV_JCC and last_flag_setter
                 and curr.operands and curr.operands[-1].type == "reg"):
             result = _make_condition(_FCMOV_JCC[curr.mnemonic],
@@ -4834,6 +5013,8 @@ def lift_basic_block(lifter, bb, flag_state=None):
             # is `xor eax, eax; repe cmpsb; je` with the count = the shorter
             # length, so comparing against an empty string took the wrong
             # arm. Load the incoming ZF first, when a tracked setter has one.
+            if _is_rep_compare(curr):
+                read_incoming(FLAG_ZF, soft=True)
             if _is_rep_compare(curr) and last_flag_setter:
                 zf = _make_condition("je", last_flag_setter, last_flag_ops)
                 if zf:

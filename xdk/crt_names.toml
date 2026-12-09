@@ -1,0 +1,46 @@
+# The C runtime's functions among the names the XDK tables sign (LIBC / LIBCMT, linked into every title's
+# .text). Read by tools/xdk/crt.py: the matcher reports these under the title's C runtime library (LIBCMT or
+# LIBC from its library list) instead of XAPILIB, so tools/func_id seeds them as crt; and
+# `python -m tools.xdk.crt` lists, per build, which of them its tables sign and which they lack.
+#
+# Taken from the tables' own names (2026-12-07): every .text name that is lower case, crt_*, _CI*, or one of
+# the CRT's own capitalised helpers (the float-conversion mantissa helpers CopyMan..ZeroTail, SEH_prolog/
+# epilog, NLG_*, FF_MSGBANNER, NMSG_WRITE, CIpow_default); minus XNet's sockets (accept..socket), lstrcpynA/W
+# and mainXapiStartup, which are XAPI's. [guess: the split is by name; HexDigitToChar and UnicodeToUTF8 are
+# left as XAPI's.] A name here is only a name: whether a build's table signs it, and whether that table was
+# checked on a title of its build, is in the tables and xdk/SOURCES.toml.
+#
+# Per-build CRT signatures go in the build's own tables, in the same format as everything else there (sec =
+# ".text"); a separate file per build is listed in SOURCES.toml after the primary, as extra tables are.
+
+names = [
+    "CIpow_default", "CopyMan", "FF_MSGBANNER", "IncMan", "IsZeroMan", "NLG_Notify", "NLG_Return2", "NMSG_WRITE",
+    "RoundMan", "SEH_epilog", "SEH_prolog", "ShrMan", "ZeroTail", "_CIacos", "_CIasin", "abnormal_termination",
+    "acos", "add_12", "addl", "alldiv", "allmul", "alloc_osfhnd", "allshr", "amsg_exit", "ascii_stricmp",
+    "ascii_strnicmp", "asctime", "asin", "atan_default", "atexit", "atof", "aulldiv", "aulldvrm", "aullrem",
+    "aullshr", "callnewh", "calloc", "ceil", "cfltcvt", "cfltcvt_init", "cftoe", "cftof", "cftog",
+    "checkTOS_withFB", "check_overflow_exit", "check_range_exit", "chkstk", "chsize_lk", "cinit", "cintrindisp1",
+    "cintrindisp2", "close", "close_lk", "clrfp", "commit", "control87", "controlfp", "convertTOStoQNaN", "cos",
+    "cropzeros", "crtInitCritSecAndSpinCount", "crt_acos", "crt_asin", "crt_atan", "crt_cos", "crt_log",
+    "crt_log10", "crt_pow", "crt_sin", "crt_sqrt", "crt_tan", "ctime", "ctime64", "ctrandisp1", "ctrandisp2",
+    "ctrlfp", "d_inttype", "decomp", "dosmaperr", "dtold", "errcode", "except1", "except_handler3", "fFATN2",
+    "fFEXP", "fFLN", "fabs", "fassign", "fast_exit", "fclose", "fclose_lk", "fcloseall", "ffexpm1", "fflush",
+    "fflush_lk", "fgets", "filbuf", "fload", "fload_withFB", "floor", "flsbuf", "flswbuf", "fltin2", "fltout2",
+    "flush", "fopen", "forcdecpt", "fpclass", "fptostr", "fputs", "fread_lk", "free", "free_osfhnd", "freebuf",
+    "freeptd", "frnd", "from_strstr_to_strchr", "fseek", "fseek_lk", "fsopen", "ftbuf", "ftell", "ftell_lk",
+    "ftol2", "fwrite_lk", "get_osfhandle", "getbuf", "getptd", "getstream", "global_unwind2", "gmtime",
+    "handle_exc", "handle_qnan1", "heap_alloc", "initmbctable", "initstdio", "input", "ioinit", "isatty",
+    "isctype", "isdigit", "isindst", "isspace", "ld12cvt", "ld12mul", "load_CW", "local_unwind2", "localtime",
+    "lock", "lock_fhandle", "log10_default", "longjmp", "lseek_lk", "lseeki64_lk", "mainCRTStartup", "math_exit",
+    "mbstowcs", "mbtowc", "memset", "msize", "mtinit", "mtinitlocknum", "mtinitlocks", "mtold12",
+    "mtxthreadnotification", "multtenpow12", "nan2", "nh_malloc", "onexit", "onexitinit", "openfile", "output",
+    "positive", "pow_default", "powhlp", "printf", "putwc_lk", "qsort", "raise_exc", "read_lk", "realloc",
+    "rt_probe_read4", "rtindfnpop", "rtinfnpop", "rtinfnpopse", "rtinit", "rtpiby2", "seh_longjmp_unwind",
+    "set_errno", "set_exp", "set_osfhnd", "set_statfp", "setdefaultprecision", "setjmp3", "setmbcp",
+    "setmode_lk", "shl_12", "shr_12", "sin", "snprintf", "snwprintf", "sopen", "sprintf", "sptype", "sqrt",
+    "sscanf", "startOneArgErrorHandling", "startTwoArgErrorHandling", "statfp", "stbuf", "strcat", "strcmp",
+    "strcpy", "strgtold12", "stricmp", "strlen", "strlwr", "strncat", "strncmp", "strncpy", "strnicmp",
+    "strrchr", "strstr", "strtok", "tan", "time", "tolower", "tosnan1", "trandisp1", "trandisp2", "twoToTOS",
+    "tzset", "umatherr", "ungetc_lk", "unlock_fhandle", "vsprintf", "wcscmp", "wcslen", "wcsncpy", "wcsstr",
+    "wcstombs", "wctime", "wctime64", "wctomb", "wfopen", "wfsopen", "woutput", "wprintf", "write_lk", "wsopen"
+]

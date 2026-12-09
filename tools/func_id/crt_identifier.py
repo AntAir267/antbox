@@ -37,6 +37,11 @@ def identify_crt_functions(xbe_data, functions, verbose=False):
         func_addr = int(func["start"], 16)
         func_size = func.get("size", 0)
 
+        # The C runtime links into .text; a match in another section (XPP,
+        # D3D, D3DX ...) is library or middleware code, not the CRT.
+        if not _in_text(func_addr):
+            continue
+
         # Read first 32 bytes of the function from XBE
         file_offset = config.va_to_file_offset(func_addr)
         if file_offset is None:
@@ -95,6 +100,13 @@ def identify_crt_functions(xbe_data, functions, verbose=False):
             print(f"    0x{addr:08X}: {results[addr]['name']}")
 
     return results
+
+
+def _in_text(va):
+    for name, sec_va, sec_size, _raw in config.SECTIONS:
+        if name == ".text":
+            return sec_va <= va < sec_va + sec_size
+    return True   # no section table: do not filter
 
 
 def _match_pattern(func_bytes, pattern, mask):

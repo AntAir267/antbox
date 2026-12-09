@@ -10,7 +10,8 @@ from collections import Counter
 
 
 def write_results(functions, rw_results, crt_results, propagated,
-                  rw_modules, output_dir, verbose=False, stub_results=None):
+                  rw_modules, output_dir, verbose=False, stub_results=None,
+                  xdk_results=None, xdk_info=None):
     """
     Write all output files.
 
@@ -23,13 +24,17 @@ def write_results(functions, rw_results, crt_results, propagated,
         output_dir: Directory to write output files.
         verbose: Print progress info.
         stub_results: Stub classification results (optional).
+        xdk_results: XDK seeds (xdk_seeds.py), which win over every other
+            result (optional).
+        xdk_info: the seed counts for the summary (optional).
     """
     os.makedirs(output_dir, exist_ok=True)
     stub_results = stub_results or {}
+    xdk_results = xdk_results or {}
 
     # Build the enriched function database
     enriched = _build_enriched_db(functions, rw_results, crt_results,
-                                  propagated, stub_results)
+                                  propagated, stub_results, xdk_results)
 
     # Write files
     _write_json(os.path.join(output_dir, "identified_functions.json"), enriched)
@@ -38,7 +43,13 @@ def write_results(functions, rw_results, crt_results, propagated,
     _write_json(os.path.join(output_dir, "crt_functions.json"),
                 _serialize_crt(crt_results))
 
+    if xdk_info is not None:
+        _write_json(os.path.join(output_dir, "xdk_functions.json"),
+                    _serialize_xdk(xdk_results))
+
     summary = _build_summary(enriched, rw_results, crt_results, propagated, rw_modules)
+    if xdk_info is not None:
+        summary["xdk_seeds"] = xdk_info
     _write_json(os.path.join(output_dir, "summary.json"), summary)
 
     if verbose:
@@ -48,7 +59,7 @@ def write_results(functions, rw_results, crt_results, propagated,
 
 
 def _build_enriched_db(functions, rw_results, crt_results, propagated,
-                       stub_results):
+                       stub_results, xdk_results=None):
     """Build enriched function entries with classification info."""
     enriched = []
     for f in functions:
@@ -61,7 +72,14 @@ def _build_enriched_db(functions, rw_results, crt_results, propagated,
             "section": f["section"],
         }
 
-        if addr in crt_results:
+        if xdk_results and addr in xdk_results:
+            info = xdk_results[addr]
+            entry["category"] = info["category"]
+            entry["identified_name"] = info["name"]
+            entry["library"] = info["library"]
+            entry["confidence"] = info["confidence"]
+            entry["method"] = info["method"]
+        elif addr in crt_results:
             info = crt_results[addr]
             entry["category"] = "crt"
             entry["identified_name"] = info["name"]
@@ -109,6 +127,7 @@ def _build_summary(enriched, rw_results, crt_results, propagated, rw_modules):
     rw_total = sum(v for k, v in cat_counts.items() if k.startswith("rw_"))
     game_total = sum(v for k, v in cat_counts.items() if k.startswith("game_"))
     crt_total = cat_counts.get("crt", 0)
+    xdk_total = cat_counts.get("xdk", 0)
     data_init_total = cat_counts.get("data_init", 0)
     unknown_total = cat_counts.get("unknown", 0)
 
@@ -129,6 +148,7 @@ def _build_summary(enriched, rw_results, crt_results, propagated, rw_modules):
         "classification": {
             "renderware": rw_total,
             "crt": crt_total,
+            "xdk": xdk_total,
             "data_init": data_init_total,
             "game_classified": game_total,
             "vtable_methods": vtable_total,
@@ -137,6 +157,7 @@ def _build_summary(enriched, rw_results, crt_results, propagated, rw_modules):
         "percentages": {
             "renderware": round(rw_total / total * 100, 1) if total else 0,
             "crt": round(crt_total / total * 100, 1) if total else 0,
+            "xdk": round(xdk_total / total * 100, 1) if total else 0,
             "data_init": round(data_init_total / total * 100, 1) if total else 0,
             "game_classified": round(game_total / total * 100, 1) if total else 0,
             "unknown": round(unknown_total / total * 100, 1) if total else 0,
@@ -175,6 +196,14 @@ def _serialize_crt(crt_results):
     return result
 
 
+def _serialize_xdk(xdk_results):
+    """Serialize the XDK seeds for JSON output."""
+    return [{"address": f"0x{addr:08X}", "name": sd["name"], "library": sd["library"],
+             "category": sd["category"], "confidence": sd["confidence"],
+             "method": sd["method"], "source": sd["source"]}
+            for addr, sd in sorted(xdk_results.items())]
+
+
 def _print_summary(summary):
     """Print a human-readable summary to stdout."""
     print("\n" + "=" * 60)
@@ -187,6 +216,7 @@ def _print_summary(summary):
     print(f"  Total functions:    {total:,}")
     print(f"  RenderWare:         {cls['renderware']:,}  ({pct['renderware']}%)")
     print(f"  CRT/MSVC:           {cls['crt']:,}  ({pct['crt']}%)")
+    print(f"  XDK libraries:      {cls.get('xdk', 0):,}  ({pct.get('xdk', 0)}%)")
     print(f"  Data init stubs:    {cls['data_init']:,}  ({pct['data_init']}%)")
     print(f"  Game (classified):  {cls['game_classified']:,}  ({pct['game_classified']}%)")
     vtable_count = cls.get('vtable_methods', 0)

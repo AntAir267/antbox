@@ -17,3 +17,18 @@ if(NOT WIN32)
 endif()
 add_test(NAME guest-x87-trig-plain-libm-fails COMMAND x87-trig-test-plain-libm)
 set_tests_properties(guest-x87-trig-plain-libm-fails PROPERTIES WILL_FAIL TRUE)
+# FPREM/FPREM1: remainder, C2, and the quotient bits in C0/C3/C1.
+add_executable(x87-fprem-test x87_fprem_test.c)
+target_include_directories(x87-fprem-test PRIVATE ../../templates/runtime ../../src)
+if(NOT WIN32)
+    target_link_libraries(x87-fprem-test PRIVATE m)
+endif()
+add_test(NAME guest-x87-fprem COMMAND x87-fprem-test)
+# The same vectors with portable maths (musl's sin and cos under the 66-bit-pi
+# correction), the default for generated code.
+add_subdirectory(../../third_party/musl-math musl-math)
+add_executable(x87-trig-test-portable x87_trig_test.c)
+target_compile_definitions(x87-trig-test-portable PRIVATE RECOMP_PORTABLE_MATH=1)
+target_include_directories(x87-trig-test-portable PRIVATE ../../templates/runtime ../../src)
+target_link_libraries(x87-trig-test-portable PRIVATE recomp_musl_math)
+add_test(NAME guest-x87-trig-pi66-portable COMMAND x87-trig-test-portable)

@@ -842,10 +842,19 @@ static void key_live_poll(unsigned long t)
     fclose(f);
 }
 
+/* The script's clock, in ms: the guest's, or under lockstep the tick's. */
+static unsigned long pad_script_now_ms(void)
+{
+    uint64_t ms;
+    if (xbox_LockstepTickMs(&ms))
+        return (unsigned long)ms;
+    return (unsigned long)GetTickCount() + (unsigned long)(xbox_GuestSkewNs() / 1000000u);
+}
+
 static void key_live_report(void)
 {
     static unsigned long t0;
-    unsigned long now = (unsigned long)GetTickCount() + (unsigned long)(xbox_GuestSkewNs() / 1000000u);
+    unsigned long now = pad_script_now_ms();
 
     if (!t0)
         t0 = now;
@@ -934,8 +943,10 @@ static void pad_script_apply(int pad, uint8_t *out)
     if (s_script_len < 0)
         pad_script_load();
     /* On the guest's clock (host_time.h), so a step's hold is as long to
-     * the title in a run that does not wait for the clock as in any other. */
-    now = (unsigned long)GetTickCount() + (unsigned long)(xbox_GuestSkewNs() / 1000000u);
+     * the title in a run that does not wait for the clock as in any other.
+     * Under lockstep, the time of the tick: a step starts and ends on a
+     * tick's edge, the same one in every run. */
+    now = pad_script_now_ms();
     if (!t0)
         t0 = now;
     t = now - t0;

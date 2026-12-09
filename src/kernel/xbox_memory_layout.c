@@ -18,10 +18,13 @@
 #include "kernel.h"
 #include "kernel_missing.h"
 #include "kernel_pacing.h"
+#include "memscan.h"          /* RECOMP_DEBUG=memscan */
 #include "apu/apu_wav.h"  /* the watchdog finalises the WAV dump */
 #include "xbox_crash.h"
 #include "nvr/nvr_capture.h"
 #include "platform/host_time.h"
+#include "platform/lockstep.h"
+#include "platform/timeline_trace.h"   /* RECOMP_TRACE=timeline */
 #if !defined(_WIN32)
 #include <dlfcn.h>    /* dladdr, RECOMP_TRACE=mmio */
 #endif
@@ -915,7 +918,7 @@ extern bool apu_hook_handle_mmio(PCONTEXT ctx, uintptr_t fault_addr,
  * EXCEPTION_CONTINUE_EXECUTION. APU, then OHCI. The AC'97 page needs no call
  * here: its trap is a VEH of its own, installed first, because it single-steps
  * the write and so has to see the EXCEPTION_SINGLE_STEP that follows. */
-int xbox_VehMmioFault(void *exception_pointers)
+static int veh_mmio_fault(void *exception_pointers)
 {
     PEXCEPTION_POINTERS ep = (PEXCEPTION_POINTERS)exception_pointers;
     uintptr_t fault;
@@ -940,6 +943,16 @@ int xbox_VehMmioFault(void *exception_pointers)
     }
     return 0;
 }
+
+/* A fault no device takes is about to be the title's crash report, and that
+ * report prints the indirect-call ring: publish the faulting thread's. */
+int xbox_VehMmioFault(void *exception_pointers)
+{
+    int r = veh_mmio_fault(exception_pointers);
+    if (!r)
+        recomp_icall_trace_publish();
+    return r;
+}
 #else
 #if defined(MMIO_POSIX_TRAP)
 extern bool apu_hook_handle_mmio_posix(void *ucv, uintptr_t fault_addr,
@@ -951,7 +964,7 @@ extern bool apu_hook_handle_mmio_posix(void *ucv, uintptr_t fault_addr,
  * resumes after the emulated instruction. APU, then AC'97, then OHCI. Only
  * arm64 hosts have a decoder; elsewhere nothing is trapped and this returns
  * 0. */
-int xbox_PosixMmioFault(void *ucv, uintptr_t fault)
+static int posix_mmio_fault(void *ucv, uintptr_t fault)
 {
 #if defined(MMIO_POSIX_TRAP)
     uint32_t va;
@@ -995,6 +1008,15 @@ int xbox_PosixMmioFault(void *ucv, uintptr_t fault)
     (void)ucv; (void)fault;
 #endif
     return 0;
+}
+
+/* As xbox_VehMmioFault: an unclaimed fault publishes this thread's ring. */
+int xbox_PosixMmioFault(void *ucv, uintptr_t fault)
+{
+    int r = posix_mmio_fault(ucv, fault);
+    if (!r)
+        recomp_icall_trace_publish();
+    return r;
 }
 #endif
 
@@ -1817,6 +1839,181 @@ uint32_t xbox_Nv2aKickStats(uint64_t *wait_ns)
     return __atomic_exchange_n(&g_kick_count, 0, __ATOMIC_RELAXED);
 }
 
+/*
+ * RECOMP_DEBUG=pb_wake=1: the ack loop sleeps until the guest has work for
+ * it, instead of polling the flush bit and PUT every ~50 us (off by default
+ * until the farm has measured it; RECOMP_TRACE=pb_cpu is the measurement).
+ *
+ * The guest's KickOff stores the flush bit and spins until it clears, then
+ * stores DMA_PUT; both are plain memory writes nothing traps. What it does
+ * that the runtime sees is the spin: lowered by tools.recomp --spin-waits,
+ * each pass is a RECOMP_SPIN_WAIT, which calls xbox_SpinWait while the loop
+ * here is asleep (g_xbox_pb_armed), at any pacing. So three things end the
+ * sleep:
+ *
+ *   - a pass of any lowered loop while work is pending (the flush bit set,
+ *     or PUT past what was executed): xbox_Nv2aPoke. The KickOff's own
+ *     spin, D3D's wait for GET, a wait for a fence;
+ *   - the PUT store right after an acknowledged kick, which no pass
+ *     follows (the guest leaves its spin and stores): after clearing the
+ *     bit and waking the guest, the loop spins up to pb_wake_watch us
+ *     (default 30) for PUT to move. When it does not (the guest thread was
+ *     preempted between its spin and the store), it polls at ~50 us, as
+ *     without pb_wake, until PUT moves or 16 ms pass;
+ *   - the loop's own 1 ms tick, which bounds any wake that never comes.
+ *
+ * Never an early ack from the guest's side: acknowledging a flush before
+ * the walker has executed what precedes it lets the title run a segment
+ * ahead into MakeSpace's NOP-with-notify, which deadlocks (the comment at
+ * NV2A_KICK_REG). The ack stays here, after the walk.
+ *
+ * No wake is lost between the loop's last look and its sleep: it raises
+ * g_xbox_pb_armed and then reads the guest's words, the guest stores its
+ * word and then reads the flag (xbox_Nv2aPoke has a seq_cst fence before
+ * its look; RECOMP_SPIN_WAIT reads it again on every pass), so one of the
+ * two sees the other. A wake that lands before the sleep is kept by the
+ * auto-reset event.
+ *
+ * A title whose KickOff spin is not lowered never pokes, and its kicks are
+ * found only by the 1 ms timeout. Three timeouts in a row that find work
+ * pending turn the wake off for the rest of the run (a [PB-WAKE] line says
+ * so) and the loop polls as before.
+ *
+ * Design after apexJCL/xboxrecomp 498397e, 80c8946, a26c06d (MIT,
+ * nv2a_kick_wake.c: the armed flag and its Dekker pairing, the PUT watch,
+ * the missed-watch carry, giving up after three misses) and
+ * almost-drowned-rat/xboxrecomp-option-c (MIT, a 1 ms backstop on a wake
+ * from the title's poll loops); the code is this file's own.
+ */
+#define PB_WAKE_CARRY_NS   16000000ull
+#define PB_WAKE_MISS_LIMIT 3
+volatile int g_xbox_pb_armed;           /* RECOMP_SPIN_WAIT reads it */
+static int g_pb_wake;                   /* on and not given up */
+static uint64_t g_pb_watch_ns = 30000u;
+static HANDLE g_pb_wake_ev;             /* auto-reset */
+static unsigned g_pb_misses_in_row;
+static volatile long g_pbw_pokes, g_pbw_sleeps, g_pbw_poked, g_pbw_timeouts,
+                     g_pbw_misses, g_pbw_watch_hits, g_pbw_watch_misses;
+
+static void pb_wake_init(void)
+{
+    const char *e = recomp_env(RENV_PB_WAKE);
+    if (!(e && *e && *e != '0'))
+        return;
+    if (!g_pb_wake_ev)
+        g_pb_wake_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!g_pb_wake_ev)
+        return;
+    g_pb_watch_ns = (uint64_t)recomp_env_int(RENV_PB_WAKE_WATCH, 30) * 1000u;
+    g_pb_wake = 1;
+    g_pb_misses_in_row = 0;
+    fprintf(stderr, "  NV2A ack loop: sleeps until a kick or PUT wakes it, 1 ms at most"
+            " (RECOMP_DEBUG=pb_wake=1; PUT watched %llu us after an ack)\n",
+            (unsigned long long)(g_pb_watch_ns / 1000u));
+}
+
+/* Work the loop has not taken: the flush bit set, or PUT past what the
+ * walker executed. */
+static int pb_work_pending(void)
+{
+    const volatile uint32_t *regs = (const volatile uint32_t *)g_nv2a_memory;
+    if (!regs)
+        return 0;
+    if (*(const volatile uint32_t *)((const char *)regs + NV2A_USER_DMA_PUT)
+            != __atomic_load_n(&g_scanned_put, __ATOMIC_RELAXED))
+        return 1;
+    return (*(const volatile uint32_t *)((const char *)regs + NV2A_KICK_REG)
+            & NV2A_KICK_BIT) != 0;
+}
+
+/* kernel_pacing.h: from xbox_SpinWait, while the flag is up. */
+void xbox_Nv2aPoke(void)
+{
+    int armed = 1;
+    /* The guest's store is before this, the loop's arm before its look. */
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&g_xbox_pb_armed, __ATOMIC_RELAXED) != 1 || !pb_work_pending())
+        return;
+    if (__atomic_compare_exchange_n(&g_xbox_pb_armed, &armed, 0, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        __atomic_fetch_add(&g_pbw_pokes, 1, __ATOMIC_RELAXED);
+        SetEvent(g_pb_wake_ev);
+    }
+}
+
+/* The loop: sleep until a poke, at most ms. 1 when a poke (or work already
+ * pending) ended it, 0 on the timeout. */
+static int pb_wake_sleep(DWORD ms)
+{
+    int armed = 1;
+    __atomic_fetch_add(&g_pbw_sleeps, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_xbox_pb_armed, 1, __ATOMIC_SEQ_CST);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (pb_work_pending()) {
+        if (!__atomic_compare_exchange_n(&g_xbox_pb_armed, &armed, 0, 0,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            WaitForSingleObject(g_pb_wake_ev, 1);   /* its SetEvent is on its way */
+        return 1;
+    }
+    if (WaitForSingleObject(g_pb_wake_ev, ms) == WAIT_OBJECT_0) {
+        if (!__atomic_compare_exchange_n(&g_xbox_pb_armed, &armed, 0, 0,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            __atomic_fetch_add(&g_pbw_poked, 1, __ATOMIC_RELAXED);
+            return 1;
+        }
+        /* A poke from an earlier sleep, left set: nobody poked this one. */
+        armed = 1;
+    } else if (!__atomic_compare_exchange_n(&g_xbox_pb_armed, &armed, 0, 0,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        /* A poke took the flag as the wait timed out: take its SetEvent
+         * now rather than let it end the next sleep for nothing. */
+        WaitForSingleObject(g_pb_wake_ev, 1);
+        __atomic_fetch_add(&g_pbw_poked, 1, __ATOMIC_RELAXED);
+        return 1;
+    }
+    __atomic_fetch_add(&g_pbw_timeouts, 1, __ATOMIC_RELAXED);
+    return 0;
+}
+
+/* After an ack: spin up to the watch for PUT to leave `put`. */
+static int pb_watch_put(const volatile uint32_t *put_reg, uint32_t put)
+{
+    uint64_t t0 = nv2a_pb_now_ns(), now = t0;
+    unsigned n = 0;
+    for (;;) {
+        if (*put_reg != put) {
+            __atomic_fetch_add(&g_pbw_watch_hits, 1, __ATOMIC_RELAXED);
+            return 1;
+        }
+        if (now - t0 >= g_pb_watch_ns)
+            break;
+        xbox_CpuRelax();
+        if ((++n & 15u) == 0)
+            now = nv2a_pb_now_ns();
+    }
+    __atomic_fetch_add(&g_pbw_watch_misses, 1, __ATOMIC_RELAXED);
+    return 0;
+}
+
+/* RECOMP_TRACE=pb_cpu's line: the wake's counters since the last call. 0
+ * when pb_wake is off (or was given up and nothing happened since). */
+int xbox_Nv2aWakeStats(char *buf, size_t n)
+{
+    long pokes = __atomic_exchange_n(&g_pbw_pokes, 0, __ATOMIC_RELAXED);
+    long sleeps = __atomic_exchange_n(&g_pbw_sleeps, 0, __ATOMIC_RELAXED);
+    long poked = __atomic_exchange_n(&g_pbw_poked, 0, __ATOMIC_RELAXED);
+    long tmo = __atomic_exchange_n(&g_pbw_timeouts, 0, __ATOMIC_RELAXED);
+    long miss = __atomic_exchange_n(&g_pbw_misses, 0, __ATOMIC_RELAXED);
+    long wh = __atomic_exchange_n(&g_pbw_watch_hits, 0, __ATOMIC_RELAXED);
+    long wm = __atomic_exchange_n(&g_pbw_watch_misses, 0, __ATOMIC_RELAXED);
+    if (!g_pb_wake && !sleeps)
+        return 0;
+    snprintf(buf, n, "wake: sleeps %ld poked %ld (pokes %ld) timeouts %ld misses %ld"
+             " watch %ld/%ld%s", sleeps, poked, pokes, tmo, miss, wh, wh + wm,
+             g_pb_wake ? "" : " (given up)");
+    return 1;
+}
+
 /* While the executor runs a title's software-method dispatcher (on its own
  * thread: xbox_Nv2aSoftwareMethod, kernel_bridge.c), the ack loop that answers
  * a KickOff is that same thread, busy. D3D's dispatcher kicks and spins on the
@@ -1980,6 +2177,57 @@ int xbox_PvideoFrame(struct xbox_pvideo_frame *f)
             f->host = (const uint8_t *)((uintptr_t)(f->addr & 0x03FFFFFFu) + g_memory_offset);
     }
     return f->host && xbox_HostNowNs() - when < 250000000ull;
+}
+
+/* KeTickCount, on a clock thread of its own.
+ *
+ * It was written once at init and left frozen, which silently breaks every
+ * timeout that polls it: Halo's DHCP setup waits on a tick deadline that
+ * never arrives and spins forever bringing up XNet. Then the ack loop below
+ * advanced it once a tick -- but a tick is also the walker's scan of a
+ * segment, and a heavy segment (a frame's draws, a held flip) froze the
+ * count for its whole length: a title timing a wait by KeTickCount saw time
+ * stand still and then jump. On the console the count is moved by the 1 ms
+ * clock interrupt whatever the GPU is doing (KeTickCount, the kernel's
+ * KiClockIsr; xemu raises it from its own timer, not from the PGRAPH
+ * thread), so it gets a thread that does nothing else: every millisecond
+ * of guest time, the host's millisecond count plus the guest clock's skew
+ * (host_time.h), the same value the ack loop wrote. The sleep is on the
+ * guest clock (xbox_GuestSleepNs), so with a time warp the count follows a
+ * jump at once (TimeWarpTo wakes the sleepers) instead of a millisecond
+ * later. One writer only: two threads computing the count could store an
+ * older value over a newer one. As in spriteice/xboxrecomp 6f822b0 and
+ * Heromachine/xboxrecomp 4e90527 (MIT), which move it off the ack loop the
+ * same way. */
+static HANDLE g_ke_tick_thread;
+
+static void ke_tick_store(void)
+{
+    /* GetTickCount() shares the millisecond unit, so the rate matches. */
+    /* Under lockstep the count is its clock already (kernel_hal.c). */
+    *(volatile uint32_t *)((uintptr_t)(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT)
+                           + g_memory_offset) =
+        xbox_GuestTickCount()
+        + (xbox_LockstepMode() > 0 ? 0u : (uint32_t)(xbox_GuestSkewNs() / 1000000u));
+}
+
+static DWORD WINAPI ke_tick_thread(LPVOID param)
+{
+    (void)param;
+    xbox_log_thread_role("ke-tick", 0);
+    while (!InterlockedCompareExchange(&g_nv2a_ack_stop, 0, 0)) {
+        uint64_t tl0;
+        ke_tick_store();
+        tl0 = xbox_TlNow();
+        xbox_GuestSleepNs(1000000u);
+        /* RECOMP_TRACE=timeline: each wake, arg how late past its
+         * millisecond (us): a late tick is a KeTickCount that stood still. */
+        if (tl0) {
+            uint64_t t = xbox_HostNowNs(), d = t - tl0;
+            xbox_TlInstant("tick", t, d > 1000000u ? (uint32_t)((d - 1000000u) / 1000u) : 0);
+        }
+    }
+    return 0;
 }
 
 static DWORD WINAPI nv2a_ack_thread(LPVOID param)
@@ -2200,15 +2448,14 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
             }
         }
 
-        /* Advance KeTickCount. It was written once at init and left frozen,
-         * which silently breaks every timeout that polls it: Halo's DHCP setup
-         * waits on a tick deadline that never arrives and spins forever bringing
-         * up XNet. A live clock is also just the truth -- KeTickCount ticks on
-         * hardware whether or not anyone is asleep. GetTickCount() shares the
-         * millisecond unit, so the rate matches. */
-        *(volatile uint32_t *)((uintptr_t)(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT)
-                               + g_memory_offset) =
-            xbox_GuestTickCount() + (uint32_t)(xbox_GuestSkewNs() / 1000000u);
+        /* KeTickCount: its own thread keeps it (ke_tick_thread); here
+         * only if that thread could not be started. */
+        if (!g_ke_tick_thread)
+            ke_tick_store();
+        {
+            extern void nv2a_pb_cpu_tick(void);
+            nv2a_pb_cpu_tick();         /* RECOMP_TRACE=pb_cpu */
+        }
 
         /* Sleep, don't yield. Sleep(0) is sched_yield on macOS and under
          * Wine, and it returns at once when a core is free, so this loop
@@ -2236,6 +2483,11 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
              * by whether a guest thread sat in xbox_SpinWait meanwhile. */
             const int idle_split = xbox_FrametimeOn();
             uint64_t idle_prev = t0;
+            /* pb_wake: a PUT watch that ran out polls until this (or PUT
+             * moves), across ticks: a store landing in a later tick's sleep
+             * would wake nobody. */
+            static uint64_t carry_until;
+            static uint32_t carry_put;
             (void)put0;
             for (;;) {
                 uint32_t put = *(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_PUT);
@@ -2250,6 +2502,17 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                     *kr &= ~NV2A_KICK_BIT;
                     kick_cleared(now);
                     last_active = now;
+                    /* pb_wake: the guest stores PUT next, and no pass of
+                     * a lowered loop follows that store to wake us. */
+                    if (g_pb_wake) {
+                        if (!pb_watch_put((const volatile uint32_t *)
+                                          ((char *)regs + NV2A_USER_DMA_PUT), put)) {
+                            carry_put = put;
+                            carry_until = nv2a_pb_now_ns() + PB_WAKE_CARRY_NS;
+                        }
+                        now = nv2a_pb_now_ns();
+                        continue;
+                    }
                 }
                 /* BO-282.7: whose turn the wait is (the frame-time trace's
                  * idle split; a few loads and an add). */
@@ -2261,6 +2524,29 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                 }
                 if (now - t0 >= 1000000ull)
                     break;
+                /* pb_wake: sleep until poked, to the tick's end at most.
+                 * Not while hr_spin (below) holds the CPU clock up, and not
+                 * while a missed PUT watch is carried (poll instead). */
+                if (g_pb_wake && !nv2a_pb_idle_spin()
+                        && !(carry_until && put == carry_put && now < carry_until)) {
+                    uint64_t left = 1000000ull - (now - t0);
+                    carry_until = 0;
+                    if (pb_wake_sleep((DWORD)((left + 999999u) / 1000000u))) {
+                        g_pb_misses_in_row = 0;     /* a poke: the loops are lowered */
+                    } else if (pb_work_pending()) {
+                        /* The timeout found work: stored without a poke. */
+                        __atomic_fetch_add(&g_pbw_misses, 1, __ATOMIC_RELAXED);
+                        if (++g_pb_misses_in_row >= PB_WAKE_MISS_LIMIT) {
+                            g_pb_wake = 0;
+                            fprintf(stderr, "[PB-WAKE] %d kicks in a row found only by the"
+                                    " 1 ms timeout: the title's KickOff spin is not"
+                                    " lowered (tools.recomp --spin-waits); polling as"
+                                    " without pb_wake\n", PB_WAKE_MISS_LIMIT);
+                        }
+                    }
+                    now = nv2a_pb_now_ns();
+                    continue;
+                }
                 if (now - last_active > 200000000ull) {
                     Sleep(1);
                     break;
@@ -2283,6 +2569,9 @@ static void xbox_Nv2aAckStart(void)
     dsp_ack_init();
     poke_init();
     g_nv2a_ack_stop = 0;
+    pb_wake_init();
+    ke_tick_store();
+    g_ke_tick_thread = CreateThread(NULL, 0, ke_tick_thread, NULL, 0, NULL);
     g_nv2a_ack_thread = CreateThread(NULL, 0, nv2a_ack_thread,
                                      g_nv2a_memory, 0, NULL);
     xbox_Nv2aKickStart(g_nv2a_memory);
@@ -2383,6 +2672,7 @@ void recomp_abi_violation_log(uint32_t va, uint32_t ebx0, uint32_t esi0,
          * suspects, so name them. */
         {
             int t;
+            recomp_icall_trace_publish();   /* this thread's, the caller's */
             fprintf(stderr, "      esp delta %+d, recent icall targets:",
                     (int)(g_esp - esp0));
             for (t = 4; t >= 1; t--)
@@ -2500,6 +2790,10 @@ static uint32_t *s_watchdog_esp;
  * always zero, and read as "every register is null" at exactly the moment the
  * registers are the thing being asked about. */
 static uint32_t *s_watchdog_regs[6];
+/* The indirect-call ring is per thread as well (recomp_types.h): the guest
+ * thread's, for the same reason. */
+static uint32_t *s_watchdog_icall_ring;
+static uint64_t *s_watchdog_icall_count;
 static unsigned  s_watchdog_secs;
 
 /* Can RECOMP_PEEK dereference this guest address?
@@ -3165,12 +3459,25 @@ static DWORD WINAPI xbox_watchdog_thread(LPVOID unused)
         /* The running indirect-call total separates a hang from mere
          * slowness. Kernel calls cannot: a pure CPU loop makes none, so
          * "same count at 20s and 60s" proves nothing about it. */
-        fprintf(stderr, "  icalls so far: %llu\n",
-                (unsigned long long)g_icall_count);
-        fprintf(stderr, "  recent ICALL targets:");
-        for (k = 0; k < 16; k++)
-            fprintf(stderr, " %08X",
-                    g_icall_trace[(g_icall_trace_idx + k) & 15]);
+        /* The guest thread's own ring and count when the run uses the
+         * per-thread trace; the shared one when its generated code was built
+         * with RECOMP_ICALL_TRACE_SHARED (the per-thread count stays 0). */
+        uint64_t n = s_watchdog_icall_count ? *s_watchdog_icall_count : 0;
+        if (n) {
+            fprintf(stderr, "  icalls so far (guest thread): %llu\n",
+                    (unsigned long long)n);
+            fprintf(stderr, "  recent ICALL targets:");
+            for (k = 0; k < 16; k++)
+                fprintf(stderr, " %08X",
+                        s_watchdog_icall_ring[((uint32_t)n + k) & 15]);
+        } else {
+            fprintf(stderr, "  icalls so far: %llu\n",
+                    (unsigned long long)g_icall_count);
+            fprintf(stderr, "  recent ICALL targets:");
+            for (k = 0; k < 16; k++)
+                fprintf(stderr, " %08X",
+                        g_icall_trace[(g_icall_trace_idx + k) & 15]);
+        }
         fprintf(stderr, "\n");
     }
     /* Guest globals worth seeing at the moment of the hang.
@@ -3251,6 +3558,8 @@ void xbox_WatchdogStart(void)
     s_watchdog_regs[0] = &g_eax; s_watchdog_regs[1] = &g_ecx;
     s_watchdog_regs[2] = &g_edx; s_watchdog_regs[3] = &g_ebx;
     s_watchdog_regs[4] = &g_esi; s_watchdog_regs[5] = &g_edi;
+    s_watchdog_icall_ring = g_icall_ring;
+    s_watchdog_icall_count = &g_icall_ring_count;
     h = CreateThread(NULL, 0, xbox_watchdog_thread, NULL, 0, NULL);
     if (h)
         CloseHandle(h);
@@ -3278,10 +3587,33 @@ RECOMP_TLS int g_df = 0;
  * set and IF is on, as in any guest thread the kernel schedules. */
 RECOMP_TLS uint32_t g_eflags = 0x00000202u;
 
-/* ICALL trace ring buffer */
+/* ICALL trace: each thread's own ring and count, written by every indirect
+ * call (RECOMP_ICALL_RECORD, recomp_types.h), and the process-wide copy the
+ * crash readers and the games' own handlers read. Per thread so that the
+ * hottest store in generated code never shares a cache line between cores. */
+RECOMP_TLS uint32_t g_icall_ring[16];
+RECOMP_TLS uint64_t g_icall_ring_count;
 volatile uint32_t g_icall_trace[16] = {0};
 volatile uint32_t g_icall_trace_idx = 0;
 volatile uint64_t g_icall_count = 0;
+
+/* The calling thread's ring into the published copy. A thread that never
+ * made an indirect call -- or generated code built with
+ * RECOMP_ICALL_TRACE_SHARED, which writes the published copy directly --
+ * leaves it alone rather than blanking it. Called from fault paths, so no
+ * locks and nothing that can fault. */
+void recomp_icall_trace_publish(void)
+{
+    uint64_t n = g_icall_ring_count;
+    uint32_t k;
+
+    if (!n)
+        return;
+    for (k = 0; k < 16; k++)
+        g_icall_trace[k] = g_icall_ring[k];
+    g_icall_trace_idx = (uint32_t)n;
+    g_icall_count = n;
+}
 
 static void xbox_heap_reset_base(void);
 
@@ -3680,6 +4012,11 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
                 total_bytes += copy_size;
             }
 
+            /* The lockstep trace's default state: the title's globals
+             * (lockstep.h). Nothing without RECOMP_DEBUG=lockstep. */
+            if (!strcmp(sec_name, ".data") || !strcmp(sec_name, ".bss"))
+                xbox_LockstepDefaultRange(sec_va, sec_vsize, sec_name);
+
             fprintf(stderr, "  [%2u] %-12s VA=0x%08X vsize=%-8u raw=0x%08X rsize=%-8u%s\n",
                     si, sec_name, sec_va, sec_vsize, sec_raw_off, sec_raw_size,
                     (sec_raw_size < sec_vsize) ? " (BSS)" : "");
@@ -3687,6 +4024,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
 
         fprintf(stderr, "  Loaded %d/%u sections (%zu bytes total)\n",
                 sections_loaded, num_sections, total_bytes);
+        xbox_LockstepSetMemory((uintptr_t)g_memory_offset);
         if (sections_short) {
             fprintf(stderr,
                     "  ERROR: %d section(s) had no data in the image -- the XBE "
@@ -4205,6 +4543,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
     fprintf(stderr, "  Heap: %u MB at Xbox VA 0x%08X-0x%08X\n",
             (unsigned)((XBOX_HEAP_TOP - XBOX_HEAP_BASE) / (1024 * 1024)),
             XBOX_HEAP_BASE, XBOX_HEAP_TOP);
+    xbox_MemScanStart();            /* RECOMP_DEBUG=memscan (memscan.h) */
 
     /*
      * Map mirror views of the 64 MB region.
@@ -4423,6 +4762,11 @@ void xbox_Nv2aAckStop(void)
         CloseHandle(g_nv2a_kick_thread);
         g_nv2a_kick_thread = NULL;
     }
+    if (g_ke_tick_thread) {
+        WaitForSingleObject(g_ke_tick_thread, 1000);
+        CloseHandle(g_ke_tick_thread);
+        g_ke_tick_thread = NULL;
+    }
     CloseHandle(g_nv2a_ack_thread);
     g_nv2a_ack_thread = NULL;
 }
@@ -4440,6 +4784,11 @@ void xbox_MemoryLayoutShutdown(void)
             WaitForSingleObject(g_nv2a_kick_thread, 1000);
             CloseHandle(g_nv2a_kick_thread);
             g_nv2a_kick_thread = NULL;
+        }
+        if (g_ke_tick_thread) {
+            WaitForSingleObject(g_ke_tick_thread, 1000);
+            CloseHandle(g_ke_tick_thread);
+            g_ke_tick_thread = NULL;
         }
         CloseHandle(g_nv2a_ack_thread);
         g_nv2a_ack_thread = NULL;
@@ -4878,6 +5227,7 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
                                 uint32_t phys_lo, uint32_t phys_hi)
 {
     uint32_t n, align_pages, lo_page, limit, p, q, result = 0;
+    int pass;
 
     if (alignment < CONTIG_PAGE) alignment = CONTIG_PAGE;
     if (alignment & (alignment - 1)) {            /* round up to a power of 2 */
@@ -4896,10 +5246,18 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
 
     contig_lock();
     if (lo_page < g_contig_first_free) lo_page = g_contig_first_free;
+    /* Two passes. The first steps over the low reserve as below; the second,
+     * only when the first found nothing, may use it. A block too big to fit
+     * on either side of the reserve has nowhere else to go: Test Drive: Eve
+     * of Destruction takes 50 MB of the 64 MB in one call for its own heap
+     * (0x0016FC4E, phys 0..0xFFFFFFFF), which crosses 15-16 MB wherever it
+     * goes, and panicked "Can't alloc 51200K" when it was refused. Requests
+     * that fit beside the reserve are placed exactly as before. */
+    for (pass = 0; pass < 2 && !result; pass++) {
     p = (lo_page + align_pages - 1) & ~(align_pages - 1);
     while ((uint64_t)p + n <= limit) {
         /* A request free to go above 16 MB steps over the low reserve. */
-        if (limit > CONTIG_LOW_RESERVE_END && p < CONTIG_LOW_RESERVE_END
+        if (pass == 0 && limit > CONTIG_LOW_RESERVE_END && p < CONTIG_LOW_RESERVE_END
                 && p + n > CONTIG_LOW_RESERVE_START) {
             p = (CONTIG_LOW_RESERVE_END + align_pages - 1) & ~(align_pages - 1);
             continue;
@@ -4914,6 +5272,31 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
         /* Skip the used run that stopped us, then realign. */
         while (q < limit && g_contig_used[q]) q++;
         p = (q + align_pages - 1) & ~(align_pages - 1);
+    }
+    /* The second pass, which may cross the reserve, places the block as high
+     * as it fits, as the console's kernel fills from the top: the low 16 MB
+     * then stays free for the requests that need it (EndVisibilityTest's
+     * report pages, above). From the bottom, EOD's 50 MB block took the low
+     * memory with it. */
+    if (pass == 0 && !result && limit >= n) {
+        uint32_t top = (limit - n) & ~(align_pages - 1);
+        for (p = top; ; ) {
+            if (p < lo_page)
+                break;
+            for (q = p; q < p + n && !g_contig_used[q]; q++)
+                ;
+            if (q == p + n) {
+                contig_take(p, n);
+                result = XBOX_CONTIG_BASE + p * CONTIG_PAGE;
+                break;
+            }
+            /* Used at q: the block has to end at or below it. */
+            if (q < n)
+                break;
+            p = (q - n) & ~(align_pages - 1);
+        }
+        pass = 2;                              /* no bottom-up second pass */
+    }
     }
     if (result) {
         g_contig_allocs++;
@@ -5423,6 +5806,33 @@ uint32_t xbox_HeapBlockSize(uint32_t xbox_va)
     r = heap_block_size_unlocked(xbox_va);
     heap_unlock();
     return r;
+}
+
+/* Heap space no live block holds: a block the heap took back, or above
+ * everything it has handed out. Space below the bump pointer that is in no
+ * block is not known to be free (the table was full when it went out), and
+ * the reservations above RAM (xbox_ReserveAlloc) are not heap space.
+ * (spriteice/xboxrecomp 8fb950e, MIT.) */
+int xbox_HeapIsFreeSpace(uint32_t xbox_va)
+{
+    int i, live = 0, freed = 0, free_space;
+
+    if (xbox_va < XBOX_HEAP_BASE || xbox_va >= XBOX_HEAP_TOP)
+        return 0;
+    if (xbox_va >= g_xbox_total_ram && xbox_va < g_reserve_next)
+        return 0;
+    heap_lock();
+    for (i = 0; i < g_heap_block_count; i++) {
+        uint32_t a = g_heap_blocks[i].addr;
+        if (!g_heap_blocks[i].size || xbox_va < a
+                || xbox_va - a >= g_heap_blocks[i].size)
+            continue;
+        if (g_heap_blocks[i].free) freed = 1; else live = 1;
+        break;
+    }
+    free_space = !live && (freed || (g_heap_next && xbox_va >= g_heap_next));
+    heap_unlock();
+    return free_space;
 }
 
 /* Bytes in live heap blocks: what MmQueryStatistics subtracts from the

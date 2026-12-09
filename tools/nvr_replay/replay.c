@@ -6,6 +6,7 @@
  *
  *   nvr_replay <capture> [options]
  *     --backend vulkan     the backend: vulkan (the old one), native (src/nvr), cpu
+ *                          (cpu's frames are read from guest memory)
  *     --out DIR            write frames as DIR/fNNNNNN.bmp (none without it)
  *     --every N            only every Nth flip (default 1)
  *     --flips A-B          only flips A..B
@@ -121,6 +122,57 @@ static uint64_t fnv64(const uint8_t *p, size_t n)
     return h;
 }
 
+/* The CPU rasteriser draws into guest memory: the presented surface from
+ * there, as BGRA8 like the GPU backends' host pixels. 16-bit surfaces are
+ * widened by bit replication (R5G6B5 for colour format 3, X1R5G5B5
+ * otherwise); NULL for other depths. */
+static const uint8_t *cpu_pixels(const struct nv2a_pb_present *p, uint32_t surface,
+                                 uint32_t *w, uint32_t *h)
+{
+    static uint8_t *buf;
+    static size_t cap;
+    const uint8_t *src;
+    uint32_t bpp, x, y;
+
+    if (!p->w || !p->h)
+        return NULL;
+    bpp = p->pitch / p->w;
+    if (bpp != 2 && bpp != 4)
+        return NULL;
+    if (cap < (size_t)p->w * p->h * 4) {
+        cap = (size_t)p->w * p->h * 4;
+        buf = (uint8_t *)realloc(buf, cap);
+        if (!buf)
+            return NULL;
+    }
+    src = (const uint8_t *)xbox_GetMemoryOffset()
+        + nv2a_pb_dma_resolve(p->offset ? p->offset : surface);
+    for (y = 0; y < p->h; y++) {
+        const uint8_t *s = src + (size_t)y * p->pitch;
+        uint8_t *d = buf + (size_t)y * p->w * 4;
+        if (bpp == 4) {
+            memcpy(d, s, (size_t)p->w * 4);
+            continue;
+        }
+        for (x = 0; x < p->w; x++, d += 4) {
+            uint32_t v = (uint32_t)s[2 * x] | (uint32_t)s[2 * x + 1] << 8, r, g, b;
+            if ((p->format & 0xFu) == 3u) {
+                r = v >> 11; g = (v >> 5) & 63u; b = v & 31u;
+                d[1] = (uint8_t)(g << 2 | g >> 4);
+            } else {
+                r = (v >> 10) & 31u; g = (v >> 5) & 31u; b = v & 31u;
+                d[1] = (uint8_t)(g << 3 | g >> 2);
+            }
+            d[0] = (uint8_t)(b << 3 | b >> 2);
+            d[2] = (uint8_t)(r << 3 | r >> 2);
+            d[3] = 0xFF;
+        }
+    }
+    *w = p->w;
+    *h = p->h;
+    return buf;
+}
+
 /* The frame just flipped, read back and written. */
 static void frame_out(uint32_t surface)
 {
@@ -137,6 +189,8 @@ static void frame_out(uint32_t surface)
     if (O.native)
         px = nvr_host_pixels(p->offset ? p->offset : surface, &w, &h);
 #endif
+    if (!O.vulkan && !O.native)
+        px = cpu_pixels(p, surface, &w, &h);
     if (!px) {
         printf("flip %u: no pixels for surface 0x%08X\n", s_flip, p->offset);
         return;

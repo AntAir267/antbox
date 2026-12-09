@@ -230,6 +230,20 @@ static int make_device(void)
     vkGetPhysicalDeviceProperties(s_core.phys, &s_core.props);
     vkGetPhysicalDeviceMemoryProperties(s_core.phys, &s_core.mem);
     snprintf(s_core.name, sizeof s_core.name, "%s", s_core.props.deviceName);
+    {
+        /* Float controls (core in 1.2): what the vertex programs may ask
+         * of the compiler (D3D8_GLSL_DENORM_FTZ, D3D8_GLSL_SZ_INF_NAN). */
+        VkPhysicalDeviceVulkan12Properties p12;
+        VkPhysicalDeviceProperties2 p2;
+        memset(&p12, 0, sizeof p12);
+        p12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES;
+        memset(&p2, 0, sizeof p2);
+        p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        p2.pNext = &p12;
+        vkGetPhysicalDeviceProperties2(s_core.phys, &p2);
+        s_core.ftz32 = p12.shaderDenormFlushToZeroFloat32 ? 1 : 0;
+        s_core.szinp32 = p12.shaderSignedZeroInfNanPreserveFloat32 ? 1 : 0;
+    }
 
     vkEnumerateDeviceExtensionProperties(s_core.phys, NULL, &navail, NULL);
     avail = (VkExtensionProperties *)calloc(navail ? navail : 1, sizeof *avail);
@@ -363,6 +377,20 @@ static int make_device(void)
     /* BC1/BC3 images for texture packs (BO-312). */
     f2.features.textureCompressionBC = have2.features.textureCompressionBC;
     s_core.bc = have2.features.textureCompressionBC != 0;
+    if (s_core.bc) {
+        static const VkFormat f[3] = { VK_FORMAT_BC1_RGBA_UNORM_BLOCK,
+                                       VK_FORMAT_BC2_UNORM_BLOCK, VK_FORMAT_BC3_UNORM_BLOCK };
+        const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT
+            | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        int i;
+        s_core.bc_dxt = 1;
+        for (i = 0; i < 3; i++) {
+            VkFormatProperties fp;
+            vkGetPhysicalDeviceFormatProperties(s_core.phys, f[i], &fp);
+            if ((fp.optimalTilingFeatures & need) != need)
+                s_core.bc_dxt = 0;
+        }
+    }
     /* BO-332: the NV2A does not clip at the near and far planes; it culls
      * window z outside the title's SET_CLIP_MIN/MAX (xemu: depthClampEnable
      * in pgraph/vk/draw.c, the range test in pgraph/glsl/psh.c). Both
@@ -713,10 +741,13 @@ void nvk_buffer_free(struct nvk_buffer *b)
 
 static uint64_t s_img_bytes;   /* BO-240: nvk_image_bytes (render thread) */
 
+/* d: 0 a 2D image, NVK_CUBE a cube, else a 3D image of that depth. */
+#define NVK_CUBE 0xFFFFFFFFu
 static int image_new(struct nvk_image *im, VkFormat fmt, uint32_t w, uint32_t h,
                      uint32_t levels, VkImageUsageFlags usage, VkImageAspectFlags aspect,
-                     int cube)
+                     uint32_t d)
 {
+    int cube = d == NVK_CUBE, vol = d && !cube;
     VkImageCreateInfo ii;
     VkImageViewCreateInfo vi;
     VkMemoryRequirements mr;
@@ -726,11 +757,11 @@ static int image_new(struct nvk_image *im, VkFormat fmt, uint32_t w, uint32_t h,
     memset(im, 0, sizeof *im);
     memset(&ii, 0, sizeof ii);
     ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-    ii.imageType = VK_IMAGE_TYPE_2D;
+    ii.imageType = vol ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
     ii.format = fmt;
     ii.extent.width = w;
     ii.extent.height = h;
-    ii.extent.depth = 1;
+    ii.extent.depth = vol ? d : 1;
     ii.mipLevels = levels ? levels : 1;
     ii.arrayLayers = cube ? 6 : 1;
     ii.flags = cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
@@ -760,7 +791,7 @@ static int image_new(struct nvk_image *im, VkFormat fmt, uint32_t w, uint32_t h,
     memset(&vi, 0, sizeof vi);
     vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
     vi.image = im->img;
-    vi.viewType = cube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D;
+    vi.viewType = cube ? VK_IMAGE_VIEW_TYPE_CUBE : vol ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D;
     vi.format = fmt;
     vi.subresourceRange.aspectMask = aspect;
     vi.subresourceRange.levelCount = ii.mipLevels;
@@ -787,7 +818,13 @@ int nvk_image_new(struct nvk_image *im, VkFormat fmt, uint32_t w, uint32_t h,
 int nvk_image_new_cube(struct nvk_image *im, VkFormat fmt, uint32_t side, uint32_t levels,
                        VkImageUsageFlags usage)
 {
-    return image_new(im, fmt, side, side, levels, usage, VK_IMAGE_ASPECT_COLOR_BIT, 1);
+    return image_new(im, fmt, side, side, levels, usage, VK_IMAGE_ASPECT_COLOR_BIT, NVK_CUBE);
+}
+
+int nvk_image_new_3d(struct nvk_image *im, VkFormat fmt, uint32_t w, uint32_t h, uint32_t d,
+                     uint32_t levels, VkImageUsageFlags usage)
+{
+    return image_new(im, fmt, w, h, levels, usage, VK_IMAGE_ASPECT_COLOR_BIT, d ? d : 1u);
 }
 
 uint64_t nvk_image_bytes(void)

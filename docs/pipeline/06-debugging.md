@@ -12,16 +12,19 @@ This document covers the tools and techniques for efficient debugging.
 
 The most common crash type is a failed indirect call -- the game tries to call a function through a pointer, but the pointer is garbage (corrupted vtable, uninitialized data, address space mismatch).
 
-The runtime maintains a ring buffer of the last 16 indirect call targets:
+The runtime keeps a ring of the last 16 indirect call targets for each thread, and a published copy:
 
 ```c
 #define ICALL_TRACE_SIZE 16
-volatile uint32_t g_icall_trace[ICALL_TRACE_SIZE];
+RECOMP_TLS uint32_t g_icall_ring[ICALL_TRACE_SIZE];   /* this thread's */
+RECOMP_TLS uint64_t g_icall_ring_count;               /* its indirect calls */
+volatile uint32_t g_icall_trace[ICALL_TRACE_SIZE];    /* published copy */
 volatile uint32_t g_icall_trace_idx;
 volatile uint64_t g_icall_count;
+void recomp_icall_trace_publish(void);  /* this thread's ring -> the copy */
 ```
 
-Every `RECOMP_ICALL` macro writes to this buffer before dispatching. When the game crashes, inspect the ring buffer in the debugger:
+Every `RECOMP_ICALL` macro writes its thread's ring before dispatching. Per thread, because a shared ring written by every indirect call of every thread made dispatch several times slower once titles ran on several cores. The published copy is filled from the failing thread on an indirect call's failure paths, by the runtime's crash report and watchdog, and on a fault no MMIO device takes (`xbox_PosixMmioFault` / `xbox_VehMmioFault`); your own handler can call `recomp_icall_trace_publish()` first to be sure. Build generated code with `-DRECOMP_ICALL_TRACE_SHARED` for the old shared ring (every thread, interleaved, at the old cost). When the game crashes, inspect the ring in the debugger:
 
 ```
 g_icall_trace[0]  = 0x00145670   ; RwTextureRead (valid)
@@ -219,7 +222,7 @@ static int last_state = -1;
 int state = MEM32(0x004D53B0);  // main game state variable
 if (state != last_state) {
     fprintf(stderr, "STATE: %d -> %d (frame %llu)\n",
-            last_state, state, g_icall_count);
+            last_state, state, g_icall_ring_count);  /* this thread's */
     last_state = state;
 }
 ```

@@ -1,7 +1,7 @@
 """RECOMP_PORTABLE_MATH routes every x87 transcendental to the project's own.
 
-A project that compares guest state across machines (netplay) defines it and
-links recomp_sin and friends, so no host's libm reaches generated code. The
+The runtime's CMake defines it and links recomp_sin and friends (musl's,
+third_party/musl-math), so no host's libm reaches generated code. The
 compiled run gives each one a sentinel and checks the lifted ops return it.
 """
 import os
@@ -37,6 +37,8 @@ double recomp_atan2(double y, double x) { (void)y; (void)x; used |= 8; return 1.
 double recomp_log2(double x) { (void)x; used |= 16; return 1.5; }
 double recomp_log1p(double x) { (void)x; used |= 32; return 1.75; }
 double recomp_expm1(double x) { (void)x; used |= 64; return 2.25; }
+/* Out of line with portable maths too; 0.5 never reaches it. */
+void recomp_x87_shift(double x, double *s, double *c) { (void)x; (void)s; (void)c; used |= 128; }
 @OPS@
 int main(void) {
 @CALLS@

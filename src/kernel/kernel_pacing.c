@@ -23,6 +23,7 @@
 #include "kernel_pause.h"
 #include "recomp_env.h"
 #include "platform/host_time.h"
+#include "platform/timeline_trace.h"   /* RECOMP_TRACE=timeline */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -662,6 +663,15 @@ void xbox_SpinWait(uint32_t va)
     int sample, woke = 0, immediate = 0;
     uint64_t c0 = 0, now;
 
+    /* First the executor, if it sleeps waiting for work (pb_wake): a
+     * KickOff spinning on its flush, or any lowered loop with PUT moved, is
+     * the guest's word that there is some. At "spin" pacing with no
+     * interrupt posted the macro called only for that, which ends here. */
+    if (g_xbox_pb_armed) {
+        xbox_Nv2aPoke();
+        if (!(g_xbox_spin_sleep | g_xbox_irq_pending))
+            return;
+    }
     /* A lowered loop's pass is between two guest instructions: a holder
      * spinning here at DISPATCH takes a posted interrupt, as a CPU would.
      * At "spin" pacing the macro calls only for that. */
@@ -721,6 +731,10 @@ void xbox_SpinWait(uint32_t va)
         InterlockedIncrement(&site->timeouts);
     t_last_outcome = immediate || woke ? LAST_WAKE : LAST_TIMEOUT;
     t_last_ret_ns = xbox_HostNowNs();
+    /* RECOMP_TRACE=timeline: the sleep a lowered spin loop took, by its VA.
+     * `now` is from before the lock, so a wait for the lock shows too. */
+    if (!immediate && xbox_TlOn())
+        xbox_TlSpan("spin-wait sleep", now, t_last_ret_ns, va);
 
     if (sample) {
         uint64_t c1 = xbox_ThreadCpuNs(), w = xbox_HostNowNs();
@@ -961,6 +975,7 @@ void xbox_VblankNextDue(uint64_t ns)
     s_vbl_last_ns = s_vbl_next_ns;
     s_vbl_next_ns = (LONGLONG)ns;
     s_vbl_raised_ns = (LONGLONG)xbox_HostNowNs();
+    xbox_LockstepNextEdge(ns);   /* lockstep=2 runs up to it (host_time.h) */
 }
 
 uint64_t xbox_VblankLastDue(void)

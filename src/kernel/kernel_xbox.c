@@ -12,9 +12,14 @@
 #include "kernel.h"
 #include "apu.h"                /* mcpx_apu_xc_audio: XC_AUDIO */
 #include "recomp_env.h"         /* RENV_GAME_LANGUAGE, RENV_LANGUAGE: XC_LANGUAGE */
+#include "xbox_memory_layout.h" /* XBOX_BASE_ADDRESS: the XBE certificate */
+#include <stddef.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+extern ptrdiff_t g_xbox_mem_offset;     /* the certificate: xbox_GetGameRegion */
 
 /* ============================================================================
  * Exported Data Objects
@@ -128,6 +133,9 @@ NTSTATUS __stdcall xbox_XeUnloadSection(PXBE_SECTION_HEADER Section)
  *   - Language: English, or game.language (xbox_GetLanguage)
  *   - Audio: the APU's speaker layout, stereo or 5.1 (Dolby Digital)
  *   - DVD Region: Region 1 (North America)
+ *   - Factory AV region: NTSC-M 60 Hz, always (xbox_GetAvRegion)
+ *   - Factory game region: what the title's certificate allows, North
+ *     America first, or RECOMP_GAME_REGION (xbox_GetGameRegion)
  * ============================================================================ */
 
 const char *const xbox_language_names[XC_LANGUAGE_COUNT + 1] = {
@@ -163,6 +171,83 @@ ULONG xbox_GetLanguage(void)
     }
     i = (ULONG)strtoul(v, NULL, 10);
     return i >= 1 && i <= XC_LANGUAGE_COUNT ? i : XC_LANGUAGE_ENGLISH;
+}
+
+/* Case-blind string compare against a lower-case name. */
+static int name_is(const char *v, const char *name)
+{
+    for (; *v && *name; v++, name++)
+        if ((*v >= 'A' && *v <= 'Z' ? *v - 'A' + 'a' : *v) != *name)
+            return 0;
+    return !*v && !*name;
+}
+
+/* The console's factory video standard (XC_FACTORY_AV_REGION): NTSC-M at
+ * 60 Hz, the answer AvSendTVEncoderOption's AVPACK word already gave
+ * (kernel_hal.c), and the one xemu writes into a fresh console's EEPROM
+ * (hw/xbox/eeprom_generation.c, xbox_eeprom_generate: video_standard
+ * 0x00400100, "default North American and NTSC-M region settings"); MattSG's
+ * xboxrecomp test (f966c51f, MIT) reads the same word from an image.
+ * Always this: every port runs at 60 Hz (Ant, 2026-12-07), so no switch.
+ *
+ * XAPI's XGetVideoStandard reads this, and XGetVideoFlags clears the HDTV
+ * modes on PAL-I (kernel.h, XC_VIDEO). Unanswered, it came back 0, a
+ * standard no console has: HP3-Recompiled found Prisoner of Azkaban timing
+ * its frames at the PAL rate on an NTSC disc because of it
+ * (Barthes-Recompiled/HP3-Recompiled ecd59ade, src/kernel/kernel_xbox.c,
+ * MIT). */
+ULONG xbox_GetAvRegion(void)
+{
+    return XC_AV_REGION_NTSC_M;
+}
+
+/* The console's factory game region (XC_FACTORY_GAME_REGION): the bits of
+ * an XBE certificate's GameRegion, 1 North America, 2 Japan, 4 the rest of
+ * the world (xemu's struct xbe_certificate, xemu-xbe.h: m_game_region after
+ * the alternate title ids, +0xA0). A console runs only discs of its own
+ * region, so the faithful answer is one the running title's certificate
+ * allows; with several, North America first, in line with the NTSC-M
+ * standard above (and with XC_DVD_REGION's region 1, and xemu's fresh
+ * EEPROM, region 1). No certificate: North America. RECOMP_GAME_REGION
+ * overrides it, by name or number. After HP3-Recompiled's title_game_region
+ * (ecd59ade, MIT): Chamber of Secrets picks US English only when the
+ * region is 1, and with the 0 an unanswered query gave, its NTSC release
+ * played with the PAL release's UK English. */
+ULONG xbox_GetGameRegion(void)
+{
+    const char *v = recomp_env(RENV_GAME_REGION);
+    ULONG allowed = 0;
+
+    if (v && *v) {
+        char *end;
+        unsigned long n;
+        if (name_is(v, "na") || name_is(v, "usa") || name_is(v, "north_america"))
+            return XC_GAME_REGION_NA;
+        if (name_is(v, "japan") || name_is(v, "jp"))
+            return XC_GAME_REGION_JAPAN;
+        if (name_is(v, "world") || name_is(v, "europe") || name_is(v, "pal")
+            || name_is(v, "rest_of_world"))
+            return XC_GAME_REGION_RESTOFWORLD;
+        n = strtoul(v, &end, 0);
+        if (!*end && n)
+            return (ULONG)n;
+    }
+
+    /* The XBE header is mapped at XBOX_BASE_ADDRESS; +0x118 points to the
+     * certificate inside the header (kernel_bridge.c reads it the same way).
+     * No guest memory (a settings-only test): none. */
+    if (g_xbox_mem_offset) {
+        const uint8_t *mem = (const uint8_t *)g_xbox_mem_offset;
+        uint32_t magic, cert;
+        memcpy(&magic, mem + XBOX_BASE_ADDRESS, 4);
+        memcpy(&cert, mem + XBOX_BASE_ADDRESS + 0x118, 4);
+        if (magic == 0x48454258u /* "XBEH" */
+            && cert >= XBOX_BASE_ADDRESS && cert < XBOX_BASE_ADDRESS + 0x10000u)
+            memcpy(&allowed, mem + cert + 0xA0, 4);
+        allowed &= XC_GAME_REGION_NA | XC_GAME_REGION_JAPAN
+                 | XC_GAME_REGION_RESTOFWORLD;
+    }
+    return allowed ? allowed & (0u - allowed) : XC_GAME_REGION_NA;
 }
 
 /* Minutes east of UTC on the host now, daylight saving included. */
@@ -306,6 +391,17 @@ NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(
             memset(Value, 0, 4);
             if (Type) *Type = ValueIndex <= XC_TZ_DLT_DATE ? 3 : 4;
             if (ResultLength) *ResultLength = 4;
+        }
+        break;
+
+    case XC_FACTORY_AV_REGION:
+    case XC_FACTORY_GAME_REGION:
+        /* xbox_GetAvRegion / xbox_GetGameRegion above. */
+        if (ValueLength >= sizeof(ULONG)) {
+            *(PULONG)Value = ValueIndex == XC_FACTORY_AV_REGION
+                           ? xbox_GetAvRegion() : xbox_GetGameRegion();
+            if (Type) *Type = 4; /* REG_DWORD */
+            if (ResultLength) *ResultLength = sizeof(ULONG);
         }
         break;
 

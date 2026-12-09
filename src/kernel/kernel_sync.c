@@ -45,8 +45,14 @@ static DWORD xbox_nt_timeout_to_ms(PLARGE_INTEGER Timeout)
 
     /* Absolute: compute delta from now */
     LARGE_INTEGER now;
-    GetSystemTimeAsFileTime((LPFILETIME)&now);
-    now.QuadPart += (LONGLONG)(xbox_GuestSkewNs() / 100u);  /* the guest's clock */
+    /* Lockstep: the title's absolute times are on the system time it reads
+     * (kernel_hal.c), which is not the host's date there. */
+    if (xbox_LockstepMode() > 0) {
+        xbox_KeQuerySystemTime(&now);
+    } else {
+        GetSystemTimeAsFileTime((LPFILETIME)&now);
+        now.QuadPart += (LONGLONG)(xbox_GuestSkewNs() / 100u);  /* the guest's clock */
+    }
     LONGLONG diff = Timeout->QuadPart - now.QuadPart;
     if (diff <= 0)
         return 0;

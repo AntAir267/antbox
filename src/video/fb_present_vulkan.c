@@ -68,6 +68,7 @@
 #include "d3d/nv2a_vk_core.h"
 #include "recomp_env.h"
 #include "latency_trace.h"
+#include "timeline_trace.h"   /* RECOMP_TRACE=timeline */
 #include "d3d/nv2a_vk_glsl.h"
 #include "post_shaders.h"
 #include "hdr_shaders.h"      /* BO-244: the HDR maths shared by both presenters */
@@ -4037,6 +4038,7 @@ int fbv_present(SDL_Window *win, int k, uint32_t fw, uint32_t fh, int filter,
             }
         }
     }
+    uint64_t tl0 = xbox_TlNow(), tl1 = 0;   /* RECOMP_TRACE=timeline */
     nvk_queue_lock();
     r = vkQueueSubmit(C->queue, 1, &si, s_fence[s_fi]);
     if (r == VK_SUCCESS) {
@@ -4045,8 +4047,14 @@ int fbv_present(SDL_Window *win, int k, uint32_t fw, uint32_t fh, int filter,
                  s_sc_ext.width, s_sc_ext.height);
         nvk_submit_note(what);
     }
+    if (tl0) {
+        tl1 = xbox_HostNowNs();
+        xbox_TlSpan("vk submit", tl0, tl1, flip);
+    }
     pr = r == VK_SUCCESS ? vkQueuePresentKHR(C->queue, &pi) : r;
     nvk_queue_unlock();
+    if (tl0)                            /* FIFO: where the wait for the image shows */
+        xbox_TlSpan("vk present", tl1, xbox_HostNowNs(), flip);
     if (r == VK_SUCCESS) {
         uint64_t t = mono_ns();
         pthread_mutex_lock(&s_tm_mu);

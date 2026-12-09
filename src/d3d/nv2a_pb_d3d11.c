@@ -1081,10 +1081,7 @@ static void d3d11_on_clear(uint32_t param)
     rt = surface();
     if (!rt)
         return;
-    c[0] = (float)((g->clear_color >> 16) & 0xFF) / 255.0f;
-    c[1] = (float)((g->clear_color >> 8) & 0xFF) / 255.0f;
-    c[2] = (float)(g->clear_color & 0xFF) / 255.0f;
-    c[3] = (float)(g->clear_color >> 24) / 255.0f;
+    nv2a_clear_rgba(g->format, g->clear_color, c);   /* in the surface's format */
     clear_region(rt, g, c);
     rt->last_clear = ++s_seq;
     s_clears++;
@@ -2204,6 +2201,8 @@ static ID3D11PixelShader *setup_pixel(void)
             uint32_t m = (uint32_t)s_stage[n].mode;
             if (s_stage[n].raw_mode == 5)
                 m = 5;      /* CLIPPLANE reads 0, not NONE's (0, 0, 0, 1) */
+            else if (m == 3 && !s_stage[n].cube)
+                m = NV2A_TEXMODE_CUBE_2D;   /* a 2D texture at its face coordinates */
             else if (m && m != 4) m = 1;
             modes |= m << (5 * n);
         }

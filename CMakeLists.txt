@@ -49,6 +49,22 @@ add_compile_definitions(
 
 # Option to build examples
 
+# xboxrecomp_check_tls_refs(<target>): a port's MinGW build fails on a
+# .refptr read of a thread-local variable (cmake/check_tls_refs.cmake).
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_tls_refs.cmake)
+
+# Portable x87 maths: generated code's sin, cos, tan, atan2, log2, log1p and
+# expm1 (the lifted FSIN ... F2XM1) are musl's, built the same way on every
+# host, so Linux, Windows (MSVC/UCRT, MinGW) and the rest compute the same
+# bits and a title's state never depends on the host's libm (glibc and musl
+# disagree on 1 in 40 sines and 1 in 5 atan2s of everyday angles). Same speed
+# as glibc for everyday arguments, ~4x slower for |x| above ~1.6e6 (musl's
+# exact large reduction): tests/portable_math/portable_math_bench.c. OFF
+# gives the host's libm back, for A/B. Added before the print gate's
+# force-include: upstream code, built as it is.
+option(XBOXRECOMP_PORTABLE_MATH "Generated code's x87 transcendentals from musl, bit-identical on every host" ON)
+add_subdirectory(third_party/musl-math)
+
 # ── Runtime Libraries ─────────────────────────────────────────
 
 # Platform: Win32/NT type vocabulary + POSIX implementation of generic
@@ -190,6 +206,11 @@ target_link_libraries(xboxrecomp INTERFACE
 )
 if(XBOXRECOMP_ENHANCE)
     target_link_libraries(xboxrecomp INTERFACE xbox_enhance)
+endif()
+if(XBOXRECOMP_PORTABLE_MATH)
+    # Reaches the port's generated code through recomp_types.h.
+    target_compile_definitions(xboxrecomp INTERFACE RECOMP_PORTABLE_MATH=1)
+    target_link_libraries(xboxrecomp INTERFACE recomp_musl_math)
 endif()
 if(XBOXRECOMP_HAVE_OVERLAY)
     target_link_libraries(xboxrecomp INTERFACE xbox_overlay)

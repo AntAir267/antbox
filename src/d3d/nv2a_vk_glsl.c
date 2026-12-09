@@ -38,6 +38,7 @@
 #endif
 
 #include "recomp_env.h"
+#include "d3d8_glsl.h"
 #include "nv2a_pcache.h"
 #include "nv2a_backend_common.h"
 #include "../platform/xr_log.h"   /* the print gate (also force-included) */
@@ -297,4 +298,26 @@ int nvk_glsl_spirv(enum nvk_stage stage, const char *src, const uint32_t **words
     pthread_mutex_unlock(&s_lock);
     snprintf(err, errn, "SPIR-V cache: out of memory");
     return 0;
+}
+
+unsigned nvk_vsh_glsl_flags(void)
+{
+    static int flags = -1;
+    if (flags < 0) {
+        const struct nvk_core *c = nvk_core_get();
+        const char *fc = recomp_env(RENV_VSH_FC), *ex = recomp_env(RENV_VSH_EXACT);
+        unsigned f = 0;
+        if (c && !(fc && fc[0] == '0')) {
+            if (c->ftz32)
+                f |= D3D8_GLSL_DENORM_FTZ;
+            if (c->szinp32)
+                f |= D3D8_GLSL_SZ_INF_NAN;
+        }
+        if (ex && ex[0] != '0')
+            f |= D3D8_GLSL_VSH_EXACT;
+        if (!c)
+            return f;           /* no device yet: the device's part later */
+        flags = (int)f;
+    }
+    return (unsigned)flags;
 }

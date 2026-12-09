@@ -1,0 +1,38 @@
+{
+  "_comment": [
+    "Engines and middleware tools/xbe_parser reports (ident.py). An entry matches when at least `min` of its",
+    "markers are found. A marker is one of: {\"string\": s} ASCII bytes anywhere in the XBE (case-sensitive);",
+    "{\"regex\": r} a bytes regex anywhere in the XBE (its first group, if any, is reported as the version);",
+    "{\"section\": p} a section whose name starts with p. `status` says whether the markers were checked on a",
+    "title that uses the middleware (verified) or only taken from elsewhere (unverified): an unverified match",
+    "is a lead, not a finding. `evidence` says what the status rests on.",
+    "Marker lists start from Xrecomp's tools/xbe_ident/engines.json (MisterAlex95/Xrecomp 2127f534, MIT,",
+    "(c) 2026 sp00nz and the XRecomp Android contributors); statuses from our own",
+    "research notes (2026-12-07)."
+  ],
+  "middleware": [
+    {"name": "RenderWare", "kind": "engine", "status": "verified", "min": 1,
+     "evidence": "the $Id: //RenderWare/RW<nn>Active/rwsdk/... source-ID strings (tools/func_id/rw_identifier.py; test_rw_versions.py: RW36, RW37)",
+     "markers": [{"regex": "//RenderWare/(RW[0-9]+)Active/rwsdk/"}]},
+    {"name": "Bink", "kind": "middleware", "status": "verified", "min": 2,
+     "evidence": "Midtown Madness 3's XBE: BINK* sections and 'Copyright (C) 1994-2002 RAD Game Tools, Inc.'; 'RAD Game Tools' alone is also Miles, so two markers are needed",
+     "markers": [{"section": "BINK"}, {"string": "RAD Game Tools"}, {"string": "Bink"}]},
+    {"name": "Havok", "kind": "middleware", "status": "unverified", "min": 2,
+     "evidence": "Xrecomp's engines.json; no Havok XBE checked",
+     "markers": [{"string": "Havok"}, {"string": "hkBase"}, {"string": "hkMemory"}, {"string": "hkWorld"}]},
+    {"name": "Gamebryo / NetImmerse", "kind": "engine", "status": "unverified", "min": 2,
+     "evidence": "Xrecomp's engines.json (Ni* class names); no Gamebryo XBE checked",
+     "markers": [{"string": "NiNode"}, {"string": "NiAVObject"}, {"string": "NiTriShape"},
+                 {"string": "NiSourceTexture"}, {"string": "Gamebryo"}, {"string": "NetImmerse"}]},
+    {"name": "LithTech", "kind": "engine", "status": "unverified", "min": 2,
+     "evidence": "Xrecomp's engines.json (ILT* interface names); no LithTech XBE checked",
+     "markers": [{"string": "LithTech"}, {"string": "ILTClient"}, {"string": "ILTServer"}, {"string": "ILTCommon"}]},
+    {"name": "Miles Sound System", "kind": "middleware", "status": "unverified", "min": 1,
+     "evidence": "Xrecomp's engines.json; AIL_* are Miles' Windows API names, not checked on an Xbox title",
+     "markers": [{"string": "Miles Sound System"}]},
+    {"name": "Unreal Engine 2", "kind": "engine", "status": "unverified", "min": 2,
+     "evidence": "Xrecomp's engines.json (class strings); the package magic 0x9E2A83C1 (bytes C1 83 2A 9E) is in disc files, see --game-dir",
+     "markers": [{"string": "Engine.GameEngine"}, {"string": "UnrealScript"}, {"string": "Unreal Engine"},
+                 {"string": "Core.Object"}, {"string": "Engine.Actor"}]}
+  ]
+}

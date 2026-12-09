@@ -250,6 +250,12 @@ def main():
                              "not implement yet: the body still runs, only "
                              "the answer changes, and the emitted code is "
                              "inert unless RECOMP_FORCE_RETURN is set")
+    parser.add_argument("--api-fast", action="store_true",
+                        help="Hook the XDK functions xdk/api_fast.toml lets "
+                             "AntBox run natively (named here by "
+                             "tools.xdk.match): each tries its handler first. "
+                             "Inert unless RECOMP_DEBUG=api_fast (or the "
+                             "game's nv2a_api_fast_set) turns it on")
     parser.add_argument("--coalesce-functions", metavar="JSON", action="append",
                         help="Explicit owner bounds and false interior starts "
                              "to merge before translation; repeatable")
@@ -298,6 +304,27 @@ def main():
                              "only around calls and returns (translator.py, "
                              "_localize_registers): on Wreckless, 6%% less CPU "
                              "on the game thread")
+
+    parser.add_argument("--plain-mem", action="store_true",
+                        help="Plain (non-volatile, may_alias) guest memory "
+                             "accesses in the title's own .text functions, "
+                             "the guest base read once per function; XDK "
+                             "library sections stay volatile, NV2A USER-area "
+                             "accesses there are release-ordered, and every "
+                             "backward goto is a compiler barrier "
+                             "(translator.py, PLAIN_MEM_DECL). Off by default: "
+                             "a speed change still to be measured per game")
+
+    parser.add_argument("--join-flags", action="store_true",
+                        help="A join whose incoming edges set the flags "
+                             "differently, where a reader is still unanswered "
+                             "after the first-reader edge variable (a second "
+                             "reader, or one in a later block), reads its "
+                             "flags from g_eflags and each edge writes the "
+                             "bits needed there (translator.py "
+                             "_join_flag_plan). Changes only functions with "
+                             "such a `_flags` fallback. Off by default until "
+                             "games are checked with it")
 
     parser.add_argument("--reg-verify", action="store_true",
                         help="With register locals: check, at run time, every "
@@ -402,8 +429,17 @@ def main():
         patches=patches,
         mem_order=mem_order,
         reg_locals=args.reg_locals,
+        plain_mem=args.plain_mem,
+        join_flags=args.join_flags,
     )
     translator.translator.reg_verify = args.reg_verify
+    if args.api_fast:
+        from tools.xdk.api_fast import plan_xbe
+        hooks, notes, build = plan_xbe(args.xbe_path)
+        translator.translator.api_fast = hooks
+        print(f"API fast path (XDK {build}): {len(hooks)} hook(s)"
+              + "".join(f"\n  0x{h.va:08X} {h.name} -> {h.handler}" for h in hooks.values())
+              + "".join(f"\n  not hooked: {n}" for n in notes), file=sys.stderr)
     translator.observed_seeds = _load_observed_seeds(args.seeds)
 
     t_load = time.time() - t0
@@ -633,7 +669,10 @@ def _write_flag_fallbacks(translator, output_dir):
         json.dump(doc, f, indent=1)
         f.write("\n")
     print(f"Flag fallbacks: {doc['unique_sites']} unique sites "
-          f"({doc['emitted']} emitted), {doc['joins']} at joins ({path})",
+          f"({doc['emitted']} emitted), {doc['joins']} at joins"
+          + (f"; {doc['join_eflags']['blocks']} joins read g_eflags, written"
+             f" by {doc['join_eflags']['edges']} edges"
+             if doc["join_eflags"]["blocks"] else "") + f" ({path})",
           file=sys.stderr)
     if doc["observed_functions"]:
         print("  in observed seeds: " + ", ".join(doc["observed_functions"]),

@@ -115,6 +115,12 @@ uint32_t nv2a_texrep_apply(const uint8_t *guest, uint32_t color, uint32_t w,
                            uint32_t h, uint32_t pitch, uint32_t levels,
                            uint32_t *texels);
 
+/* Whether a texture of this shape could be one nv2a_texrep_apply replaces
+ * (a registered texture or HDR picture has the same color, w, h), without
+ * hashing it. A backend that would upload a texture without decoding it
+ * (the Vulkan backend's DXT as BC) decodes it instead when this says 1. */
+int nv2a_texrep_candidate(uint32_t color, uint32_t w, uint32_t h);
+
 /* The larger picture of the variant in use for a registered texture
  * (nv2a_texrep_variant.image_hi), and its scale; NULL when it has none. A
  * backend that can upload a texture larger than the title's asks after

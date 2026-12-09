@@ -185,6 +185,26 @@ static void test_virtual_memory(void)
     snprintf(d, sizeof d, "got 0x%08X, released 0x%08X", G32(pbase), base);
     check(G32(pbase) == base, "released region is reused", d);
 
+    /* A second release of the same region: NT says
+     * STATUS_MEMORY_NOT_ALLOCATED, and this used to say success. */
+    G32(pbase) = base;
+    G32(psize) = 0;
+    st = CALL(ORD_NTFREE, pbase, psize, 0x8000);
+    check(st == 0, "release the reused region", NULL);
+    G32(pbase) = base;
+    G32(psize) = 0;
+    st = CALL(ORD_NTFREE, pbase, psize, 0x8000);
+    snprintf(d, sizeof d, "status 0x%08X", st);
+    check(st == 0xC00000A0u, "a second MEM_RELEASE is MEMORY_NOT_ALLOCATED", d);
+    check(G32(pbase) == base && G32(psize) == 0,
+          "and writes nothing back", NULL);
+    /* Heap space never handed out (well above the bump pointer). */
+    G32(pbase) = 0x03F00000u;
+    G32(psize) = 0;
+    st = CALL(ORD_NTFREE, pbase, psize, 0x8000);
+    snprintf(d, sizeof d, "status 0x%08X", st);
+    check(st == 0xC00000A0u, "MEM_RELEASE of heap never handed out is refused", d);
+
     G32(pbase) = 0x00001000;
     G32(psize) = 0;
     st = CALL(ORD_NTFREE, pbase, psize, 0x8000);

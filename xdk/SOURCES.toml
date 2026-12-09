@@ -1,0 +1,137 @@
+# Where each XDK table came from. Read by tools/xdk (tables.py); the first table of a build is its primary,
+# the rest are matched after it. verified = signed from a title of that build; false = a proxy (signed from
+# another build's title and relabelled), matched at lower confidence until AntBox signs it from its own games
+# (tools/xdk/sign.py). All MIT, (c) 2026 TGP482 and the fork authors; licence text in xdk/LICENSE-XboxXBERecomp.txt.
+# Copied 2026-12-01 unchanged, except signatures.jcchikikomori.toml (a subset, see its header).
+# 5849/signatures.libc.toml (2026-12-07) is AntBox's: 4134 entries carried to 5849, see its header.
+# signed = where a table's signatures were taken: "game" (a title, the default) or "lib" (the build's libraries).
+# checked = "lib": every entry was also matched against the build's libraries (name, start, length, and
+# uniqueness in the library set); verified is then true. unverified = names that check found ambiguous or
+# not portable between titles; tools/xdk/match.py matches them at the lower confidence.
+
+[[table]]
+build = 3925
+file = "3925/signatures.toml"
+source = "https://github.com/hk21x/XboxXBERecomp"
+commit = "db977b4"
+verified = true
+note = "Project Gotham Racing (USA)"
+
+[[table]]
+build = 3948
+file = "3948/signatures.toml"
+source = "https://github.com/hk21x/XboxXBERecomp"
+commit = "db977b4"
+verified = true
+
+[[table]]
+build = 4039
+file = "4039/signatures.toml"
+source = "https://github.com/hk21x/XboxXBERecomp"
+commit = "db977b4"
+verified = true
+
+[[table]]
+build = 4134
+file = "4134/signatures.toml"
+source = "https://github.com/maxscipio/XboxXBERecomp"
+commit = "bdd6673"
+verified = false
+note = "added in d54570d as a Burnout-derived proxy for Gun Valkyrie: not signed from a 4134 title. Its C runtime part checked 2026-12-07 on Wreckless (4134): 187 of its 226 CRT signatures match one function each, 10 several"
+
+[[table]]
+build = 4361
+file = "4361/signatures.toml"
+source = "https://github.com/maxscipio/XboxXBERecomp"
+commit = "bdd6673"
+verified = false
+note = "added in 4437a38 as a Burnout-derived proxy for Gun Metal: not signed from a 4361 title"
+
+[[table]]
+build = 4531
+file = "4531/layout.toml"
+source = "https://github.com/maxscipio/XboxXBERecomp"
+commit = "bdd6673"
+verified = false
+note = "partial layout only (16d08b6, Splashdown); no signatures"
+
+[[table]]
+build = 4721
+file = "4721/signatures.toml"
+source = "https://github.com/jcchikikomori/XboxXBERecomp"
+commit = "b8845ef"
+verified = true
+note = "added in 73ac376"
+
+[[table]]
+build = 4831
+file = "4831/signatures.toml"
+source = "https://github.com/hk21x/XboxXBERecomp"
+commit = "db977b4"
+verified = true
+
+[[table]]
+build = 4928
+file = "4928/signatures.toml"
+source = "https://github.com/nczempin/XboxXBERecomp"
+commit = "6b93615"
+verified = true
+note = "added in 94bffe5"
+
+[[table]]
+build = 5455
+file = "5455/signatures.toml"
+source = "https://github.com/maxscipio/XboxXBERecomp"
+commit = "bdd6673"
+verified = true
+note = "Otogi: Myth of Demons (3d87dcb, 36430d3, 2fc35a4, f712781)"
+
+[[table]]
+build = 5659
+file = "5659/signatures.toml"
+source = "https://github.com/hk21x/XboxXBERecomp"
+commit = "db977b4"
+verified = true
+
+[[table]]
+build = 5849
+file = "5849/signatures.toml"
+source = "https://github.com/hk21x/XboxXBERecomp"
+commit = "db977b4"
+verified = true
+signed = "game"
+checked = "lib"
+unverified = ["CDirectSoundStream_AddRef", "CDirectSoundStream_Release", "D3DDevice_FlushVertexCache",
+              "SwitchToFiber", "WSAGetLastError", "XAudioDownloadEffectsImage", "XInputOpen", "XOnlineStartup"]
+note = "Splinter Cell Double Agent. Checked 2026-12-07: 232 of 257 signatures name the one function of that name (12 by link order), 10 crt_* the shared body after the entry stub of the function of that name, D3D_InitDefaultState D3D's state initialiser; renamed D3D_InternalAddRef -> D3D_InternalAddRefSurface, D3D_InternalRelease -> D3D_InternalReleaseSurface, XInitDevices -> USBD_Init (the function it jumps to); unverified: 3 have a twin with identical bytes, 5 reach a thread-local slot whose offset differs between titles; the Bink entries are not XDK code"
+
+[[table]]
+build = 5849
+file = "5849/signatures.jcchikikomori.toml"
+source = "https://github.com/jcchikikomori/XboxXBERecomp"
+commit = "b8845ef"
+verified = true
+signed = "game"
+checked = "lib"
+note = "names hk21x's 5849 table does not sign; checked 2026-12-07: all 3 hold"
+
+[[table]]
+build = 5849
+file = "5849/signatures.libc.toml"
+source = "xdk/4134/signatures.toml (maxscipio/XboxXBERecomp bdd6673)"
+commit = "bdd6673"
+verified = true
+signed = "game"
+checked = "lib"
+unverified = ["rtpiby2"]
+note = "C runtime only: 106 CRT signatures of the 4134 proxy that matched one function each in two 5849 titles (Ed, Edd n Eddy; Double-S.T.E.A.L 2), 2026-12-07; not signed from a 5849 title. Checked 2026-12-07 against LIBCMT: 105 name the one function of that name; rtpiby2 (9 bytes) has two unnamed twins. Against LIBC (single-threaded) 79 hold"
+
+[[table]]
+build = 5849
+file = "5849/signatures.lib.toml"
+source = "lib"
+commit = ""
+verified = true
+signed = "lib"
+checked = "lib"
+note = "AntBox's, 2026-12-07: 4213 functions the other 5849 tables do not sign (C runtime 652, XAPI 419, D3D8 559, DSOUND 767, XGRAPHICS 1816), each unique in the build's library set; matched in nine 5849 titles with no name lost and no disagreement left"

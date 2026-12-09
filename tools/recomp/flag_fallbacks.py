@@ -92,6 +92,13 @@ class FlagFallbacks:
     def __init__(self):
         self.sites = {}      # (insn address, cond) -> record
         self.emitted = 0     # every emitted consumer, alias copies included
+        # --join-flags: joins that read g_eflags, and the edges writing it.
+        self.join_blocks = 0
+        self.join_edges = 0
+
+    def note_joins(self, blocks, edges):
+        self.join_blocks += blocks
+        self.join_edges += edges
 
     def note_block(self, func_addr, func_name, bb, stmts, sources, known,
                    is_entry, merged):
@@ -156,6 +163,8 @@ class FlagFallbacks:
             "joins": len([r for r in self.sites.values()
                           if r["reason"].startswith("join: ")]),
             "observed_functions": in_observed,
+            "join_eflags": {"blocks": self.join_blocks,
+                            "edges": self.join_edges},
         }
 
     def to_json(self, observed=()):

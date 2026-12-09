@@ -48,6 +48,9 @@ int main(void) {
     }
     if(ok) ok=invoke(h,NULL,0,1) && g_eax==0x80000006u;
     if(ok) ok=invoke(h,"Save*",1,1) && g_eax==0;
+    /* A mask ending in ".*" matches a name with no dot (FindFirstFileW's reading). */
+    if(ok) ok=invoke(h,"Sav*.*",1,1) && g_eax==0 && e->FileNameLength==8 && !memcmp(e->FileName,"SaveSlot",8);
+    if(ok) ok=invoke(h,"Nope*.*",1,1) && g_eax==0x80000006u;
     if(ok) ok=invoke(h,"*",1,1) && g_eax==0 && e->FileNameLength==8 && !memcmp(e->FileName,"SaveSlot",8);
     if(ok) ok=invoke(h,"*",1,2) && g_eax==0xC0000003u;
     CloseHandle(h); RemoveDirectoryA(child); RemoveDirectoryA(path); VirtualFree(mem,0,MEM_RELEASE);

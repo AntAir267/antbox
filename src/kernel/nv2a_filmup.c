@@ -20,7 +20,7 @@ const char *nv2a_filmup_mode_name(int mode)
     return mode == NV2A_FILMUP_BEST ? "best" : mode == NV2A_FILMUP_CHEAP ? "cheap" : "off";
 }
 
-/* Off unless asked for (antbox): Ant's rule is that enhancements come from
+/* Off unless asked for (antbox): the project's rule is that enhancements come from
  * rendering, never from AI upscaling, and Best is FSRCNNX, a neural network.
  * takedawn's default was Best (Cheap on ARM). */
 int nv2a_filmup_default(void)

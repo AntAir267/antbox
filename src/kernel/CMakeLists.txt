@@ -15,6 +15,10 @@ set(KERNEL_SOURCES
     kernel_thread.c
     kernel_sync.c
     kernel_wake.c
+    kernel_wait_prof.c
+    wait_prof.c
+    memscan.c
+    guest_memscan.c
     kernel_hal.c
     kernel_prof.c
     kernel_pacing.c
@@ -45,6 +49,9 @@ set(KERNEL_SOURCES
     icall_feedback.c
     recomp_trace.c
     nv2a_pb_scan.c
+    nv2a_pb_writers.c
+    nv2a_pb_api.c
+    xbox_api_d3d.c
     nv2a_pb_exec.c
     nv2a_backend_common.c
     nv2a_texrep.c
@@ -68,12 +75,19 @@ foreach(f addr_is_reserved connecthostport igd_desc_parse minisoap minissdpc min
 endforeach()
 
 add_library(xbox_kernel STATIC ${KERNEL_SOURCES})
+# REG_RIP, dladdr, dl_iterate_phdr: before the force-included print gate pulls in libc headers.
+if(UNIX)
+    set_source_files_properties(nv2a_pb_writers.c PROPERTIES COMPILE_DEFINITIONS _GNU_SOURCE)
+endif()
 target_compile_definitions(xbox_kernel PRIVATE MINIUPNP_STATICLIB)
 target_include_directories(xbox_kernel PRIVATE ${MINIUPNPC_DIR}/include ${MINIUPNPC_DIR}/src)
 
 # The client's lobby additions (xnet_lobby.c): ctest xnet_lobby.
 add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/xnet_lobby
                  ${CMAKE_CURRENT_BINARY_DIR}/xnet_lobby)
+# RECOMP_TRACE=pb_writers (nv2a_pb_writers.c): ctest pb_writers.
+add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/pb_writers
+                 ${CMAKE_CURRENT_BINARY_DIR}/pb_writers)
 
 # The online peers' address choice (xnet_route.c): ctest xnet_route.
 add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/xnet_route

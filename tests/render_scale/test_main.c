@@ -240,6 +240,42 @@ int main(void)
     CHECK(nv2a_rt_reduce_draw(0, 0, 0, 0, 320, 240) == 0);
     CHECK(nv2a_rt_reduce_on(0) == 1);                                 /* on by default */
 
+    /* ---- the window clip (nv2a_win_clip): what the scissor holds, what
+     * is left to a per-fragment test, and the host-pixel windows ---- */
+    {
+        static struct nv2a_pb_gpu g;
+        struct nv2a_win_clip wc;
+        uint32_t dr[4], ctl[4], i;
+        float win[8][4];
+        g.clip_w = 640; g.clip_h = 480;
+        g.format = 0x128;                                     /* no AA */
+        CHECK(nv2a_draw_rect_wc(&g, dr, &wc) && wc.mode == 0 && dr[2] == 640 && dr[3] == 480);
+        g.win_clip_set = 1;                                   /* one window, 8 copies */
+        for (i = 0; i < 8; i++) { g.win_clip_h[i] = 10 | 137u << 16; g.win_clip_v[i] = 20 | 147u << 16; }
+        CHECK(nv2a_draw_rect_wc(&g, dr, &wc) && wc.mode == 0 && wc.n == 1);
+        CHECK(dr[0] == 10 && dr[1] == 20 && dr[2] == 138 && dr[3] == 148);  /* max inclusive */
+        g.win_clip_h[3] = 30 | 40u << 16; g.win_clip_v[3] = 30 | 40u << 16; /* inside: still exact */
+        CHECK(nv2a_draw_rect_wc(&g, dr, &wc) && wc.mode == 0 && dr[2] == 138);
+        g.win_clip_h[3] = 300 | 310u << 16;                   /* apart: the box, then a test */
+        CHECK(nv2a_draw_rect_wc(&g, dr, &wc) && wc.mode == 1 && wc.n == 2 && dr[2] == 311);
+        CHECK(nv2a_win_clip_pass(&wc, 12, 22) && nv2a_win_clip_pass(&wc, 305, 35));
+        CHECK(!nv2a_win_clip_pass(&wc, 200, 35) && !nv2a_win_clip_pass(&wc, 138, 22));
+        g.win_clip_type = 1;                                  /* exclusive: no box */
+        CHECK(nv2a_draw_rect_wc(&g, dr, &wc) && wc.mode == 2 && dr[0] == 0 && dr[2] == 640);
+        CHECK(!nv2a_win_clip_pass(&wc, 12, 22) && nv2a_win_clip_pass(&wc, 200, 35));
+        nv2a_win_clip_host(&wc, 640, 480, 1280, 960, win, ctl);
+        CHECK(ctl[0] == 2 && ctl[1] == 2 && win[0][0] == 20.0f && win[0][3] == 296.0f && win[2][2] == 0.0f);
+        for (i = 0; i < 8; i++) { g.win_clip_h[i] = 0xFFFu << 16; g.win_clip_v[i] = 0xFFFu << 16; }
+        CHECK(!nv2a_draw_rect_wc(&g, dr, &wc));               /* exclusive over everything */
+        g.win_clip_type = 0;
+        g.win_clip_h[0] = 5 | 4u << 16;                       /* max < min: holds nothing */
+        for (i = 0; i < 8; i++) g.win_clip_h[i] = g.win_clip_h[0];
+        CHECK(!nv2a_draw_rect_wc(&g, dr, &wc));
+        g.format = 0x2128;                                    /* SQUARE_OFFSET_4: 2x2 */
+        for (i = 0; i < 8; i++) { g.win_clip_h[i] = 10 | 19u << 16; g.win_clip_v[i] = 10 | 19u << 16; }
+        CHECK(nv2a_draw_rect_wc(&g, dr, &wc) && dr[0] == 20 && dr[2] == 40 && dr[3] == 40);
+    }
+
     printf("render_scale: all passed\n");
     return 0;
 }

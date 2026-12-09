@@ -4,6 +4,8 @@ CLI entry point for the function identification tool.
 Usage:
     py -3 -m tools.func_id "Burnout 3 Takedown/default.xbe" [-v]
     py -3 -m tools.func_id path/to/default.xbe --functions path/to/functions.json -v
+    py -3 -m tools.func_id default.xbe --xdk-sigs          (seed with XDK names, xdk_seeds.py)
+    py -3 -m tools.func_id default.xbe --xdk-names xdk.json
 """
 
 import argparse
@@ -12,7 +14,7 @@ import sys
 from .identify import run
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Identify RenderWare, CRT, and game functions in an Xbox XBE"
     )
@@ -41,14 +43,44 @@ def main():
         action="store_true",
         help="Print detailed progress"
     )
+    parser.add_argument(
+        "--xdk-sigs",
+        action="store_true",
+        help="Seed with the XDK library names the signature tables and OOVPAs "
+             "find in the XBE (tools/xdk; the disassembler's --xdk-sigs pass), "
+             "before any stage of our own"
+    )
+    parser.add_argument(
+        "--xdk-build", type=int, default=None,
+        help="With --xdk-sigs: use this build's tables instead of the image's own"
+    )
+    parser.add_argument(
+        "--xdk-names", metavar="JSON",
+        help="Seed with saved XDK names instead: tools.xdk.match --json or "
+             "tools.xdk.oovpa_match --json output, or a {\"0xVA\": \"name\"} map"
+    )
+    parser.add_argument(
+        "--xdk-min-confidence", choices=("high", "medium", "low"), default="high",
+        help="Lowest matcher confidence taken as a seed (default high: whole-body "
+             "byte matches and .XTLID)"
+    )
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     try:
         # Derive address ranges from the XBE being analyzed so classification
         # is per-title, not tied to the reference fallback layout.
         from . import config
         config.configure_from_xbe(args.xbe_path)
+
+        from . import xdk_seeds
+        xdk_names = None
+        floor = xdk_seeds.LEVELS[args.xdk_min_confidence]
+        if args.xdk_names:
+            xdk_names = xdk_seeds.load(args.xdk_names, floor)
+        elif args.xdk_sigs:
+            with open(args.xbe_path, "rb") as f:
+                xdk_names = xdk_seeds.run_matcher(f.read(), args.xdk_build, floor)
 
         summary = run(
             xbe_path=args.xbe_path,
@@ -57,6 +89,7 @@ def main():
             xrefs_path=args.xrefs,
             output_dir=args.output,
             verbose=args.verbose,
+            xdk_names=xdk_names,
         )
     except FileNotFoundError as e:
         print(f"Error: {e}", file=sys.stderr)

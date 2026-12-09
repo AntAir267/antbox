@@ -351,6 +351,14 @@ void xbox_WatchInit(void);
 #  define RECOMP_TLS _Thread_local
 #endif
 
+/* The indirect-call trace (templates/runtime/recomp_types.h): each thread's
+ * own ring and count, and the call that copies the calling thread's into the
+ * process-wide g_icall_trace / g_icall_trace_idx / g_icall_count that crash
+ * reports print. */
+extern RECOMP_TLS uint32_t g_icall_ring[16];
+extern RECOMP_TLS uint64_t g_icall_ring_count;
+void recomp_icall_trace_publish(void);
+
 /* SSE register storage, shared with the generated code. Defined in both this
  * header and templates/runtime/recomp_types.h -- a translation unit can end up
  * including both, so the guard keeps that from being a redefinition. Keep the
@@ -539,6 +547,13 @@ void xbox_HeapFree(uint32_t xbox_va);
  * the translated address describes the whole guest mapping.
  */
 uint32_t xbox_HeapBlockSize(uint32_t xbox_va);
+
+/**
+ * Nonzero when the address is heap space that no live block holds: space the
+ * heap handed out and took back, or has not handed out yet. A reservation
+ * above RAM (xbox_ReserveAlloc) is not heap space.
+ */
+int xbox_HeapIsFreeSpace(uint32_t xbox_va);
 
 /**
  * Get the file mapping handle for the Xbox memory region.

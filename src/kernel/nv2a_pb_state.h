@@ -134,6 +134,19 @@ struct nv2a_pb_gpu {
      * (nv2a_clear_box). */
     uint32_t clear_rect_h, clear_rect_v;
     int      clear_rect_set;
+    /* SET_WINDOW_CLIP_HORIZONTAL/VERTICAL[0..7] (0x02C0 + 4n, 0x02E0 + 4n)
+     * as sent, 1x pixels, min in bits 11:0, max in bits 27:16, the max
+     * inclusive, and SET_WINDOW_CLIP_TYPE (0x02B4: 0 inclusive, a fragment
+     * kept inside any window; 1 exclusive, dropped inside any) [verified:
+     * xemu pgraph/pgraph.c SET_WINDOW_CLIP_*, pgraph/glsl/psh.c, max + 1,
+     * its 8-window test; the Window_clip hardware goldens]. A write to window
+     * n also writes every window after it, as xemu's method does, so a title
+     * that sets window 0 alone has eight copies of it. win_clip_set 0 until
+     * sent. A pass drawing into part of the surface (Maximum Chase's 128x128
+     * reflection view in a corner of the back buffer) is held to it; the
+     * backends apply it through nv2a_win_clip (nv2a_backend_common.h). */
+    uint32_t win_clip_h[8], win_clip_v[8], win_clip_type;
+    int      win_clip_set;
     uint32_t clears, unhandled_total;
     uint32_t flip_read, flip_write, flip_modulo, flips;
     uint32_t tris_drawn, tris_skipped_offscreen, batches_untransformed;
@@ -176,10 +189,23 @@ struct nv2a_pb_vsh {
     uint32_t cload;
     uint32_t mode;
     int      cxt_write;
+    /* Fixed-function texture coordinates per stage: SET_TEXGEN_S/T/R/Q
+     * (0x03C0 + 16 * stage, GL enums: 0 off, 0x2400 eye linear, 0x2401
+     * object linear, 0x2402 sphere map, 0x8511 normal map, 0x8512
+     * reflection map) and SET_TEXTURE_MATRIX_ENABLE (0x0420 + 4 * stage). */
+    uint32_t texgen[4][4];
+    uint32_t texmat_en[4];
+    uint32_t normalize_en;   /* SET_NORMALIZATION_ENABLE (0x03A4) */
+    /* Fixed-function skinning and lighting (xemu NV_PGRAPH_CSV0_C/D):
+     * SET_SKIN_MODE (0x0328), SET_LIGHTING_ENABLE (0x0314),
+     * SET_LIGHT_ENABLE_MASK (0x03BC, two bits a light), SET_COLOR_MATERIAL
+     * (0x0298). The light colours and geometry: nv2a_pb_exec.c s_fflt. */
+    uint32_t skin_mode, lighting_en, light_mask, color_material;
     float    vp_off[4], vp_scale[4];
     float    inl[NV_VERTEX_ATTRS][4];   /* SET_VERTEX_DATA* current values */
     int      cull_enable, depth_enable, depth_mask;
     uint32_t cull_face, front_face, depth_func;
+    uint32_t shade_mode;     /* SET_SHADE_MODE (0x037C): 0x1D00 flat, else smooth */
     uint32_t zeta_offset, zclear;
     /* Register combiners and the texture shader, as last programmed. */
     uint32_t rc_cicw[8], rc_aicw[8], rc_cocw[8], rc_aocw[8];
@@ -225,6 +251,16 @@ struct nv2a_pb_vsh {
      * 1 clamp), as xemu keeps them (BO-332); clip_set once either is set. */
     uint32_t zminmax;                  /* clip_min and clip_max are the floats above */
     int      clip_set;
+    /* Points, as xemu keeps them: SET_POINT_SIZE (0x43C, 1/8 pixels, at
+     * most 0x1FF, not taken inside BEGIN/END), SET_POINT_PARAMS_ENABLE
+     * (0x318), SET_POINT_SMOOTH_ENABLE (0x31C: a point list is a sprite,
+     * stage 3 reading the point coordinate) and SET_POINT_PARAMS (0xA30,
+     * eight floats). ff_prog: the batch is the fixed-function transform run
+     * as a program (nv2a_vsh_ff_program), so its oPts.x is the eye distance
+     * for the point-size formula, not a size. */
+    uint32_t point_size, point_params_en, point_smooth_en;
+    float    point_params[8];
+    int      ff_prog;
     /* survey */
     uint32_t prog_dwords, prog_loads, prog_starts, const_dwords, const_loads;
     uint32_t mode_sets, ff_matrix_dwords, vp_dwords;
@@ -269,6 +305,14 @@ int nv2a_pb_exec_run(uint32_t method, const uint32_t *w, uint32_t n);
  * the run starts in), 0 for another method, before the executor's first
  * method, or with RECOMP_DEBUG=pb_imm=0. */
 uint32_t nv2a_pb_exec_imm(uint32_t method, const uint32_t *w, uint32_t n);
+/* The same for SET_TRANSFORM_CONSTANT (0x0B80..0x0BFC): n parameter words w
+ * of one header on subchannel 0 from `method`, incrementing (noninc 0: the
+ * words up to the end of the range are taken) or not (all n, each to the
+ * same component), as vsh_method would take them one at a time: the same
+ * c[cload][] stores, cload moved on after component 3, const_dwords
+ * counted. Returns how many it took, 0 for another method, before the
+ * executor's first method, or with RECOMP_DEBUG=pb_const=0. */
+uint32_t nv2a_pb_exec_const(uint32_t method, int noninc, const uint32_t *w, uint32_t n);
 const struct nv2a_pb_vsh *nv2a_pb_vsh_state(void);
 const uint32_t *nv2a_pb_tex_regs(void);       /* NV_TEX_REGS words */
 const uint8_t  *nv2a_pb_tex_regs_set(void);   /* 1 where the title wrote one */

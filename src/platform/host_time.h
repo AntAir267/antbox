@@ -112,6 +112,63 @@ void     xbox_GuestSleepNs(uint64_t ns);
  * a log line. */
 void     xbox_TimeWarpStats(uint64_t *skipped_ns, uint64_t *jumps);
 
+/* ── Lockstep: the guest's clock kept by the vblanks a run releases ──
+ *
+ * RECOMP_DEBUG=lockstep=1|2, a test mode for the determinism gate
+ * (docs/pipeline/lockstep.md). The game's core must reach the same state
+ * tick for tick whatever the renderer costs, so the guest's time is made a
+ * function of the frames shown, not of the host's clock:
+ *
+ *   - it is a time warp (xbox_TimeWarpOn is 1), so a flip held for its
+ *     vblank moves the clock to that vblank at once: a fast renderer does
+ *     not wait;
+ *   - and the clock does not pass the next vblank's edge until a held flip
+ *     asks for it (xbox_TimeWarpTo, from xbox_VblankWaitUntil): a slow
+ *     renderer does not let the title's time run on without it. Each such
+ *     release is one tick; it comes with one vblank.
+ *
+ * Between releases, lockstep=1 holds the clock still (every read in a tick
+ * gives the same value: the most deterministic, for a title that sleeps or
+ * waits on the vblank between frames); lockstep=2 lets it run at the host's
+ * rate up to 1 ns before the next edge (for a title that spins on the clock
+ * inside a frame; reads within a tick then vary). Either way, when no
+ * release comes for lockstep_hold ms (default 500: a load that flips
+ * nothing, a title that waits for a vblank without a flip), the clock runs
+ * at the host's rate until the next release, and that tick is flagged in
+ * the trace as not lockstepped.
+ *
+ * The guest's clock starts a day ahead of the host's (so a clock that falls
+ * behind is still the host's plus a skew that is not negative), and implies
+ * detseed (kernel_hal.c): every clock the title reads is then the same
+ * function of the ticks in every run. Off unless set; while off each guest
+ * clock read costs one more load and branch. */
+/* 0 off, 1 held between ticks, 2 clamped to the next edge. */
+int      xbox_LockstepMode(void);
+/* Host ns at which the lockstep clock started (its guest time is that plus
+ * the day ahead); detseed's origin under lockstep. */
+uint64_t xbox_LockstepOriginNs(void);
+/* Ticks released so far. */
+uint64_t xbox_LockstepTicks(void);
+/* The guest time of the last release, in ms since the start: constant
+ * through a tick, for what is latched per tick (a pad script's steps).
+ * 0 when lockstep is off. */
+int      xbox_LockstepTickMs(uint64_t *ms);
+/* The guest clock in ns since the start (the day ahead included): for a
+ * clock whose own origin is not the start (rdtsc, the system time). 0 when
+ * lockstep is off. */
+int      xbox_LockstepElapsedNs(uint64_t *ns);
+/* The next vblank edge on the guest clock (xbox_VblankNextDue): lockstep=2
+ * runs up to it. */
+void     xbox_LockstepNextEdge(uint64_t guest_ns);
+/* Called at each release, before the clock moves, on the thread that
+ * releases (the executor's flip hold), with the tick that ends and
+ * LOCKSTEP_FLAG_FREE when the clock ran free during it. lockstep.c hashes
+ * the declared state here. One hook; NULL removes it. */
+#define LOCKSTEP_FLAG_UNSETTLED 1u  /* the state still changed when the settle wait ran out */
+#define LOCKSTEP_FLAG_FREE      2u  /* the hold ran out in this tick: its clock was the host's */
+#define LOCKSTEP_FLAG_POINT     4u  /* hashed at the title's own point (xbox_LockstepHashPoint) */
+void     xbox_LockstepSetTickHook(void (*fn)(uint64_t tick, unsigned flags));
+
 #ifdef __cplusplus
 }
 #endif

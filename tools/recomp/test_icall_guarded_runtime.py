@@ -74,6 +74,10 @@ typedef void (*recomp_func_t)(void);
 #define ICALL_TRACE_SIZE 16
 volatile uint32_t g_icall_trace[ICALL_TRACE_SIZE], g_icall_trace_idx;
 volatile uint64_t g_icall_count;
+uint32_t g_icall_ring[ICALL_TRACE_SIZE]; uint64_t g_icall_ring_count;
+#define RECOMP_ICALL_RECORD(va) \
+    ((void)(g_icall_ring[(uint32_t)g_icall_ring_count++ & (ICALL_TRACE_SIZE-1)] = (va)))
+#define RECOMP_ICALL_TRACE_PUBLISH() ((void)0)
 uint32_t g_xbox_code_lo = 0x00010000u, g_xbox_code_hi = 0x00020000u;
 uint32_t g_esp, eax, g_ebp, g_seh_ebp;
 #define esp g_esp

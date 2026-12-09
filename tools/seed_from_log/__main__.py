@@ -51,6 +51,11 @@ LOG_PATTERNS = [
     # Unresolved indirect call, from the RECOMP_ICALL dispatch failure path.
     (re.compile(r"Failed to resolve VA (0x[0-9A-Fa-f]+)"),
      "Indirect-call target observed at runtime"),
+    # A lifted stub reached at runtime (translator.py RECOMP_STUB_HIT):
+    # "[STUB] unresolved 0x%08X reached". TD2002 found four this way
+    # (2026-12-07) that the ICALL pattern missed.
+    (re.compile(r"\[STUB\] unresolved (0x[0-9A-Fa-f]+) reached"),
+     "Unresolved stub reached at runtime"),
     # PsCreateSystemThreadEx handed a routine with no dispatch entry. Nothing
     # in the image calls this address, so only a run can reveal it.
     (re.compile(r"start routine (0x[0-9A-Fa-f]+) not found in dispatch"),

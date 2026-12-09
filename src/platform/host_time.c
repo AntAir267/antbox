@@ -8,6 +8,7 @@
  * POSIX: CLOCK_MONOTONIC and nanosleep.
  */
 #include "host_time.h"
+#include "recomp_env.h"
 #include <stdio.h>
 
 #ifdef _WIN32
@@ -350,18 +351,226 @@ void xbox_TimeWarpEnable(unsigned max_speed)
     s_warp = 1;
 }
 
+/* ── Lockstep (host_time.h) ──
+ *
+ * The clock is base + what has passed since the last release, bounded:
+ * nothing (lockstep=1) or up to 1 ns before the next edge (lockstep=2),
+ * plus everything past the hold. All of it under one lock: a test mode, so
+ * a lock per clock read is cheap enough, and the pair (base, at) is never
+ * read torn. */
+#define LS_AHEAD_NS (86400ull * 1000000000ull)   /* a day: see host_time.h */
+
+static volatile int s_ls = -1;   /* -1: not looked at yet; 0 off; 1; 2 */
+static uint64_t s_ls_origin;     /* host ns at the start */
+static uint64_t s_ls_base;       /* guest ns at the last release */
+static uint64_t s_ls_at;         /* host ns of the last release */
+static uint64_t s_ls_tick_base;  /* guest ns the last release moved it to */
+static uint64_t s_ls_next;       /* the next vblank edge, guest ns (lockstep=2) */
+static uint64_t s_ls_seen;       /* the latest value given: never backwards */
+static uint64_t s_ls_hold_ns;
+static uint64_t s_ls_ticks;
+static int s_ls_free;            /* the hold ran out in this tick */
+static unsigned s_ls_free_logged;
+static void (*s_ls_hook)(uint64_t tick, unsigned flags);
+
+#ifdef _WIN32
+static SRWLOCK s_ls_mu = SRWLOCK_INIT;
+#define ls_lock()    AcquireSRWLockExclusive(&s_ls_mu)
+#define ls_unlock()  ReleaseSRWLockExclusive(&s_ls_mu)
+#else
+static pthread_mutex_t s_ls_mu = PTHREAD_MUTEX_INITIALIZER;
+#define ls_lock()    pthread_mutex_lock(&s_ls_mu)
+#define ls_unlock()  pthread_mutex_unlock(&s_ls_mu)
+#endif
+
+int xbox_LockstepMode(void)
+{
+    int m = s_ls;
+
+    if (m >= 0)
+        return m;
+    ls_lock();
+    if (s_ls < 0) {
+        const char *v = recomp_env(RENV_LOCKSTEP);
+        m = v ? (int)recomp_env_int(RENV_LOCKSTEP, 0) : 0;
+        if (m == 1 || m == 2) {
+            long hold = recomp_env_int(RENV_LOCKSTEP_HOLD, 500);
+            s_ls_hold_ns = (uint64_t)(hold > 0 ? hold : 500) * 1000000u;
+            s_ls_origin = s_ls_at = xbox_HostNowNs();
+            s_ls_base = s_ls_tick_base = s_ls_seen = s_ls_origin + LS_AHEAD_NS;
+            xbox_TimeWarpEnable(0);
+            fprintf(stderr, "[LOCKSTEP] on (%s): the guest's clock moves one vblank per"
+                    " flip released; hold %ld ms\n",
+                    m == 1 ? "held between ticks" : "clamped to the next edge",
+                    (long)(s_ls_hold_ns / 1000000u));
+            fflush(stderr);
+        } else {
+            if (v && *v && m != 0)
+                fprintf(stderr, "[LOCKSTEP] lockstep=%s: not 1 or 2, off\n", v);
+            m = 0;
+        }
+        s_ls = m;
+    }
+    m = s_ls;
+    ls_unlock();
+    return m;
+}
+
+/* Under ls_lock. */
+static uint64_t ls_now_locked(uint64_t host)
+{
+    uint64_t e = host > s_ls_at ? host - s_ls_at : 0;
+    uint64_t cap = (s_ls == 2 && s_ls_next > s_ls_base) ? s_ls_next - s_ls_base - 1 : 0;
+    uint64_t v = s_ls_base + (e < cap ? e : cap);
+
+    if (e > s_ls_hold_ns) {
+        v += e - s_ls_hold_ns;
+        if (!s_ls_free) {
+            s_ls_free = 1;
+            if (s_ls_free_logged++ < 20) {
+                fprintf(stderr, "[LOCKSTEP] tick %llu: no vblank released for %llu ms; the"
+                        " clock runs at the host's rate until the next (a load that flips"
+                        " nothing, or a vblank waited for without a flip)\n",
+                        (unsigned long long)s_ls_ticks,
+                        (unsigned long long)(s_ls_hold_ns / 1000000u));
+                fflush(stderr);
+            }
+        }
+    }
+    if (v < s_ls_seen)
+        v = s_ls_seen;
+    else
+        s_ls_seen = v;
+    return v;
+}
+
+static uint64_t ls_now(void)
+{
+    uint64_t g;
+    ls_lock();
+    g = ls_now_locked(xbox_HostNowNs());
+    ls_unlock();
+    return g;
+}
+
+uint64_t xbox_LockstepOriginNs(void)
+{
+    return xbox_LockstepMode() > 0 ? s_ls_origin : 0;
+}
+
+uint64_t xbox_LockstepTicks(void)
+{
+    uint64_t t;
+    if (xbox_LockstepMode() <= 0)
+        return 0;
+    ls_lock();
+    t = s_ls_ticks;
+    ls_unlock();
+    return t;
+}
+
+int xbox_LockstepTickMs(uint64_t *ms)
+{
+    if (xbox_LockstepMode() <= 0)
+        return 0;
+    ls_lock();
+    *ms = (s_ls_tick_base - s_ls_origin) / 1000000u;
+    ls_unlock();
+    return 1;
+}
+
+int xbox_LockstepElapsedNs(uint64_t *ns)
+{
+    if (xbox_LockstepMode() <= 0)
+        return 0;
+    *ns = ls_now() - s_ls_origin;
+    return 1;
+}
+
+void xbox_LockstepNextEdge(uint64_t guest_ns)
+{
+    if (xbox_LockstepMode() <= 0)
+        return;
+    ls_lock();
+    s_ls_next = guest_ns;
+    ls_unlock();
+}
+
+void xbox_LockstepSetTickHook(void (*fn)(uint64_t tick, unsigned flags))
+{
+    ls_lock();
+    s_ls_hook = fn;
+    ls_unlock();
+}
+
+/* A held flip asks for the vblank at `due`: the tick ends (the hook hashes
+ * it, before anything moves), then the clock goes to the edge and the
+ * sleepers wake. A due the clock has already reached releases nothing. */
+static void ls_release(uint64_t due)
+{
+    void (*hook)(uint64_t, unsigned);
+    uint64_t h, g, tick;
+    unsigned flags;
+
+    ls_lock();
+    g = ls_now_locked(xbox_HostNowNs());
+    if (due <= g) {
+        ls_unlock();
+        return;
+    }
+    tick = s_ls_ticks;
+    flags = s_ls_free ? LOCKSTEP_FLAG_FREE : 0;
+    hook = s_ls_hook;
+    ls_unlock();
+    if (hook)
+        hook(tick, flags);
+    ls_lock();
+    h = xbox_HostNowNs();
+    g = ls_now_locked(h);
+    s_ls_base = s_ls_tick_base = due > g ? due : g;
+    s_ls_at = h;
+    s_ls_ticks++;
+    s_ls_free = 0;
+    if (s_ls_base > s_ls_seen)
+        s_ls_seen = s_ls_base;
+    ls_unlock();
+    /* Under the warp lock: a sleeper between its look at the clock and its
+     * wait holds it, so the wake cannot fall in between. */
+    warp_lock();
+    warp_wake();
+    warp_unlock();
+}
+
 int xbox_TimeWarpOn(void)
 {
+    if (s_ls < 0)
+        xbox_LockstepMode();
     return s_warp;
 }
 
 uint64_t xbox_GuestSkewNs(void)
 {
+    if (s_ls && xbox_LockstepMode() > 0) {
+        uint64_t h, g;
+        ls_lock();
+        h = xbox_HostNowNs();
+        g = ls_now_locked(h);
+        ls_unlock();
+        return g > h ? g - h : 0;
+    }
     return s_skew_ns;
 }
 
 uint64_t xbox_GuestNowNs(void)
 {
+    if (s_ls && xbox_LockstepMode() > 0) {
+        uint64_t h, g;
+        ls_lock();
+        h = xbox_HostNowNs();
+        g = ls_now_locked(h);
+        ls_unlock();
+        return g > h ? g : h;    /* as host + xbox_GuestSkewNs */
+    }
     return xbox_HostNowNs() + s_skew_ns;
 }
 
@@ -371,6 +580,10 @@ void xbox_TimeWarpTo(uint64_t guest_ns)
 
     if (!s_warp)
         return;
+    if (s_ls > 0) {
+        ls_release(guest_ns);
+        return;
+    }
     warp_lock();
     host = xbox_HostNowNs();
     now = host + s_skew_ns;
@@ -402,7 +615,7 @@ void xbox_GuestSleepUntilNs(uint64_t guest_ns)
 {
     uint64_t now;
 
-    if (!s_warp) {
+    if (!xbox_TimeWarpOn()) {
         now = xbox_HostNowNs();
         if (guest_ns > now)
             xbox_HostSleepNs(guest_ns - now);
@@ -411,8 +624,13 @@ void xbox_GuestSleepUntilNs(uint64_t guest_ns)
     /* The clock is only moved under the lock, so a jump cannot slip in
      * between the look at it and the wait. */
     warp_lock();
-    while ((now = xbox_HostNowNs() + s_skew_ns) < guest_ns) {
+    while ((now = xbox_GuestNowNs()) < guest_ns) {
         uint64_t d = guest_ns - now;
+        /* Lockstep: the clock moves by releases (which wake this) and past
+         * the hold; it may sit 1 ns short of an edge, so no wait shorter
+         * than a millisecond, and none past the hold's reach. */
+        if (s_ls > 0)
+            d = d < 1000000u ? 1000000u : d > 100000000u ? 100000000u : d;
 #ifdef _WIN32
         /* Whole milliseconds, rounded up: a sleeper is woken by the jump it
          * waits for, and is otherwise late by under a millisecond. */
@@ -434,7 +652,7 @@ void xbox_GuestSleepUntilNs(uint64_t guest_ns)
 
 void xbox_GuestSleepNs(uint64_t ns)
 {
-    if (!s_warp)
+    if (!xbox_TimeWarpOn())
         xbox_HostSleepNs(ns);
     else
         xbox_GuestSleepUntilNs(xbox_GuestNowNs() + ns);

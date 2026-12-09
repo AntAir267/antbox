@@ -51,7 +51,10 @@ struct nvk_core {
     int                              demote;         /* shaderDemoteToHelperInvocation on: SPIR-V 1.6's discard */
     float                            max_aniso;      /* samplerAnisotropy on: the limit; else 0 */
     int                              bc;             /* textureCompressionBC on: BC1/BC3 images (texture packs, BO-312) */
+    int                              bc_dxt;         /* and BC1, BC2, BC3 sampled, filtered, copied to: guest DXT1/3/5 uploaded as they are (tex_bc) */
     int                              depth_clamp;    /* depthClamp and shaderClipDistance on: the title's clip range, not the far plane (BO-332) */
+    int                              ftz32;          /* shaderDenormFlushToZeroFloat32: shaders may flush 32-bit denormals */
+    int                              szinp32;        /* shaderSignedZeroInfNanPreserveFloat32 */
     char                             name[256];
 };
 
@@ -199,6 +202,9 @@ void nvk_image_free(struct nvk_image *im);
 /* A cube image (six layers) of side x side and its cube view. */
 int  nvk_image_new_cube(struct nvk_image *im, VkFormat fmt, uint32_t side, uint32_t levels,
                         VkImageUsageFlags usage);
+/* A 3D image of w x h x d (a volume texture) and its 3D view. */
+int  nvk_image_new_3d(struct nvk_image *im, VkFormat fmt, uint32_t w, uint32_t h, uint32_t d,
+                      uint32_t levels, VkImageUsageFlags usage);
 
 /* One image layout transition (synchronization2), with the stages and
  * accesses each layout is used with in this renderer. aspect 0: colour. */

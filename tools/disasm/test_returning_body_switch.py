@@ -47,6 +47,9 @@ class Image:
     def get_section_data(self, section):
         return self.data
 
+    def get_decode_data(self, section):
+        return self.get_section_data(section)
+
     def read_bytes_at_va(self, addr, size):
         return self.data[addr - BASE:addr - BASE + size]
 

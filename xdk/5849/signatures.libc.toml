@@ -1,0 +1,131 @@
+# XDK library signatures read by xbe_symbols, written by xbe_symbols in sign mode. No library bytes stored.
+# [symbols] name = {sec, len, hash, calls, deep, count, nth}: hash of len bytes from the function start in
+# section sec, image addresses and rel32 targets masked; calls = [len, hash, calls] of each rel32 call or
+# jump target outside it, in order, two levels deep; deep = lookalikes exist, so the callees' callees must
+# match too; count and nth pick one of identical functions by link order; xtlid = its .XTLID export id,
+# used when the bytes match nothing. {} = no signature, stays 0.
+# k = its constants, sorted: immediates and displacements of instructions that do not use the stack, when
+# not an image address, a branch target or below 0x40; an address inside .text counts in a library section,
+# which holds no such pointer. ret = stack bytes its rets pop, regs = registers it reads before it writes
+# them. A function the bytes do not find is matched by k; ret and regs then show a changed convention.
+# [anchors] functions only used to find data. [data] in = function, insn = instruction index, op = operand,
+# xtlid = the id .XTLID lists the address under, used when in finds nothing.
+# C runtime (LIBC/LIBCMT) signatures for XDK 5849, in hk21x's format. No library bytes stored.
+# Entries copied unchanged from xdk/4134/signatures.toml (maxscipio/XboxXBERecomp bdd6673, MIT, (c) 2026 TGP482
+# and the fork authors; a Burnout-derived proxy table): the CRT names of xdk/crt_names.toml that the 5849 tables
+# do not sign and whose 4134 signature matched exactly one function, by masked bytes and callees, in each of two
+# 5849 titles (Ed, Edd n Eddy and Double-S.T.E.A.L: The Second Clash), 2026-12-07, tools/xdk find_by_bytes.
+# An extra table of 5849 (xdk/SOURCES.toml): matched after the primary, at the extra tables' lower confidence.
+# Checked 2026-12-07 on the build itself: 105 of 106 hold (xdk/SOURCES.toml, checked and unverified).
+
+[symbols]
+CIpow_default = {sec = ".text", len = 0x19, hash = "0x7AC86B83BAA48AA7", calls = [[0x1C5, "0x1FBDF1CEC7DD4478", [[0x17, "0xF81CE75911DCA1F"], [0x43, "0xC183DE6D8075AD7B"], [0x15, "0x757C8F706D6E0101"], [0xD, "0x2C9670118DBFA776"], [0xA3, "0x9D93B46C954327E1"], [0xD, "0x2C9670118DBFA776"], [0x17, "0x940B754406130E3A"], [0x43, "0xC183DE6D8075AD7B"], [0x43, "0xC183DE6D8075AD7B"], [0x152, "0x35E33A1ED25339AA"], [0xD, "0x2C9670118DBFA776"], [0x28, "0x6657862FD2372AE"], [0xD, "0x2C9670118DBFA776"], [0xD, "0x2C9670118DBFA776"], [0xD, "0x2C9670118DBFA776"], [0x28, "0x6657862FD2372AE"]]]], ret = 0, regs = []}
+CopyMan = {sec = ".text", len = 0x1B, hash = "0x9E4483F6824CF80", ret = 0, regs = []}
+IncMan = {sec = ".text", len = 0x4D, hash = "0x161017ED48BC1714", calls = [[0x21, "0xCE4225FD9BABA015", []], [0x21, "0xCE4225FD9BABA015", []]], ret = 0, regs = []}
+IsZeroMan = {sec = ".text", len = 0x19, hash = "0x1F5787B1A2D869EE", ret = 0, regs = []}
+NLG_Notify = {sec = ".text", len = 0x18, hash = "0x36CE8BD0993E4673", ret = 4, regs = ["eax", "ebp"]}
+RoundMan = {sec = ".text", len = 0x72, hash = "0x7B7C3D6837B05A00", calls = [[0x32, "0x3DFED141466C410", []], [0x4D, "0x161017ED48BC1714", [[0x21, "0xCE4225FD9BABA015"], [0x21, "0xCE4225FD9BABA015"]]]], ret = 0, regs = []}
+SEH_epilog = {sec = ".text", len = 0x11, hash = "0xE9D4E501BB73B97B", ret = 0, regs = ["ebp"]}
+ShrMan = {sec = ".text", len = 0x7B, hash = "0x9A74629B2BF06803", ret = 0, regs = ["edi"]}
+ZeroTail = {sec = ".text", len = 0x32, hash = "0x3DFED141466C410", ret = 0, regs = []}
+abnormal_termination = {sec = ".text", len = 0x23, hash = "0x88F949E7DF3910F4", ret = 0, regs = []}
+add_12 = {sec = ".text", len = 0x5E, hash = "0x98E9DAA1E8722673", calls = [[0x21, "0xCE4225FD9BABA015", []], [0x21, "0xCE4225FD9BABA015", []], [0x21, "0xCE4225FD9BABA015", []], [0x21, "0xCE4225FD9BABA015", []]], ret = 0, regs = []}
+addl = {sec = ".text", len = 0x21, hash = "0xCE4225FD9BABA015", ret = 0, regs = []}
+alldiv = {sec = ".text", len = 0xAA, hash = "0x26810E04323EEB4A", ret = 16, regs = []}
+allmul = {sec = ".text", len = 0x34, hash = "0xD5693061AEFA35A4", ret = 16, regs = []}
+atexit = {sec = ".text", len = 0x12, hash = "0x9AA5A05D746C5AA", calls = [[0x32, "0x26789A6170C764F4", [[0x39, "0x39250D33293ED50B"], [0x9, "0xB35FB80A4BFD39D9"], [0x80, "0xFD22BDB395056A86"], [0x6, "0xDB62580F89088CF7"], [0x11, "0xE9D4E501BB73B97B"]]]], ret = 0, regs = []}
+atof = {sec = ".text", len = 0x5C, hash = "0x854065810A84F7F2", calls = [[0x21, "0x6A342EE70F7ED5A6", []], [0x85, "0x862069D0D592C4E2", [[0x447, "0x176D220CFC66B4B3"], [0x16, "0x17AFD6D22F0FFE5E"]]]], ret = 0, regs = []}
+aulldiv = {sec = ".text", len = 0x68, hash = "0xB72F9864096CBF15", ret = 16, regs = []}
+aulldvrm = {sec = ".text", len = 0x95, hash = "0xCFE19059AF25E4A7", ret = 16, regs = []}
+aullrem = {sec = ".text", len = 0x75, hash = "0xE87864F6016317DA", ret = 16, regs = []}
+aullshr = {sec = ".text", len = 0x1F, hash = "0xA26D3A3C70FBFF53", k = [0x40], ret = 0, regs = ["eax", "ecx", "edx"]}
+callnewh = {sec = ".text", len = 0x1B, hash = "0x66074822AB5953A2", ret = 0, regs = []}
+cfltcvt_init = {sec = ".text", len = 0x38, hash = "0xA73830229A667C7", ret = 0, regs = []}
+checkTOS_withFB = {sec = ".text", len = 0x16, hash = "0xC97C95373548D0C1", k = [0x7FF00000, 0x7FF00000], ret = 0, regs = []}
+check_overflow_exit = {sec = ".text", len = 0x14, hash = "0x31A21D1F74CED8BD", k = [0x7FF00000], regs = []}
+check_range_exit = {sec = ".text", len = 0xA3, hash = "0x9D93B46C954327E1", calls = [[0x3C, "0x274B0770BF01B42F", [[0xDD, "0xDC0DDB108AE82296"]]], [0x17, "0x940B754406130E3A", []]], k = [0x27F, 0x7FF00000, 0x7FF00000], ret = 0, regs = ["edx"]}
+cinit = {sec = ".text", len = 0x58, hash = "0xA63BA92020D45152", ret = 0, regs = []}
+cintrindisp1 = {sec = ".text", len = 0x3D, hash = "0x2CCC52A6268074CD", calls = [[0x67, "0xCB32E815A984BEAC", []], [0x147, "0x5E9483119AC4A22C", [[0xDD, "0xDC0DDB108AE82296"]]]], k = [0xFFFFFD38, 0xFFFFFD38], ret = 0, regs = []}
+cintrindisp2 = {sec = ".text", len = 0x3E, hash = "0x3BD63B885DF3BF49", calls = [[0x8C, "0xB6DC4FC11008908B", []], [0x147, "0x5E9483119AC4A22C", [[0xDD, "0xDC0DDB108AE82296"]]]], k = [0xFFFFFD38], ret = 0, regs = []}
+control87 = {sec = ".text", len = 0x32, hash = "0xAF329F8C547654F2", calls = [[0x92, "0x6E4F081994BAAF3C", []], [0x8E, "0x56C1C71C3F3E284E", []]], ret = 0, regs = []}
+controlfp = {sec = ".text", len = 0x16, hash = "0xEA760F959B406478", calls = [[0x32, "0xAF329F8C547654F2", [[0x92, "0x6E4F081994BAAF3C"], [0x8E, "0x56C1C71C3F3E284E"]]]], k = [0xFFF7FFFF], ret = 0, regs = []}
+convertTOStoQNaN = {sec = ".text", len = 0x19, hash = "0xE0ABAB34218B76AB", ret = 0, regs = ["eax"]}
+cropzeros = {sec = ".text", len = 0x4B, hash = "0xE56C6417C016A2A5", k = [0x45, 0x65], ret = 0, regs = []}
+ctrandisp1 = {sec = ".text", len = 0x33, hash = "0x2D2A20D07E1677F9", calls = [[0x3C, "0xF183F5B5AD28057D", []], [0x67, "0xCB32E815A984BEAC", []], [0x7, "0x9B8F23173B5E65DD", []]], k = [0xFFFFFD38], ret = 0, regs = []}
+ctrandisp2 = {sec = ".text", len = 0x48, hash = "0xB6B1925BB91750EA", calls = [[0x3C, "0xF183F5B5AD28057D", []], [0x3C, "0xF183F5B5AD28057D", []], [0x8C, "0xB6DC4FC11008908B", []], [0x7, "0x9B8F23173B5E65DD", []]], k = [0xFFFFFD38], ret = 0, regs = []}
+ctrlfp = {sec = ".text", len = 0x24, hash = "0x40BBF75AA89CC956", ret = 0, regs = []}
+dtold = {sec = ".text", len = 0xBA, hash = "0x4500832DB1E6772A", k = [0x7FF, 0x3C00, 0x3C01, 0x7FFF, 0x8000, 0xFFFF, 0x80000000], ret = 0, regs = []}
+errcode = {sec = ".text", len = 0x2D, hash = "0x98C26D4288FC469D", ret = 0, regs = []}
+fFEXP = {sec = ".text", len = 0x35, hash = "0x8568F8A853CC44CC", calls = [[0x43, "0xD9D4BDA52D2BCE69", []], [0x5, "0x1424DA1D4B53F575", []]], k = [0x40], regs = ["ebp"]}
+fFLN = {sec = ".text", len = 0x1A, hash = "0xB87F353BE3F19C7A", k = [0x41], ret = 0, regs = ["ebp"]}
+fassign = {sec = ".text", len = 0x3E, hash = "0xAA3D3D369EAB5BCE", calls = [[0x2D, "0xB9BA3C59F63F24FC", [[0x447, "0x176D220CFC66B4B3"], [0x16, "0x17AFD6D22F0FFE5E"]]], [0x2D, "0xB9BA3C59F63F24FC", [[0x447, "0x176D220CFC66B4B3"], [0x16, "0x17AFD6D22F0FFE5E"]]]], ret = 0, regs = []}
+fast_exit = {sec = ".text", len = 0xD, hash = "0x2C9670118DBFA776", ret = 0, regs = []}
+fclose_lk = {sec = ".text", len = 0x4C, hash = "0xE90EE785D044DF1A", calls = [[0x5D, "0x86CAEB7A7DCAA379", [[0x84, "0x102FF660023EA77F"]]], [0x2B, "0x242A05C199197AF0", [[0x4D, "0x9F68BF9F283B7239"]]], [0x74, "0xE28E815C54D00796", [[0x39, "0x39250D33293ED50B"], [0x73, "0x8714FFEC6B2AF17A"], [0x81, "0xF10C5481179AB878"], [0x9, "0x8D33E140DBA1E235"], [0x8, "0x8FB8B8C8B3080437"]]], [0x4D, "0x9F68BF9F283B7239", [[0x39, "0x39250D33293ED50B"], [0x2E, "0x49A702BD189790FD"], [0x9, "0x9E15C9E104ADEE6D"], [0x6, "0x56E15746C8020B82"], [0x17, "0x6B9D072AFC49EBA7"], [0x11, "0xE9D4E501BB73B97B"]]]], ret = 0, regs = ["edi"]}
+ffexpm1 = {sec = ".text", len = 0x43, hash = "0xD9D4BDA52D2BCE69", k = [0x41], ret = 0, regs = ["ebp"]}
+fflush_lk = {sec = ".text", len = 0x2E, hash = "0x24E4602C6E786794", calls = [[0x5D, "0x86CAEB7A7DCAA379", [[0x84, "0x102FF660023EA77F"]]], [0x9B, "0xD5ABE97EE6D4C1DD", [[0x39, "0x39250D33293ED50B"], [0x14, "0x902F6636E97D5345"], [0x73, "0x8714FFEC6B2AF17A"], [0x41, "0x211D65DCF98E638C"], [0x27, "0xF330183CFB966D95"], [0x28, "0x1E9DB1E0296AC893"], [0x9, "0x8D33E540DBA1E901"], [0x9, "0x8D33E140DBA1E235"], [0x8, "0x8FB8B8C8B3080437"]]]], k = [0x40], ret = 0, regs = []}
+filbuf = {sec = ".text", len = 0xE1, hash = "0x9D41D269DD92073", calls = [[0x44, "0xE8DF3F6F564C3EA3", [[0x12, "0x2BA7210CD622AF4A"]]], [0x84, "0x102FF660023EA77F", [[0x39, "0x39250D33293ED50B"], [0x73, "0x8714FFEC6B2AF17A"], [0x1C9, "0x735BC358211523FD"], [0x9, "0x8D33E140DBA1E235"], [0x9, "0x8D33E540DBA1E901"], [0x8, "0x8FB8B8C8B3080437"]]]], k = [0x40, 0x10C, 0x200, 0x1000, 0x2000], ret = 0, regs = []}
+fload = {sec = ".text", len = 0x3C, hash = "0xF183F5B5AD28057D", k = [0x7FF0, 0x7FF0, 0x7FFF], ret = 0, regs = []}
+fload_withFB = {sec = ".text", len = 0x43, hash = "0xC183DE6D8075AD7B", k = [0x7FF00000, 0x7FF00000, 0x7FFF0000], ret = 0, regs = ["edx"]}
+flsbuf = {sec = ".text", len = 0x119, hash = "0x9AF6541964E9CA55", calls = [[0x2A, "0x730C23B95B930F31", []], [0x44, "0xE8DF3F6F564C3EA3", [[0x12, "0x2BA7210CD622AF4A"]]], [0x84, "0x102FF660023EA77F", [[0x39, "0x39250D33293ED50B"], [0x73, "0x8714FFEC6B2AF17A"], [0x18B, "0xBFAA3BDE6F93730D"], [0x9, "0x8D33E140DBA1E235"], [0x9, "0x8D33E540DBA1E901"], [0x8, "0x8FB8B8C8B3080437"]]], [0x84, "0x102FF660023EA77F", [[0x39, "0x39250D33293ED50B"], [0x73, "0x8714FFEC6B2AF17A"], [0x72, "0x7608CF9F074348AA"], [0x9, "0x8D33E140DBA1E235"], [0x9, "0x8D33E540DBA1E901"], [0x8, "0x8FB8B8C8B3080437"]]], [0x84, "0x102FF660023EA77F", [[0x39, "0x39250D33293ED50B"], [0x73, "0x8714FFEC6B2AF17A"], [0x18B, "0xBFAA3BDE6F93730D"], [0x9, "0x8D33E140DBA1E235"], [0x9, "0x8D33E540DBA1E901"], [0x8, "0x8FB8B8C8B3080437"]]]], k = [0x40, 0xFF, 0x108, 0x10C], ret = 0, regs = []}
+flswbuf = {sec = ".text", len = 0x128, hash = "0x591F78FCB885DB24", calls = [[0x2A, "0x730C23B95B930F31", []], [0x44, "0xE8DF3F6F564C3EA3", [[0x12, "0x2BA7210CD622AF4A"]]], [0x84, "0x102FF660023EA77F", [[0x39, "0x39250D33293ED50B"], [0x73, "0x8714FFEC6B2AF17A"], [0x18B, "0xBFAA3BDE6F93730D"], [0x9, "0x8D33E140DBA1E235"], [0x9, "0x8D33E540DBA1E901"], [0x8, "0x8FB8B8C8B3080437"]]], [0x84, "0x102FF660023EA77F", [[0x39, "0x39250D33293ED50B"], [0x73, "0x8714FFEC6B2AF17A"], [0x72, "0x7608CF9F074348AA"], [0x9, "0x8D33E140DBA1E235"], [0x9, "0x8D33E540DBA1E901"], [0x8, "0x8FB8B8C8B3080437"]]], [0x84, "0x102FF660023EA77F", [[0x39, "0x39250D33293ED50B"], [0x73, "0x8714FFEC6B2AF17A"], [0x18B, "0xBFAA3BDE6F93730D"], [0x9, "0x8D33E140DBA1E235"], [0x9, "0x8D33E540DBA1E901"], [0x8, "0x8FB8B8C8B3080437"]]]], k = [0x40, 0x108, 0x10C, 0xFFFF, 0xFFFF], ret = 0, regs = []}
+fltin2 = {sec = ".text", len = 0x85, hash = "0x862069D0D592C4E2", calls = [[0x447, "0x176D220CFC66B4B3", [[0x21, "0x6A342EE70F7ED5A6"], [0x21, "0x6A342EE70F7ED5A6"], [0x21, "0x6A342EE70F7ED5A6"], [0x21, "0x6A342EE70F7ED5A6"], [0x21, "0x6A342EE70F7ED5A6"], [0xCE, "0xFE8BDC14A2C91794"], [0x76, "0x4CA2EFB9AE539D87"]]], [0x16, "0x17AFD6D22F0FFE5E", [[0x158, "0x25BB4AFFCD572C0A"]]]], k = [0x80, 0x100, 0x200], ret = 0, regs = []}
+flush = {sec = ".text", len = 0x5D, hash = "0x86CAEB7A7DCAA379", calls = [[0x84, "0x102FF660023EA77F", [[0x39, "0x39250D33293ED50B"], [0x73, "0x8714FFEC6B2AF17A"], [0x18B, "0xBFAA3BDE6F93730D"], [0x9, "0x8D33E140DBA1E235"], [0x9, "0x8D33E540DBA1E901"], [0x8, "0x8FB8B8C8B3080437"]]]], k = [0x108], ret = 0, regs = []}
+forcdecpt = {sec = ".text", len = 0x58, hash = "0x7F70EDC568EB5898", calls = [[0x31, "0x2439D6674F37E86E", [[0x21, "0x6A342EE70F7ED5A6"]]], [0x21, "0x6A342EE70F7ED5A6", []]], k = [0x65], ret = 0, regs = []}
+free_osfhnd = {sec = ".text", len = 0x49, hash = "0x831DA5359D02EA52", calls = [[0x9, "0x8D33E140DBA1E235", [[0x82, "0xA51E3230A874FDD8"]]], [0x9, "0x8D33E540DBA1E901", [[0x82, "0xA51E3230A874FDD8"]]]], ret = 0, regs = []}
+freebuf = {sec = ".text", len = 0x2B, hash = "0x242A05C199197AF0", calls = [[0x4D, "0x9F68BF9F283B7239", [[0x39, "0x39250D33293ED50B"], [0x2E, "0x49A702BD189790FD"], [0x9, "0x9E15C9E104ADEE6D"], [0x6, "0x56E15746C8020B82"], [0x17, "0x6B9D072AFC49EBA7"], [0x11, "0xE9D4E501BB73B97B"]]]], k = [0xFFFFFBF7], ret = 0, regs = []}
+get_osfhandle = {sec = ".text", len = 0x41, hash = "0x211D65DCF98E638C", calls = [[0x9, "0x8D33E140DBA1E235", [[0x82, "0xA51E3230A874FDD8"]]], [0x9, "0x8D33E540DBA1E901", [[0x82, "0xA51E3230A874FDD8"]]]], ret = 0, regs = []}
+getbuf = {sec = ".text", len = 0x44, hash = "0xE8DF3F6F564C3EA3", calls = [[0x12, "0x2BA7210CD622AF4A", [[0x2C, "0x555ED62044A105C5"]]]], k = [0x1000], ret = 0, regs = []}
+global_unwind2 = {sec = ".text", len = 0x20, hash = "0x19EA34B83B7FAD6A", calls = [[0x6, "0x23A795BF0B32CC0E", []]], ret = 0, regs = []}
+handle_qnan1 = {sec = ".text", len = 0x53, hash = "0x2F8285BD603FD3B1", calls = [[0x9E, "0x691C19E6B9A9DF22", [[0x24, "0x40BBF75AA89CC956"], [0x3, "0xB1790000976D0B"], [0x28, "0xC2A15B76CC0C5771"], [0x24, "0x40BBF75AA89CC956"], [0x28, "0xC2A15B76CC0C5771"]]], [0x9, "0x8D33E140DBA1E235", [[0x82, "0xA51E3230A874FDD8"]]], [0x24, "0x40BBF75AA89CC956", []]], ret = 0, regs = []}
+initstdio = {sec = ".text", len = 0xA9, hash = "0x4F4DCEB52D3E6BC1", calls = [[0x4D, "0x2AB44EEC0A55F4D7", [[0x6, "0x56E15746C8020B82"], [0x76C, "0x10F00C840E3A21F9"], [0x1B, "0x66074822AB5953A2"]]], [0x4D, "0x2AB44EEC0A55F4D7", [[0x6, "0x56E15746C8020B82"], [0x76C, "0x10F00C840E3A21F9"], [0x1B, "0x66074822AB5953A2"]]]], k = [0x200], ret = 0, regs = []}
+isatty = {sec = ".text", len = 0x2A, hash = "0x730C23B95B930F31", k = [0x40], ret = 0, regs = []}
+isctype = {sec = ".text", len = 0x21, hash = "0x6A342EE70F7ED5A6", k = [0x100], ret = 0, regs = []}
+isdigit = {sec = ".text", len = 0x29, hash = "0x7EFF71F918875025", calls = [[0x21, "0x6A342EE70F7ED5A6", []]], ret = 0, regs = []}
+isspace = {sec = ".text", len = 0x29, hash = "0x5A9327BB413C2D55", calls = [[0x21, "0x6A342EE70F7ED5A6", []]], ret = 0, regs = []}
+ld12cvt = {sec = ".text", len = 0x158, hash = "0x25BB4AFFCD572C0A", calls = [[0x19, "0x1F5787B1A2D869EE", []], [0x1B, "0x9E4483F6824CF80", []], [0x72, "0x7B7C3D6837B05A00", [[0x32, "0x3DFED141466C410"], [0x4D, "0x161017ED48BC1714"]]], [0x1B, "0x9E4483F6824CF80", []], [0x7B, "0x9A74629B2BF06803", []], [0x72, "0x7B7C3D6837B05A00", [[0x32, "0x3DFED141466C410"], [0x4D, "0x161017ED48BC1714"]]], [0x7B, "0x9A74629B2BF06803", []], [0x7B, "0x9A74629B2BF06803", []], [0x7B, "0x9A74629B2BF06803", []]], k = [0x40, 0x7F, 0x3FFF, 0x7FFF, 0x8000, 0x80000000, 0xFFFFC001], ret = 0, regs = []}
+ld12mul = {sec = ".text", len = 0x222, hash = "0xE688D750E849273E", calls = [[0x21, "0xCE4225FD9BABA015", []], [0x2E, "0xC4299E9AFF6C3E36", []], [0x2D, "0xB02897850C406C1D", []]], k = [0x3FBF, 0x7FFF, 0x7FFF, 0x7FFF, 0x7FFF, 0x8000, 0xC002, 0xFFFF, 0xFFFF, 0x7FFF8000, 0x7FFFFFFF, 0x80000000, 0xFFFF8000, 0xFFFF8000, 0xFFFFBFFD], ret = 0, regs = []}
+load_CW = {sec = ".text", len = 0x17, hash = "0xF81CE75911DCA1F", k = [0x7F, 0x300], ret = 0, regs = []}
+local_unwind2 = {sec = ".text", len = 0x58, hash = "0x520A565264E8C34F", calls = [[0x18, "0x36CE8BD0993E4673", []]], regs = []}
+mainCRTStartup = {sec = ".text", len = 0x72, hash = "0xB43F84C5F7B5B451", calls = [[0x6E, "0xBAA33FC88B70858F", [[0x17, "0x5A64BF0410E06F62"]]], [0x65, "0x8B3DE10DB14A20AA", [[0x113, "0x7086DB8251424E13"]]], [0x1E, "0x1A3A59C39301849C", [[0x17, "0x5A64BF0410E06F62"]]]], ret = 0, regs = []}
+math_exit = {sec = ".text", len = 0x2A, hash = "0xFF8C47D71A6F8F0B", calls = [[0x3C, "0x274B0770BF01B42F", [[0xDD, "0xDC0DDB108AE82296"]]]], k = [0x27F], ret = 0, regs = []}
+mbtowc = {sec = ".text", len = 0x37, hash = "0x836BF19FE63441C3", ret = 0, regs = []}
+mtold12 = {sec = ".text", len = 0xCE, hash = "0xFE8BDC14A2C91794", calls = [[0x2E, "0xC4299E9AFF6C3E36", []], [0x2E, "0xC4299E9AFF6C3E36", []], [0x5E, "0x98E9DAA1E8722673", [[0x21, "0xCE4225FD9BABA015"], [0x21, "0xCE4225FD9BABA015"], [0x21, "0xCE4225FD9BABA015"], [0x21, "0xCE4225FD9BABA015"]]], [0x2E, "0xC4299E9AFF6C3E36", []], [0x5E, "0x98E9DAA1E8722673", [[0x21, "0xCE4225FD9BABA015"], [0x21, "0xCE4225FD9BABA015"], [0x21, "0xCE4225FD9BABA015"], [0x21, "0xCE4225FD9BABA015"]]], [0x2E, "0xC4299E9AFF6C3E36", []]], k = [0x404E, 0x8000, 0xFFF0, 0xFFFF], ret = 0, regs = []}
+multtenpow12 = {sec = ".text", len = 0x76, hash = "0x4CA2EFB9AE539D87", calls = [[0x222, "0xE688D750E849273E", [[0x21, "0xCE4225FD9BABA015"], [0x2E, "0xC4299E9AFF6C3E36"], [0x2D, "0xB02897850C406C1D"]]]], k = [0x54, 0x60, 0x60, 0xFFFF8000], ret = 0, regs = []}
+nan2 = {sec = ".text", len = 0x3F, hash = "0x2BDEDFDCDEF1F576", k = [0x40, 0x40], ret = 0, regs = ["ebp"]}
+nh_malloc = {sec = ".text", len = 0x2C, hash = "0x555ED62044A105C5", calls = [[0x27, "0x5A0CD5FD78EBB36C", [[0x6, "0x56E15746C8020B82"], [0x76C, "0x10F00C840E3A21F9"]]], [0x1B, "0x66074822AB5953A2", []]], ret = 0, regs = []}
+onexitinit = {sec = ".text", len = 0x28, hash = "0xB8E1C87C86EAC1C2", calls = [[0x12, "0x2BA7210CD622AF4A", [[0x2C, "0x555ED62044A105C5"]]]], ret = 0, regs = []}
+positive = {sec = ".text", len = 0x1A, hash = "0x94C7E47F7175380A", ret = 0, regs = []}
+pow_default = {sec = ".text", len = 0x9, hash = "0x8AD0E61163C139CA", calls = [[0x43, "0xC183DE6D8075AD7B", []]], regs = []}
+putwc_lk = {sec = ".text", len = 0xC5, hash = "0x76E584E74924C753", calls = [[0x2B, "0x2F8E20161AD7D6AD", [[0x9, "0x8D33E140DBA1E235"]]], [0x9, "0x8D33E140DBA1E235", [[0x82, "0xA51E3230A874FDD8"]]], [0x119, "0x9AF6541964E9CA55", [[0x2A, "0x730C23B95B930F31"], [0x44, "0xE8DF3F6F564C3EA3"], [0x84, "0x102FF660023EA77F"], [0x84, "0x102FF660023EA77F"], [0x84, "0x102FF660023EA77F"]]], [0x128, "0x591F78FCB885DB24", [[0x2A, "0x730C23B95B930F31"], [0x44, "0xE8DF3F6F564C3EA3"], [0x84, "0x102FF660023EA77F"], [0x84, "0x102FF660023EA77F"], [0x84, "0x102FF660023EA77F"]]]], k = [0x40], ret = 0, regs = []}
+rtindfnpop = {sec = ".text", len = 0x11, hash = "0xF5FCCD7E18C74104", regs = ["ebp"]}
+rtinfnpop = {sec = ".text", len = 0x10, hash = "0x3D82DA38E9BF35DB", ret = 0, regs = ["ebp"]}
+rtinfnpopse = {sec = ".text", len = 0x10, hash = "0x3D82D938E9BF3428", ret = 0, regs = ["ebp"]}
+rtinit = {sec = ".text", len = 0x29, hash = "0xC4E83379E2099918", ret = 0, regs = []}
+rtpiby2 = {sec = ".text", len = 0x9, hash = "0x4943D5E153DC33E3", count = 3, nth = 0, deep = true, ret = 0, regs = []}
+seh_longjmp_unwind = {sec = ".text", len = 0x1B, hash = "0xDBFADE2F237906A9", calls = [[0x58, "0x520A565264E8C34F", [[0x18, "0x36CE8BD0993E4673"]]]], ret = 4, regs = []}
+set_errno = {sec = ".text", len = 0x28, hash = "0xC2A15B76CC0C5771", calls = [[0x9, "0x8D33E140DBA1E235", [[0x82, "0xA51E3230A874FDD8"]]], [0x9, "0x8D33E140DBA1E235", [[0x82, "0xA51E3230A874FDD8"]]]], ret = 0, regs = []}
+set_exp = {sec = ".text", len = 0x2A, hash = "0x7625716646FE7850", k = [0x3FE, 0xFFFF800F], ret = 0, regs = []}
+setdefaultprecision = {sec = ".text", len = 0x12, hash = "0xB6CC50817DB6E2B", calls = [[0x16, "0xEA760F959B406478", [[0x32, "0xAF329F8C547654F2"]]]], ret = 0, regs = []}
+shl_12 = {sec = ".text", len = 0x2E, hash = "0xC4299E9AFF6C3E36", ret = 0, regs = []}
+shr_12 = {sec = ".text", len = 0x2D, hash = "0xB02897850C406C1D", ret = 0, regs = []}
+sptype = {sec = ".text", len = 0x5B, hash = "0xAFBBC9BC8BF332C0", k = [0x7FF0, 0x7FF8, 0x7FF00000, 0xFFF00000], ret = 0, regs = []}
+startOneArgErrorHandling = {sec = ".text", len = 0x3C, hash = "0x274B0770BF01B42F", calls = [[0xDD, "0xDC0DDB108AE82296", [[0x1EB, "0xA4C91D309EB37BDE"], [0x2A4, "0x891A8A6676882D00"], [0x24, "0x40BBF75AA89CC956"], [0x3, "0xB1790000976D0B"], [0x28, "0xC2A15B76CC0C5771"]]]], k = [0x27F], ret = 0, regs = ["eax", "ecx"]}
+startTwoArgErrorHandling = {sec = ".text", len = 0x17, hash = "0x940B754406130E3A", regs = ["eax"]}
+strgtold12 = {sec = ".text", len = 0x447, hash = "0x176D220CFC66B4B3", calls = [[0x21, "0x6A342EE70F7ED5A6", []], [0x21, "0x6A342EE70F7ED5A6", []], [0x21, "0x6A342EE70F7ED5A6", []], [0x21, "0x6A342EE70F7ED5A6", []], [0x21, "0x6A342EE70F7ED5A6", []], [0xCE, "0xFE8BDC14A2C91794", [[0x2E, "0xC4299E9AFF6C3E36"], [0x2E, "0xC4299E9AFF6C3E36"], [0x5E, "0x98E9DAA1E8722673"], [0x2E, "0xC4299E9AFF6C3E36"], [0x5E, "0x98E9DAA1E8722673"], [0x2E, "0xC4299E9AFF6C3E36"]]], [0x76, "0x4CA2EFB9AE539D87", [[0x222, "0xE688D750E849273E"]]]], k = [0x1450, 0x7FFF, 0x80000000, 0xFFFFEBB0], ret = 0, regs = []}
+tolower = {sec = ".text", len = 0x31, hash = "0x2439D6674F37E86E", calls = [[0x21, "0x6A342EE70F7ED5A6", []]], ret = 0, regs = []}
+tosnan1 = {sec = ".text", len = 0x2B, hash = "0xABD444E850E21BFF", k = [0x40], ret = 0, regs = ["ebp"]}
+trandisp1 = {sec = ".text", len = 0x67, hash = "0xCB32E815A984BEAC", k = [0x404, 0x133F], regs = ["edx", "ebp"]}
+trandisp2 = {sec = ".text", len = 0x8C, hash = "0xB6DC4FC11008908B", k = [0x404, 0x133F], regs = ["edx", "ebp"]}
+twoToTOS = {sec = ".text", len = 0x15, hash = "0x757C8F706D6E0101", ret = 0, regs = []}
+umatherr = {sec = ".text", len = 0x9E, hash = "0x691C19E6B9A9DF22", calls = [[0x24, "0x40BBF75AA89CC956", []], [0x3, "0xB1790000976D0B", []], [0x28, "0xC2A15B76CC0C5771", [[0x9, "0x8D33E140DBA1E235"], [0x9, "0x8D33E140DBA1E235"]]], [0x24, "0x40BBF75AA89CC956", []], [0x28, "0xC2A15B76CC0C5771", [[0x9, "0x8D33E140DBA1E235"], [0x9, "0x8D33E140DBA1E235"]]]], ret = 0, regs = []}
+ungetc_lk = {sec = ".text", len = 0x6C, hash = "0x240040B6024AF6FD", calls = [[0x44, "0xE8DF3F6F564C3EA3", [[0x12, "0x2BA7210CD622AF4A"]]]], k = [0x40, 0xFF], ret = 0, regs = ["eax"]}
+unlock_fhandle = {sec = ".text", len = 0x22, hash = "0xFBF6806C7DADDE49", ret = 0, regs = []}
+wcscmp = {sec = ".text", len = 0x32, hash = "0x4BF22436F19FA0ED", ret = 0, regs = []}
+wcslen = {sec = ".text", len = 0x16, hash = "0x9C4DEE890A044744", ret = 0, regs = []}
+wcsncpy = {sec = ".text", len = 0x3D, hash = "0x270FDB4DAC95ED8E", ret = 0, regs = []}
+wcsstr = {sec = ".text", len = 0x5E, hash = "0xA6ACCCFDCA09D729", ret = 0, regs = []}
+wctomb = {sec = ".text", len = 0x2B, hash = "0x2F8E20161AD7D6AD", calls = [[0x9, "0x8D33E140DBA1E235", [[0x82, "0xA51E3230A874FDD8"]]]], k = [0xFF], ret = 0, regs = []}
+
+[anchors]
+
+[data]

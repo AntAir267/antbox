@@ -1,0 +1,24 @@
+# XDK library signatures read by xbe_symbols, written by xbe_symbols in sign mode. No library bytes stored.
+# [symbols] name = {sec, len, hash, calls, deep, count, nth}: hash of len bytes from the function start in
+# section sec, image addresses and rel32 targets masked; calls = [len, hash, calls] of each rel32 call or
+# jump target outside it, in order, two levels deep; deep = lookalikes exist, so the callees' callees must
+# match too; count and nth pick one of identical functions by link order; xtlid = its .XTLID export id,
+# used when the bytes match nothing. {} = no signature, stays 0.
+# k = its constants, sorted: immediates and displacements of instructions that do not use the stack, when
+# not an image address, a branch target or below 0x40; an address inside .text counts in a library section,
+# which holds no such pointer. ret = stack bytes its rets pop, regs = registers it reads before it writes
+# them. A function the bytes do not find is matched by k; ret and regs then show a changed convention.
+# [anchors] functions only used to find data. [data] in = function, insn = instruction index, op = operand,
+# xtlid = the id .XTLID lists the address under, used when in finds nothing.
+# AntBox: the entries of jcchikikomori/XboxXBERecomp xdk/5849/signatures.toml (b8845ef, MIT) that
+# hk21x's table (xdk/5849/signatures.toml) does not sign or signs differently. Matched after it; a
+# name both place at different addresses is reported and named by neither (tools/xdk/match.py).
+
+[symbols]
+D3DDevice_GetTile = {sec = "D3D", len = 0x3D, hash = "0x9C2E49016ED8F6FA", k = [0x1AC0], ret = 8, regs = []}
+D3DDevice_LoadVertexShaderProgram = {sec = "D3D", len = 0x64, hash = "0xF84F4E1F549B7552", calls = [[0x44, "0xE8F129F67AA5166E", [[0x137, "0x16A0DE353852ECF2"]]], [0x68, "0x48B54173CEF6CCA6", []]], k = [0x10A8, 0x41E9C], ret = 8, regs = []}
+D3DDevice_SetRenderTargetFast = {sec = "D3D", len = 0x120, hash = "0x18ACFB01BB7AE1C4", calls = [[0x32, "0x79A41FE5E122B9C", []], [0x62, "0x39DF67CEF83C99D2", [[0x91, "0x2B608654E08CF536"], [0x91, "0x2B608654E08CF536"]]], [0x62, "0x39DF67CEF83C99D2", [[0x91, "0x2B608654E08CF536"], [0x91, "0x2B608654E08CF536"]]], [0xF, "0x992EC001666B3982", [[0x137, "0x16A0DE353852ECF2"]]], [0x32, "0x79A41FE5E122B9C", []]], k = [0x1A04, 0x1A04, 0x1A04, 0x1A08, 0x1A08, 0x1A08, 0x1A14, 0x40130, 0x40210, 0x40210, 0x40214, 0x4030C, 0x4030C, 0x4032C, 0x4032C, 0xFFFFFEFF], ret = 12, regs = []}
+
+[anchors]
+
+[data]

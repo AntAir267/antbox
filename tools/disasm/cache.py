@@ -60,7 +60,9 @@ class AnalysisCache:
 
     @staticmethod
     def _opts_key(text_only, extra_sections=None, seed_functions=None,
-                  observed_seeds=None, not_functions=None):
+                  observed_seeds=None, not_functions=None,
+                  store_aliases=False, xdk_key=None,
+                  harvest_code_ptrs=False):
         """Fingerprint every input that changes the result.
 
         Not just the files: --seed-functions and --extra-sections change what
@@ -81,6 +83,15 @@ class AnalysisCache:
         # So does an address marked never to be a function start.
         if not_functions:
             h.update(b"not_function" + repr(sorted(not_functions)).encode())
+        # --store-aliases adds entries; off adds nothing, so caches stay valid.
+        if store_aliases:
+            h.update(b"store_aliases")
+        # --xdk-sigs: the tables and matcher it read (Disassembler._xdk_key)
+        if xdk_key:
+            h.update(b"xdk_sigs" + xdk_key.encode())
+        # --harvest-code-ptrs adds starts; off adds nothing.
+        if harvest_code_ptrs:
+            h.update(b"harvest_code_ptrs")
         # The disassembler's own source is an input. Without this a change to a
         # detection pass hands back the previous run's functions.json and reads
         # as "the change did nothing" -- the same silent wrong answer the option
@@ -93,7 +104,8 @@ class AnalysisCache:
     def is_valid(self, xbe_path: str, analysis_json_path: str,
                  text_only: bool = False, extra_sections=None,
                  seed_functions=None, observed_seeds=None,
-                 not_functions=None) -> bool:
+                 not_functions=None, store_aliases=False,
+                 xdk_key=None, harvest_code_ptrs=False) -> bool:
         """
         Check if cached results are still valid.
 
@@ -118,7 +130,9 @@ class AnalysisCache:
         if cache.get("opts_key") != self._opts_key(text_only, extra_sections,
                                                    seed_functions,
                                                    observed_seeds,
-                                                   not_functions):
+                                                   not_functions,
+                                                   store_aliases, xdk_key,
+                                                   harvest_code_ptrs):
             return False
 
         # Verify output files exist
@@ -135,7 +149,9 @@ class AnalysisCache:
     def save(self, xbe_path: str, analysis_json_path: str,
              text_only: bool, elapsed_seconds: float,
              extra_sections=None, seed_functions=None,
-             observed_seeds=None, not_functions=None) -> None:
+             observed_seeds=None, not_functions=None,
+             store_aliases=False, xdk_key=None,
+             harvest_code_ptrs=False) -> None:
         """
         Save cache metadata after a successful analysis run.
         """
@@ -148,7 +164,8 @@ class AnalysisCache:
             "text_only": text_only,
             "opts_key": self._opts_key(text_only, extra_sections,
                                        seed_functions, observed_seeds,
-                                       not_functions),
+                                       not_functions, store_aliases,
+                                       xdk_key, harvest_code_ptrs),
             "timestamp": time.time(),
             "elapsed_seconds": elapsed_seconds,
         }

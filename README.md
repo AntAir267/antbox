@@ -35,7 +35,7 @@ game here. To build a port, you need your own copy of the game.
 
 | Platform | Status here |
 |---|---|
-| Linux, Vulkan | What these ports run on: NVIDIA RTX 4070 and Radeon 890M (RADV) |
+| Linux, Vulkan | What these ports run on: current NVIDIA and AMD (RADV) GPUs |
 | Windows, macOS, Android, other backends | Code from xboxrecomp, which we don't build or test |
 
 ## Building

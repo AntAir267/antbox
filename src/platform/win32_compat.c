@@ -636,6 +636,8 @@ typedef struct w32_object {
     int             signaled;
     int             manual_reset;
     DWORD           taker;          /* the thread whose wait took it last */
+    unsigned        set_gen;        /* SetEvent/PulseEvent count (see PulseEvent) */
+    int             waiters;        /* threads blocked in wait_single on it */
 
     /* semaphore */
     long            sem_count;
@@ -646,8 +648,12 @@ typedef struct w32_object {
     int             mtx_recursion;
 
     /* thread */
+    /* CreateThread starts it detached: the host thread's stack goes when the
+     * thread ends, as on the console, while this object and its exit code
+     * last as long as a handle is open. So once ->exited is set, ->thread may
+     * name no thread, or a newer one given the same stack: another thread uses
+     * it only under ->lock, with ->exited clear. */
     pthread_t       thread;
-    int             thread_joinable;
     DWORD           tid;
     int             exited;
     DWORD           exit_code;
@@ -1064,12 +1070,17 @@ static DWORD wait_single(w32_object *o, DWORD ms)
 
     pthread_mutex_lock(&o->lock);
     DWORD result = WAIT_OBJECT_0;
-    int blocked = 0;
+    int blocked = 0, counted = 0;
+    unsigned gen0 = o->set_gen;
 
     for (;;) {
         int ready = 0;
         switch (o->kind) {
-        case K_EVENT:  ready = o->signaled; break;
+        case K_EVENT:
+            /* A manual-reset event set (or pulsed) since this wait began
+             * satisfies it even if it was reset before this thread ran. */
+            ready = o->signaled || (o->manual_reset && o->set_gen != gen0);
+            break;
         case K_THREAD: ready = o->exited;   break;
         case K_SEM:    ready = (o->sem_count > 0); break;
         case K_MUTEX:
@@ -1081,6 +1092,7 @@ static DWORD wait_single(w32_object *o, DWORD ms)
         if (ready) break;
         if (timed && ms == 0) { result = WAIT_TIMEOUT; break; }
         if (!blocked) blocked = gc_block();
+        if (!counted) { counted = 1; o->waiters++; }
 
         /* An armed timer has its own deadline. Waiting on the caller's alone
          * would sleep straight past the due time, so take whichever comes
@@ -1099,6 +1111,7 @@ static DWORD wait_single(w32_object *o, DWORD ms)
         }
     }
 
+    if (counted) o->waiters--;
     if (result == WAIT_OBJECT_0) {
         switch (o->kind) {
         case K_EVENT: if (!o->manual_reset) o->signaled = 0; o->taker = GetCurrentThreadId(); break;
@@ -1140,12 +1153,37 @@ DWORD WaitForMultipleObjects(DWORD count, const HANDLE *handles, BOOL waitAll, D
     return WaitForMultipleObjectsEx(count, handles, waitAll, ms, FALSE);
 }
 
+/* A manual-reset event's set count, or 0 for anything else. */
+static int manual_event_gen(HANDLE h, unsigned *gen)
+{
+    w32_object *o = (w32_object *)h;
+    int manual;
+    if (!h || h == PSEUDO_CURRENT_THREAD || h == PSEUDO_CURRENT_PROCESS)
+        return 0;
+    if (o->kind != K_EVENT) return 0;
+    pthread_mutex_lock(&o->lock);
+    manual = o->manual_reset;
+    *gen = o->set_gen;
+    pthread_mutex_unlock(&o->lock);
+    return manual;
+}
+
 DWORD WaitForMultipleObjectsEx(DWORD count, const HANDLE *handles, BOOL waitAll,
                                DWORD ms, BOOL alertable)
 {
     struct timespec ts;
     int timed = (ms != INFINITE);
+    /* Wait-any polls every millisecond, so a set and reset (or a pulse) of a
+     * manual-reset event between two polls would be lost: its set count is
+     * snapshot here, and a change satisfies the wait, as the set released
+     * every waiter on Win32 and the NT kernel. Wait-all needs every object
+     * signalled at once, so it goes by state alone. MAXIMUM_WAIT_OBJECTS. */
+    unsigned gen0[64];
+    int manual[64];
+    DWORD snap = waitAll ? 0 : (count < 64 ? count : 64);
     if (timed) deadline_from_ms(ms, &ts);
+    for (DWORD i = 0; i < snap; i++)
+        manual[i] = manual_event_gen(handles[i], &gen0[i]);
 
     for (;;) {
         if (alertable && drain_apcs() > 0)
@@ -1157,9 +1195,14 @@ DWORD WaitForMultipleObjectsEx(DWORD count, const HANDLE *handles, BOOL waitAll,
                 if (WaitForSingleObject(handles[i], 0) == WAIT_OBJECT_0) got++;
             if (got == count) return WAIT_OBJECT_0;
         } else {
-            for (DWORD i = 0; i < count; i++)
+            for (DWORD i = 0; i < count; i++) {
+                unsigned gen;
                 if (WaitForSingleObject(handles[i], 0) == WAIT_OBJECT_0)
                     return WAIT_OBJECT_0 + i;
+                if (i < snap && manual[i] && manual_event_gen(handles[i], &gen)
+                        && gen != gen0[i])
+                    return WAIT_OBJECT_0 + i;
+            }
         }
 
         if (timed) {
@@ -1201,6 +1244,7 @@ BOOL SetEvent(HANDLE h)
     if (!o || o->kind != K_EVENT) return FALSE;
     pthread_mutex_lock(&o->lock);
     o->signaled = 1;
+    o->set_gen++;
     o->taker = 0;
     pthread_cond_broadcast(&o->cond);
     pthread_mutex_unlock(&o->lock);
@@ -1231,14 +1275,32 @@ BOOL ResetEvent(HANDLE h)
     return TRUE;
 }
 
+/* Win32 and the NT kernel (KePulseEvent) release the waiters there and
+ * then: every waiter of a manual-reset event, one of an auto-reset event,
+ * and leave it unsignalled. Setting, broadcasting and clearing under the
+ * lock released no one: a waiter wakes from the condition variable only
+ * later, read 0 and slept again. A manual-reset waiter now goes by the set
+ * count it saw when it began (wait_single); an auto-reset event with a
+ * thread blocked on it stays signalled for the first of them to take, which
+ * clears it. (Set count from apexJCL/xboxrecomp fcee031, MIT.) */
 BOOL PulseEvent(HANDLE h)
 {
     w32_object *o = (w32_object *)h;
     if (!o || o->kind != K_EVENT) return FALSE;
     pthread_mutex_lock(&o->lock);
-    o->signaled = 1;
-    pthread_cond_broadcast(&o->cond);
-    o->signaled = 0;
+    o->set_gen++;
+    o->taker = 0;
+    if (o->manual_reset) {
+        o->signaled = 0;
+        pthread_cond_broadcast(&o->cond);
+    } else if (o->waiters > 0) {
+        /* Already signalled with a waiter blocked is a set its waiter has
+         * yet to take: that stays theirs as well. */
+        o->signaled = 1;
+        pthread_cond_broadcast(&o->cond);
+    } else {
+        o->signaled = 0;
+    }
     pthread_mutex_unlock(&o->lock);
     return TRUE;
 }
@@ -1402,6 +1464,11 @@ HANDLE CreateThread(LPSECURITY_ATTRIBUTES sa, SIZE_T stackSize,
 
     pthread_attr_t attr;
     pthread_attr_init(&attr);
+    /* Joinable and never joined, every ended thread kept its stack mapped
+     * until the process exited (8 MiB of address space and a mapping each).
+     * Nothing joins: waits go by ->exited. (spriteice/xboxrecomp 703b5e8,
+     * MIT.) */
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     if (stackSize)
         pthread_attr_setstacksize(&attr, stackSize < 65536 ? 65536 : stackSize);
 
@@ -1413,7 +1480,6 @@ HANDLE CreateThread(LPSECURITY_ATTRIBUTES sa, SIZE_T stackSize,
         return NULL;
     }
     pthread_attr_destroy(&attr);
-    o->thread_joinable = 1;
 
     if (threadId) *threadId = o->tid;
     return (HANDLE)o;
@@ -1493,10 +1559,12 @@ BOOL TerminateThread(HANDLE h, DWORD exitCode)
      * waiters and left to run out. */
     fprintf(stderr, "[win32] TerminateThread: no thread cancellation on Android;"
                     " thread %lu keeps running\n", (unsigned long)o->tid);
-#else
-    pthread_cancel(o->thread);
 #endif
     pthread_mutex_lock(&o->lock);
+#if !defined(__ANDROID__)
+    /* An ended thread's ->thread may name a newer one (see w32_object). */
+    if (!o->exited) pthread_cancel(o->thread);
+#endif
     o->exit_code = exitCode;
     o->exited    = 1;
     o->signaled  = 1;
@@ -1520,32 +1588,48 @@ int GetThreadPriority(HANDLE h)
     return (o && o->kind == K_THREAD) ? o->priority : THREAD_PRIORITY_NORMAL;
 }
 
+#if defined(__linux__)
+/* The thread's mask before, or 0 if the new one couldn't be set. */
+static DWORD_PTR thread_affinity_set(pthread_t th, DWORD_PTR mask)
+{
+    DWORD_PTR prev = 0;
+    cpu_set_t set;
+    int i;
+    if (pthread_getaffinity_np(th, sizeof set, &set) == 0)
+        for (i = 0; i < (int)(8 * sizeof prev) && i < CPU_SETSIZE; i++)
+            if (CPU_ISSET(i, &set))
+                prev |= (DWORD_PTR)1 << i;
+    CPU_ZERO(&set);
+    for (i = 0; i < (int)(8 * sizeof mask) && i < CPU_SETSIZE; i++)
+        if (mask & ((DWORD_PTR)1 << i))
+            CPU_SET(i, &set);
+    if (pthread_setaffinity_np(th, sizeof set, &set) != 0)
+        return 0;
+    return prev ? prev : mask;
+}
+#endif
+
 DWORD_PTR SetThreadAffinityMask(HANDLE h, DWORD_PTR mask)
 {
     w32_object *o = (h == PSEUDO_CURRENT_THREAD) ? t_self_obj : (w32_object *)h;
-    pthread_t th = (o && o->kind == K_THREAD) ? o->thread : pthread_self();
-    (void)th;
     if (!mask)
         return 0;
     process_mask_capture();   /* before this thread's mask shrinks */
 #if defined(__linux__)
+    if (!o || o->kind != K_THREAD || o == t_self_obj)
+        return thread_affinity_set(pthread_self(), mask);
     {
+        /* Another thread's ->thread names it only until it ends (see
+         * w32_object); an ended thread has no mask to set. */
         DWORD_PTR prev = 0;
-        cpu_set_t set;
-        int i;
-        if (pthread_getaffinity_np(th, sizeof set, &set) == 0)
-            for (i = 0; i < (int)(8 * sizeof prev) && i < CPU_SETSIZE; i++)
-                if (CPU_ISSET(i, &set))
-                    prev |= (DWORD_PTR)1 << i;
-        CPU_ZERO(&set);
-        for (i = 0; i < (int)(8 * sizeof mask) && i < CPU_SETSIZE; i++)
-            if (mask & ((DWORD_PTR)1 << i))
-                CPU_SET(i, &set);
-        if (pthread_setaffinity_np(th, sizeof set, &set) != 0)
-            return 0;
-        return prev ? prev : mask;
+        pthread_mutex_lock(&o->lock);
+        if (!o->exited)
+            prev = thread_affinity_set(o->thread, mask);
+        pthread_mutex_unlock(&o->lock);
+        return prev;
     }
 #else
+    (void)o;
     return 0;   /* no thread affinity on this host */
 #endif
 }

@@ -175,6 +175,9 @@ if(NOT WIN32)
     # The 2D engine's copies (nv2a_pb_exec.c, blit_2d).
     add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/nv2a_blit2d
                      ${CMAKE_CURRENT_BINARY_DIR}/nv2a_blit2d)
+    # Fixed-function lighting and skinning through the executor.
+    add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/nv2a_ff_exec
+                     ${CMAKE_CURRENT_BINARY_DIR}/nv2a_ff_exec)
 endif()
 
 # The cut-out textures' levels (src/kernel/nv2a_texmip.c, BO-171) are the

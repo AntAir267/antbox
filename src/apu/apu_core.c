@@ -30,6 +30,7 @@
 #include "../kernel/kernel_prof.h"          /* RECOMP_TRACE=dpc: ISR, se_frame */
 #include "../kernel/kernel_pause.h"         /* xbox_HostPauseListener */
 #include "../platform/host_time.h"          /* the guest's clock */
+#include "../platform/timeline_trace.h"     /* RECOMP_TRACE=timeline */
 #include "../platform/recomp_exit_hook.h"   /* the window's way out (BO-206) */
 
 /* ============================================================
@@ -1476,7 +1477,11 @@ static void *mcpx_apu_frame_thread(void *arg)
          * need continuous frame delivery regardless of APU register state.
          * The VP/DSP pipeline (se_frame) only runs when registers allow it. */
         int64_t throttle_us = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+        uint64_t tl0 = xbox_TlNow();          /* RECOMP_TRACE=timeline */
         throttle(d);
+        uint64_t tl1 = tl0 ? xbox_HostNowNs() : 0;
+        if (tl0)
+            xbox_TlSpan("apu throttle", tl0, tl1, 0);
         int64_t pass_us = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
         gap.slept_us += pass_us - throttle_us;
         gap.passes++;
@@ -1577,6 +1582,8 @@ static void *mcpx_apu_frame_thread(void *arg)
         if (!fe_trapped)
             s_fe_trap_since = 0;
         apu_deliver_irq(d);
+        if (tl1)                        /* the frame's work, arg its number */
+            xbox_TlSpan("apu frame", tl1, xbox_HostNowNs(), (uint32_t)d->ep_frame_div);
 
         /* Let the guest in once per frame.
          *

@@ -17,6 +17,16 @@ add_test(NAME restart_snapshot COMMAND restart_test snapshot "a b" "ő")
 add_test(NAME restart_real
     COMMAND ${CMAKE_COMMAND} -E env RESTART_TEST_GIVEN=given
             $<TARGET_FILE:restart_test> real ${CMAKE_CURRENT_BINARY_DIR}/restart_mark.txt "an argument")
+# Another program and added variables (recomp_restart_set_program/_setenv):
+# what the exec would start, and a real restart into the program named.
+if(NOT WIN32)
+    add_test(NAME restart_program
+        COMMAND ${CMAKE_COMMAND} -E env RESTART_TEST_GIVEN=given HOME=/nowhere
+                $<TARGET_FILE:restart_test> program /usr/bin/true "x y")
+    add_test(NAME restart_program_real
+        COMMAND $<TARGET_FILE:restart_test> program-real
+                ${CMAKE_CURRENT_BINARY_DIR}/program_mark.txt $<TARGET_FILE:restart_test>)
+endif()
 # An AppImage: the image file again, named as its runtime was, without the
 # old mount's variables (the exec is not done: the image is the test itself).
 if(NOT WIN32)

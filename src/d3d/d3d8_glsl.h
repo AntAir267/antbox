@@ -77,16 +77,39 @@ extern "C" {
     "    uvec4 atest; uvec4 alpha_only; vec4 tex_scale[4]; uvec4 tex_mode;\n" \
     "    vec4 tex_bias;\n" \
     "    vec4 bump_mat[4]; vec4 bump_lum[4];\n" \
+    "    vec4 hdr; uvec4 sprite;\n" \
+    "    vec4 win[8]; uvec4 win_ctl;\n" \
     "} pc;\n"
 
+/** The window clip, the first statement of a draw's fragment shader (the
+ * combiners' and fs_basic): pc.win[0..win_ctl.y) are the windows in host
+ * pixels, min inclusive and max exclusive, and win_ctl.x 1 keeps a fragment
+ * inside any of them, 2 drops it, 0 (the scissor already holds the clip,
+ * nv2a_win_clip's mode) tests nothing. A uniform branch, so one shader serves
+ * every mode [verified: xemu pgraph/glsl/psh.c window clip, the same test on
+ * gl_FragCoord]. */
+#define D3D8_GLSL_WINCLIP \
+    "    if (pc.win_ctl.x != 0u) {\n" \
+    "        bool w_in = false;\n" \
+    "        for (uint k = 0u; k < pc.win_ctl.y && k < 8u; k++)\n" \
+    "            if (all(greaterThanEqual(gl_FragCoord.xy, pc.win[k].xy))\n" \
+    "                    && all(lessThan(gl_FragCoord.xy, pc.win[k].zw))) {\n" \
+    "                w_in = true;\n" \
+    "                break;\n" \
+    "            }\n" \
+    "        if (w_in != (pc.win_ctl.x == 1u)) discard;\n" \
+    "    }\n"
+
 /** The vertex constants of a screen-space program (nv2a_vp_consts): vp_scale,
- * vp_off, fog_param, then fog_ctl and spec_ctl. */
+ * vp_off, fog_param, then fog_ctl and spec_ctl, then the point size: pt,
+ * pt_ctl and the eight SET_POINT_PARAMS. */
 #define D3D8_GLSL_VPCONSTS \
     "layout(set = 0, binding = 1, std140) uniform VpConsts {\n" \
     "    vec4 vp_scale; vec4 vp_off;\n" \
     "    vec4 fog_param;\n" \
     "    uvec4 fog_ctl;\n" \
     "    uvec4 spec_ctl;\n" \
+    "    vec4 pt; uvec4 pt_ctl; vec4 pp0; vec4 pp1;\n" \
     "} vp;\n"
 
 /** MSL's saturate(), which GLSL lacks. */
@@ -116,6 +139,19 @@ extern "C" {
  * shaderClipDistance and depthClamp (BO-332).
  */
 #define D3D8_GLSL_CLIP_RANGE   0x2
+/**
+ * The vertex unit's arithmetic (d3d8_vsh_glsl.c k_alu): denormals flushed by
+ * the device (SPIR-V execution mode DenormFlushToZero for 32-bit floats;
+ * only where VkPhysicalDeviceVulkan12Properties says
+ * shaderDenormFlushToZeroFloat32), signed zeros, infinities and NaNs kept
+ * by the compiler (SignedZeroInfNanPreserve; shaderSignedZeroInfNanPreserve-
+ * Float32), and every MAC op through the exact per-component rules instead
+ * of the fast forms (RECOMP_DEBUG=vsh_exact). nvk_vsh_glsl_flags() gives the
+ * device's and the debug key's.
+ */
+#define D3D8_GLSL_DENORM_FTZ   0x4
+#define D3D8_GLSL_SZ_INF_NAN   0x8
+#define D3D8_GLSL_VSH_EXACT    0x10
 
 int d3d8_vsh_generate_glsl(const NV2AVshProgram *program, unsigned flags,
                            char *buf, int bufsize);

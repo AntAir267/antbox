@@ -40,7 +40,11 @@ class Disassembler:
                  extra_sections: Optional[list] = None,
                  seed_functions: Optional[list] = None,
                  observed_seeds: Optional[set] = None,
-                 not_functions: Optional[set] = None):
+                 not_functions: Optional[set] = None,
+                 store_aliases: bool = False,
+                 xdk_sigs: bool = False,
+                 xdk_build: Optional[int] = None,
+                 harvest_code_ptrs: bool = True):
         self.xbe_path = xbe_path
         self.analysis_json = analysis_json
         self.output_dir = output_dir or config.DEFAULT_OUTPUT_DIR
@@ -55,6 +59,17 @@ class Disassembler:
         self.observed_seeds = observed_seeds or set()
         # Never accepted as function starts ("not_function" seed entries).
         self.not_functions = set(not_functions or ())
+        # Callback stores mid-body become alias entries (see
+        # FunctionDetector.store_aliases). Off by default.
+        self.store_aliases = store_aliases
+        # XDK library names from xdk/ tables (FunctionDetector.xdk_sigs). Off
+        # by default until measured.
+        self.xdk_sigs = xdk_sigs
+        self.xdk_build = xdk_build
+        # Code pointers in data that land right after a function's end
+        # become starts (FunctionDetector._pass_harvest_code_ptrs). Off by
+        # default until measured.
+        self.harvest_code_ptrs = harvest_code_ptrs
 
         # Components (initialized during run)
         self.image: Optional[BinaryImage] = None
@@ -91,7 +106,10 @@ class Disassembler:
                                              self.extra_sections,
                                              self.seed_functions,
                                              self.observed_seeds,
-                                             self.not_functions):
+                                             self.not_functions,
+                                             self.store_aliases,
+                                             self._xdk_key(),
+                                             self.harvest_code_ptrs):
                 last_time = cache.get_last_run_time()
                 print(f"Cache hit - results unchanged (last run: "
                       f"{last_time:.1f}s)")
@@ -179,6 +197,10 @@ class Disassembler:
         self.func_detector = FunctionDetector(
             self.engine, self.image, self.xrefs, self.labels)
         self.func_detector.not_functions = self.not_functions
+        self.func_detector.store_aliases = self.store_aliases
+        self.func_detector.xdk_sigs = self.xdk_sigs
+        self.func_detector.xdk_build = self.xdk_build
+        self.func_detector.harvest_code_ptrs = self.harvest_code_ptrs
 
         # Add seed functions from vtable scanner or other sources
         if self.seed_functions:
@@ -263,6 +285,8 @@ class Disassembler:
                 print(f"  Seeded {len(self.seed_functions)} function addresses")
 
         num_funcs = self.func_detector.detect_all(sections)
+        if self.xdk_sigs:
+            self._print_xdk()
         if self.verbose:
             summary = self.func_detector.summary()
             print(f"  Total functions: {num_funcs:,d}")
@@ -308,13 +332,53 @@ class Disassembler:
                 cache.save(self.xbe_path, json_path, self.text_only, elapsed,
                            self.extra_sections, self.seed_functions,
                            self.observed_seeds,
-                           self.not_functions)
+                           self.not_functions,
+                           self.store_aliases,
+                           self._xdk_key(),
+                           self.harvest_code_ptrs)
 
             if self.verbose:
                 print(f"\n  Output written to {self.output_dir}/")
 
         print(f"Done in {elapsed:.2f}s")
         return True
+
+    def _xdk_key(self):
+        """What --xdk-sigs adds to the cache fingerprint: the build, the
+        tables, the OOVPA database and the matchers it read. None when off, so
+        old caches stay valid."""
+        if not self.xdk_sigs:
+            return None
+        import hashlib
+        from pathlib import Path
+        h = hashlib.sha256(repr(self.xdk_build).encode())
+        root = Path(__file__).resolve().parent.parent.parent
+        oovpa = root / "third_party" / "XbSymbolDatabase"
+        for p in sorted(list((root / "xdk").rglob("*.toml")) +
+                        list((root / "tools" / "xdk").glob("*.py")) +
+                        [q for q in oovpa.rglob("*") if q.is_file()]):
+            h.update(p.name.encode())
+            h.update(p.read_bytes())
+        return h.hexdigest()
+
+    def _print_xdk(self) -> None:
+        det = self.func_detector
+        res = det.xdk_matches
+        if res is None:
+            return
+        named = sum(1 for va in det.functions
+                    if det.functions[va].detection_method == "xdk_sig")
+        print(f"  XDK {res.build}: {len(res.matches)} names "
+              f"{res.by_method()}, {named} functions start by signature, "
+              f"{len(det.xdk_rejected)} refused, {len(res.ambiguous)} ambiguous; "
+              f"ends: {len(det.xdk_end_extended)} extended to the signature, "
+              f"{len(det.xdk_end_mismatch) - len(det.xdk_end_extended)} differ")
+        if self.verbose:
+            for line in det.xdk_rejected + res.ambiguous:
+                print("    " + line)
+            for va, (end, sig_end) in sorted(det.xdk_end_mismatch.items()):
+                print(f"    end 0x{va:08X}: detector 0x{end:08X}, "
+                      f"signature 0x{sig_end:08X}")
 
     def _get_target_sections(self) -> List[SectionInfo]:
         """Determine which sections to disassemble."""

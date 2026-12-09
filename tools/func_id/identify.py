@@ -18,10 +18,11 @@ from .stub_classifier import classify_stubs
 from .vtable_scanner import scan_vtables
 from .clustering import propagate_labels
 from .output import write_results
+from . import xdk_seeds as xdk
 
 
 def run(xbe_path, functions_path=None, strings_path=None, xrefs_path=None,
-        output_dir=None, verbose=False):
+        output_dir=None, verbose=False, xdk_names=None):
     """
     Run the full function identification pipeline.
 
@@ -32,6 +33,8 @@ def run(xbe_path, functions_path=None, strings_path=None, xrefs_path=None,
         xrefs_path: Path to xrefs.json (or default).
         output_dir: Output directory (or default).
         verbose: Print progress info.
+        xdk_names: XDK library names to seed with ({va: seed}, from
+            xdk_seeds.load / run_matcher), or None.
 
     Returns:
         dict: Summary statistics.
@@ -58,6 +61,14 @@ def run(xbe_path, functions_path=None, strings_path=None, xrefs_path=None,
         print(f"  Strings: {len(strings):,}")
         print(f"  Xrefs: {len(xrefs):,}")
 
+    # ── Phase 0b: XDK seeds ───────────────────────────────────
+    # Names the XDK matchers found (xdk_seeds.py) go in before any stage of
+    # our own: every later stage leaves a seeded address alone.
+    xdk_results = xdk.in_functions(xdk_names or {}, functions)
+    if verbose and xdk_names is not None:
+        print(f"\nPhase 0b: XDK seeds: {len(xdk_results)} of {len(xdk_names)} "
+              f"names start a function ({sum(1 for v in xdk_results.values() if v['category'] == 'crt')} CRT)")
+
     # ── Phase 1: Immediate operand scan + xref merge ─────────
     if verbose:
         print("\nPhase 1: Scanning immediate operands + merging xrefs...")
@@ -79,6 +90,9 @@ def run(xbe_path, functions_path=None, strings_path=None, xrefs_path=None,
     rw_results, rw_modules = identify_rw_functions(
         strings, imm_refs, functions, verbose=verbose
     )
+    for addr in list(rw_results):
+        if addr in xdk_results:
+            del rw_results[addr]
     if verbose:
         print(f"  Done in {time.time() - t2:.1f}s")
 
@@ -90,10 +104,17 @@ def run(xbe_path, functions_path=None, strings_path=None, xrefs_path=None,
     if verbose:
         print(f"  Done in {time.time() - t3:.1f}s")
 
-    # Remove any CRT matches that overlap with RW (RW wins)
+    # Remove any CRT matches that overlap with RW (RW wins) or a seed (the
+    # seed wins; where the two name it differently is reported)
+    crt_vs_xdk = xdk.compare_crt(xdk_results, crt_results)
     for addr in list(crt_results.keys()):
-        if addr in rw_results:
+        if addr in rw_results or addr in xdk_results:
             del crt_results[addr]
+    if verbose and xdk_results:
+        print(f"  At XDK seeds: {crt_vs_xdk['agree']} CRT patterns agree, "
+              f"{len(crt_vs_xdk['differ'])} differ")
+        for line in crt_vs_xdk["differ"]:
+            print("    " + line)
 
     # ── Phase 3b: Stub classification ────────────────────────
     if verbose:
@@ -105,7 +126,7 @@ def run(xbe_path, functions_path=None, strings_path=None, xrefs_path=None,
 
     # Remove stubs that overlap with RW or CRT
     for addr in list(stub_results.keys()):
-        if addr in rw_results or addr in crt_results:
+        if addr in rw_results or addr in crt_results or addr in xdk_results:
             del stub_results[addr]
 
     # Section table from the XBE itself. Both label propagation and vtable
@@ -119,7 +140,7 @@ def run(xbe_path, functions_path=None, strings_path=None, xrefs_path=None,
     t4 = time.time()
     propagated = propagate_labels(
         functions, rw_results, crt_results, imm_refs, strings,
-        verbose=verbose, sections=xbe_sections
+        verbose=verbose, sections=xbe_sections, xdk_results=xdk_results
     )
     if verbose:
         print(f"  Done in {time.time() - t4:.1f}s")
@@ -139,7 +160,8 @@ def run(xbe_path, functions_path=None, strings_path=None, xrefs_path=None,
         sections=xbe_sections if xbe_sections else None
     )
     # Only classify functions not already labeled by earlier phases
-    already_labeled = set(rw_results) | set(crt_results) | set(propagated) | set(stub_results)
+    already_labeled = (set(rw_results) | set(crt_results) | set(propagated) | set(stub_results)
+                       | set(xdk_results))
     vtable_new = {a: v for a, v in vtable_results.items() if a not in already_labeled}
     if verbose:
         print(f"  New classifications from vtable: {len(vtable_new)}")
@@ -175,7 +197,12 @@ def run(xbe_path, functions_path=None, strings_path=None, xrefs_path=None,
 
     summary = write_results(
         functions, rw_results, crt_results, propagated, rw_modules,
-        output_dir, verbose=verbose, stub_results=stub_results
+        output_dir, verbose=verbose, stub_results=stub_results,
+        xdk_results=xdk_results,
+        xdk_info=None if xdk_names is None else {
+            "names": len(xdk_names), "seeded": len(xdk_results),
+            "crt_patterns_agree": crt_vs_xdk["agree"],
+            "crt_patterns_differ": crt_vs_xdk["differ"]},
     )
 
     if verbose:

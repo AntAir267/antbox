@@ -38,6 +38,12 @@ int nvk_cache_dir(char *out, size_t n);
 /* Since startup: SPIR-V served from the disk cache, and compiled. */
 void nvk_glsl_stats(uint64_t *hits, uint64_t *compiles);
 
+/* The flags of d3d8_vsh_generate_glsl for the vertex unit's arithmetic
+ * (d3d8_glsl.h D3D8_GLSL_DENORM_FTZ, _SZ_INF_NAN, _VSH_EXACT) on this device:
+ * the float controls it has, unless RECOMP_DEBUG=vsh_fc=0, and
+ * RECOMP_DEBUG=vsh_exact. Both backends draw with these. */
+unsigned nvk_vsh_glsl_flags(void);
+
 #ifdef __cplusplus
 }
 #endif

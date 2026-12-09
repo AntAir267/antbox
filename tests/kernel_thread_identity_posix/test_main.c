@@ -131,7 +131,8 @@ static uint32_t kcall(int slot, int n, const uint32_t *args)
 
 
 enum { K_INIT_DPC, K_INIT_TIMER, K_SET_TIMER, K_CANCEL_TIMER,
-       K_INIT_EVENT, K_SET_EVENT, K_RESET_EVENT, K_WAIT, K_COUNT };
+       K_INIT_EVENT, K_SET_EVENT, K_RESET_EVENT, K_WAIT,
+       K_SET_PRIO, K_QUERY_PRIO, K_COUNT };
 
 /* A thread waiting on EV_SYNC for a second, on a stack of its own. */
 static volatile LONG s_waiter_done;
@@ -155,6 +156,28 @@ static DWORD WINAPI host_thread(LPVOID p)
         g_fs_base = tib;
     see(s);
     return tib ? 0 : 1;
+}
+
+/* A host thread with a guest object of its own (thobj_current's, as the
+ * main thread's is) raising itself through KeSetBasePriorityThread, which
+ * takes the KTHREAD, not a host handle. */
+static volatile uint32_t s_prio_obj, s_prio_prev, s_prio_query;
+static DWORD WINAPI prio_thread(LPVOID p)
+{
+    uint32_t args[2];
+    uint32_t tib = xbox_AllocThreadTib();
+    uint32_t stack = s_stack - 0x800;
+
+    (void)p;
+    if (!tib)
+        return 1;
+    g_fs_base = tib;
+    s_prio_obj = G32(tib + 0x28);
+    args[0] = s_prio_obj; args[1] = 16;
+    s_prio_prev = kcall_on(stack, K_SET_PRIO, 2, args);
+    args[0] = s_prio_obj;
+    s_prio_query = kcall_on(stack, K_QUERY_PRIO, 1, args);
+    return 0;
 }
 
 static unsigned char *load(const char *path, size_t *n)
@@ -206,7 +229,9 @@ int main(int argc, char **argv)
     put32(xbe, THUNKS - BASE + 0x14, 0x80000000u | 145);
     put32(xbe, THUNKS - BASE + 0x18, 0x80000000u | 138);
     put32(xbe, THUNKS - BASE + 0x1C, 0x80000000u | 159);
-    put32(xbe, THUNKS - BASE + 0x20, 0);
+    put32(xbe, THUNKS - BASE + 0x20, 0x80000000u | 143);
+    put32(xbe, THUNKS - BASE + 0x24, 0x80000000u | 124);
+    put32(xbe, THUNKS - BASE + 0x28, 0);
 
     if (!xbox_MemoryLayoutInit(xbe, n)) { fprintf(stderr, "memory layout failed\n"); return 2; }
     xbox_kernel_set_thunk_address(THUNKS, K_COUNT);
@@ -351,6 +376,36 @@ int main(int argc, char **argv)
           "host threads: fs:[0x18] NtTib.Self is the thread's own TIB");
     check(s_host[0].dpc_active == 0 && s_host[1].dpc_active == 0,
           "host threads: fs:[0x58] is 0 outside a DPC");
+
+    /* KeSetBasePriorityThread / KeQueryBasePriorityThread (143 / 124). */
+    {
+        HANDLE h = CreateThread(NULL, 0, prio_thread, NULL, 0, NULL);
+        DWORD rc = 1;
+
+        WaitForSingleObject(h, 5000);
+        GetExitCodeThread(h, &rc);
+        CloseHandle(h);
+        printf("  priority: object 0x%08X, set returned %d, query %d\n",
+               s_prio_obj, (int)s_prio_prev, (int)s_prio_query);
+        check(rc == 0 && s_prio_obj && s_prio_prev == 0,
+              "priority: a thread's first set reports the previous base 0");
+        check(s_prio_query == 16,
+              "priority: +16 reaches its own host thread (time critical)");
+        args[0] = s_prio_obj;
+        check(kcall(K_QUERY_PRIO, 1, args) == 16,
+              "priority: another thread's query finds the same host thread");
+        args[0] = s_prio_obj; args[1] = (uint32_t)-16;
+        check(kcall(K_SET_PRIO, 2, args) == 16,
+              "priority: another thread's set returns the previous base");
+        args[0] = s_prio_obj;
+        check(kcall(K_QUERY_PRIO, 1, args) == (uint32_t)-16,
+              "priority: -16 saturates to idle and reads back as -16");
+        args[0] = s_prio_obj; args[1] = 5;
+        kcall(K_SET_PRIO, 2, args);
+        args[0] = s_prio_obj;
+        check(kcall(K_QUERY_PRIO, 1, args) == 2,
+              "priority: +5 stops at highest (+2), short of time critical");
+    }
 
     printf("\n%s (%d failure(s))\n", failures ? "FAILED" : "all passed", failures);
     return failures ? 1 : 0;

@@ -644,6 +644,30 @@ VOID __stdcall xbox_RtlLeaveCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
     }
 }
 
+/* The same shadow as Enter and Leave: a title pairs TryEnter with a plain
+ * Leave, and other threads take the section with a plain Enter. The bridge
+ * used to keep a table of its own for TryEnter, so its host lock stayed held
+ * for good (Leave let go of a shadow it never took) and excluded no one who
+ * used Enter. Quantum Redshift's audio worker services its music streams
+ * only when its TryEnter succeeds, and never did after another thread's
+ * (apexJCL/xboxrecomp 86658bc, MIT). */
+BOOLEAN __stdcall xbox_RtlTryEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSection)
+{
+    CRITICAL_SECTION* cs = xbox_cs_shadow(CriticalSection);
+    BOOLEAN got;
+
+    if (!cs)
+        return FALSE;
+    got = TryEnterCriticalSection(cs) ? TRUE : FALSE;
+    if (got) {
+        InterlockedIncrement(&g_cs_enters);
+        crt_lock_trace("take", CriticalSection);
+        xbox_cs_note_owner(cs);
+    }
+    xbox_cs_done(cs);
+    return got;
+}
+
 VOID __stdcall xbox_RtlInitializeCriticalSection(PRTL_CRITICAL_SECTION CriticalSection)
 {
     /* Creating the shadow here is not required -- Enter does it -- but doing

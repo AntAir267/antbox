@@ -98,6 +98,65 @@ def test_port():
     print("ok  port_names: rejects zero-filled signatures")
 
 
+def _sig(n):
+    # a 12-byte opening, distinct per n
+    return b"\x55\x8b\xec\x83\xec" + bytes([0x10 + n]) + b"\x90\x91\x92\x93\x94\x95"
+
+
+def test_anchor_by_spacing():
+    # Donor DSOUND: A at +0x00 (one of a kind) and a wrapper W at +0x40.
+    # Target DSOUND (at 0x60000): A at +0x00, W at +0x40 and a look-alike of W
+    # at +0x200 (another object's wrapper with the same opening bytes).
+    W = _sig(2)
+    donor = bytearray(0x1000)
+    donor[0x00:0x0C] = _sig(1)
+    donor[0x40:0x4C] = W
+    donor_raw = b"\x00" * 0x3000 + bytes(donor)
+    donor_syms = {0x50000: "A", 0x50040: "W"}
+    tgt = bytearray(0x1000)
+    tgt[0x00:0x0C] = _sig(1)
+    tgt[0x40:0x4C] = W
+    tgt[0x200:0x20C] = W
+    tgt_secs = [("DSOUND", 0x60000, 0x1000, 0x100, 0x1000)]
+    tgt_raw = b"\x00" * 0x100 + bytes(tgt)
+    starts = {0x60000, 0x60040, 0x60200}
+
+    names, stats = port_names(donor_raw, SECTIONS, donor_syms, tgt_raw, tgt_secs,
+                              starts, ["DSOUND"], 12, anchor=False)
+    assert names == {0x60000: "A"} and stats["ambiguous"] == 1 and stats["anchored"] == 0
+
+    names, stats = port_names(donor_raw, SECTIONS, donor_syms, tgt_raw, tgt_secs,
+                              starts, ["DSOUND"], 12)
+    assert names == {0x60000: "A", 0x60040: "W"}, (names, stats)
+    assert stats["anchored"] == 1 and stats["anchored_at"] == [0x60040]
+
+    # No matched neighbour at the donor's spacing: stays dropped.
+    tgt2 = bytearray(tgt)
+    tgt2[0x00:0x0C] = b"\x00" * 12
+    names, stats = port_names(donor_raw, SECTIONS, donor_syms, b"\x00" * 0x100 + bytes(tgt2),
+                              tgt_secs, starts, ["DSOUND"], 12)
+    assert names == {} and stats["anchored"] == 0
+    print("ok  port_names: look-alikes settled by spacing to a matched neighbour")
+
+
+def test_anchor_chains_and_never_reuses():
+    try:
+        from .map_names import anchor_by_spacing
+    except ImportError:  # executed as a script
+        from map_names import anchor_by_spacing
+    # 0x100 matched to 0x1100; 0x140 has candidates 0x1140 (spacing fits) and
+    # 0x2140; then 0x180 anchors on the newly anchored 0x140.
+    matched = {0x100: 0x1100}
+    settled = anchor_by_spacing({0x140: [0x1140, 0x2140], 0x180: [0x1180, 0x3000]}, matched)
+    assert settled == {0x140, 0x180} and matched[0x180] == 0x1180
+    # a candidate already taken by another donor function is not reused
+    matched = {0x100: 0x1100, 0x200: 0x1140}
+    assert anchor_by_spacing({0x140: [0x1140]}, matched) == set()
+    # two candidates at the same spacing (one from each neighbour): undecided
+    matched = {0x100: 0x1100, 0x200: 0x2200}
+    assert anchor_by_spacing({0x140: [0x1140, 0x2140]}, matched) == set()
+
+
 def test_check_entry():
     # Matched pair: MAP's entry resolves to the XBE header's entry.
     assert check_entry(0x11100, {"entry_point": "0x00011100"}) is True
@@ -112,5 +171,7 @@ if __name__ == "__main__":
     test_parse()
     test_va_to_off()
     test_port()
+    test_anchor_by_spacing()
+    test_anchor_chains_and_never_reuses()
     test_check_entry()
     print("\nall passed")

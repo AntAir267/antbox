@@ -399,6 +399,13 @@ static BOOL xbox_partition_device_path(const char *xbox_path, WCHAR *out, DWORD 
     return TRUE;
 }
 
+int xbox_path_save_dir(char *out, size_t n)
+{
+    if (!out || !n || !s_save_dir[0])
+        return 0;
+    return WideCharToMultiByte(CP_UTF8, 0, s_save_dir, -1, out, (int)n, NULL, NULL) > 0;
+}
+
 void xbox_path_init(const char* game_dir, const char* save_dir)
 {
     WCHAR save_base[MAX_PATH];
@@ -804,8 +811,21 @@ static void fold_case(char *path, size_t keep)
         if (!(exact || folded) || !end)
             return;
         comp = end + 1;
+        /* Doubled separators: Test Drive: Eve of Destruction asks for
+         * "d:\data\\uibig.res" (the disc has UIBig.res). An empty
+         * component matched nothing and folding stopped short of the name. */
+        while (*comp == '/')
+            comp++;
     }
 }
+int xbox_path_save_dir(char *out, size_t n)
+{
+    if (!out || !n || !s_save_dir[0])
+        return 0;
+    snprintf(out, n, "%s", s_save_dir);
+    return 1;
+}
+
 void xbox_path_init(const char* game_dir, const char* save_dir)
 {
     if (game_dir) {

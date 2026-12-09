@@ -86,6 +86,45 @@ def main():
              "into each other.",
     )
 
+    parser.add_argument(
+        "--store-aliases",
+        action="store_true",
+        help="Make an alias entry wherever the guest stores a code address "
+             "into memory (mov [mem], imm32), even mid-function: a callback "
+             "installed into a struct or vtable slot. Off by default: on "
+             "MA2 and Maximum Chase many such stores are NV2A push-buffer "
+             "method headers (0x00040130 and the like) that happen to be "
+             "code addresses.",
+    )
+
+    parser.add_argument(
+        "--xdk-sigs",
+        action="store_true",
+        help="Name XDK library functions from the per-build signature tables "
+             "in xdk/ (tools/xdk/match.py) and take the byte matches as known "
+             "function starts, with the signature length as an end check. "
+             "Off by default until measured on every game.",
+    )
+    parser.add_argument(
+        "--xdk-build",
+        type=int,
+        default=None,
+        help="With --xdk-sigs: use this build's tables instead of the one the "
+             "XBE's library versions pick.",
+    )
+
+    parser.add_argument(
+        "--harvest-code-ptrs",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Make a function start of a code pointer read out of data (a "
+             "data section, or bytes of a code section no function covers) "
+             "when it lands in a gap right after a function's ret or jmp, or "
+             "the padding after one, and probes as a function body. Finds "
+             "callbacks reached only through a table, like XPP's USB driver "
+             "tables. On by default (measured on 10 XBEs, 2026-12-07); --no-harvest-code-ptrs turns it off.",
+    )
+
     args = parser.parse_args()
 
     try:
@@ -117,6 +156,10 @@ def main():
             seed_functions=seed_funcs,
             observed_seeds=observed,
             not_functions=not_functions,
+            store_aliases=args.store_aliases,
+            xdk_sigs=args.xdk_sigs,
+            xdk_build=args.xdk_build,
+            harvest_code_ptrs=args.harvest_code_ptrs,
         )
         success = disassembler.run()
         sys.exit(0 if success else 1)

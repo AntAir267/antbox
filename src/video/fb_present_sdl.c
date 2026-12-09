@@ -1936,7 +1936,12 @@ int xbox_HostWindowMain(int (*guest_main)(void))
      * 60 Hz screen next to a 120 Hz one for latency runs (BO-74). */
     {
         const char *e = recomp_env(RENV_WINDOW_DISPLAY);
+        /* After a restart (a setting that needs one), the display the last
+         * run's window was on, if it is still there. */
+        int prev = recomp_restart_display();
         win_pos = e ? (int)SDL_WINDOWPOS_CENTERED_DISPLAY(atoi(e))
+                : prev >= 0 && prev < SDL_GetNumVideoDisplays()
+                    ? (int)SDL_WINDOWPOS_CENTERED_DISPLAY(prev)
                     : (int)SDL_WINDOWPOS_CENTERED;
     }
     win_pw = win_w * scale;
@@ -2535,6 +2540,8 @@ int xbox_HostWindowMain(int (*guest_main)(void))
         android_teardown_end(vk, destroy);
     }
 #endif
+    /* Where it was, for a restart (recomp_restart.h). */
+    recomp_restart_set_display(SDL_GetWindowDisplayIndex(win));
     SDL_DestroyWindow(win);
     /* The main pump flag stays set: guest and OHCI threads keep running
      * until exit(), and must not start calling SDL_GameControllerUpdate

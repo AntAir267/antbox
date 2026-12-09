@@ -15,6 +15,7 @@
 #include "d3d8_glsl.h"
 #include "nv2a_vk_glsl.h"
 #include "nv2a_backend_common.h"
+#include "nv2a_vsh_cpu.h"
 
 /* The kernel library expects these from the title's generated code. */
 typedef void (*recomp_func_t)(void);
@@ -78,6 +79,70 @@ int main(void)
         d3d8_vsh_parse(prog, len, &parsed);
         n = d3d8_vsh_generate_glsl(&parsed, D3D8_GLSL_SCREEN_SPACE, buf, (int)sizeof buf);
         check("vsh-ss", i, NVK_STAGE_VERTEX, buf, n);
+        /* the arithmetic flags (float controls; the exact forms), as
+         * nvk_vsh_glsl_flags gives them */
+        n = d3d8_vsh_generate_glsl(&parsed, D3D8_GLSL_SCREEN_SPACE | D3D8_GLSL_CLIP_RANGE
+                                   | (i & 1 ? D3D8_GLSL_DENORM_FTZ | D3D8_GLSL_SZ_INF_NAN : 0u)
+                                   | D3D8_GLSL_VSH_EXACT, buf, (int)sizeof buf);
+        check("vsh-exact", i, NVK_STAGE_VERTEX, buf, n);
+        n = d3d8_vsh_generate_glsl(&parsed, D3D8_GLSL_SCREEN_SPACE | D3D8_GLSL_DENORM_FTZ
+                                   | D3D8_GLSL_SZ_INF_NAN, buf, (int)sizeof buf);
+        check("vsh-fc", i, NVK_STAGE_VERTEX, buf, n);
+    }
+    {
+        /* The longest text: 136 slots, every one a MAD of relative
+         * constants with a LIT beside it, written to a temp and an output
+         * under all the flags, must fit the backends' 64 KB (vs_build). */
+        for (k = 0; k < NV2A_VS_MAX_INSTRUCTIONS; k++) {
+            uint32_t *w = &prog[k * 4];
+            w[0] = 0;
+            w[1] = (7u << 25) | (4u << 21) | (191u << 13) | 0x1Bu | (1u << 8);
+            w[2] = (3u << 26) | (0x1Bu << 17) | (1u << 25) | (3u << 11) | (0x1Bu << 2) | (1u << 10);
+            w[3] = (3u << 28) | (11u << 20) | (0xFu << 24) | (0xFu << 16) | (0xFu << 12)
+                 | (1u << 11) | (12u << 3) | (1u << 1)
+                 | (k == NV2A_VS_MAX_INSTRUCTIONS - 1 ? 1u : 0u);
+        }
+        d3d8_vsh_parse(prog, NV2A_VS_MAX_INSTRUCTIONS, &parsed);
+        n = d3d8_vsh_generate_glsl(&parsed, D3D8_GLSL_SCREEN_SPACE | D3D8_GLSL_CLIP_RANGE
+                                   | D3D8_GLSL_DENORM_FTZ | D3D8_GLSL_SZ_INF_NAN
+                                   | D3D8_GLSL_VSH_EXACT, buf, (int)sizeof buf);
+        printf("glsl_split: longest vertex program %d bytes of GLSL (backends' buffer 65536)\n", n);
+        if (n >= 65536 && ++s_bad <= 5)
+            printf("FAIL: the longest vertex program's GLSL does not fit 64 KB\n");
+        check("vsh-longest", 0, NVK_STAGE_VERTEX, buf, n);
+    }
+    /* The fixed-function programs the executor builds (nv2a_vsh_ff_program_cfg):
+     * every light kind with the local eye and the colour-material sources,
+     * every skinning mode, with texgen. */
+    {
+        static uint32_t ff[NV2A_VSH_SLOTS][4];
+        static const uint32_t gen[4][4] = {
+            { 0x2402, 0x2402, 0x8512, 0x2400 }, { 0x8511, 0x8511, 0x8511, 0 } };
+        static const uint32_t mat[4] = { 1, 0, 0, 0 };
+        Nv2aFfpConfig cfg;
+        int c = 0;
+        for (k = 0; k < 7 * 4 * 2; k++) {
+            uint32_t len;
+            memset(&cfg, 0, sizeof cfg);
+            cfg.skin = (uint32_t)(k % 7);
+            cfg.lighting = (k / 7) % 4 != 0;
+            cfg.lights = (k / 7) % 4 == 1 ? 0x1u : (k / 7) % 4 == 2 ? 0x2u | 0x3u << 2 : 0x1u | 0x2u << 2;
+            cfg.light_ctl = k / 28 ? 0x10001u : 0u;
+            cfg.color_material = k / 28 ? 0x19u : 0x00u;
+            cfg.specular_enable = 1;
+            cfg.normalize = 1;
+            cfg.texgen = k & 1 ? gen : NULL;
+            cfg.texmat_en = mat;
+            cfg.lrow = 0x60;
+            len = nv2a_vsh_ff_program_cfg(ff, NV2A_VSH_SLOTS, &cfg);
+            if (!len)
+                continue;
+            d3d8_vsh_parse(&ff[0][0], (int)len, &parsed);
+            n = d3d8_vsh_generate_glsl(&parsed, D3D8_GLSL_SCREEN_SPACE, buf, (int)sizeof buf);
+            check("vsh-ff", k, NVK_STAGE_VERTEX, buf, n);
+            c++;
+        }
+        printf("glsl_split: %d fixed-function programs\n", c);
     }
     for (i = 0; i < NCOMB; i++) {
         uint32_t cicw[8], aicw[8], cocw[8], aocw[8];

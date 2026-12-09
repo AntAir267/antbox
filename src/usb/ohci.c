@@ -8,6 +8,7 @@
  */
 #include "ohci.h"
 #include "recomp_env.h"
+#include "recomp_fixes.h"
 #include "latency_trace.h"
 #include "host_time.h"
 #include "../platform/mmio_decode.h"
@@ -1156,8 +1157,14 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
         /* Operational is HCFS == 10b in bits 7:6. Interrupting a controller
          * the driver has not started yet is not a test of anything. */
         if ((control & 0xC0u) != 0x80u) {
-            if (++waited > 1500)              /* 30 s and it never started */
-                break;
+            /* Keep waiting: a slow boot can take the driver longer than any
+             * limit, and giving up left the title with no pad (4 boots in 10
+             * on MA2 upstream, when a 1500-tick limit meant 6 s, not the 30 s
+             * it was written for). Say so once, at 30 s. */
+            if (++waited == 30000u / OHCI_TICK_MS) {
+                fprintf(stderr, "  [OHCI0] not operational after 30 s; still waiting\n");
+                fflush(stderr);
+            }
             continue;
         }
         if (!(enable & INTR_MIE))
@@ -1175,6 +1182,9 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
              * mapping can be found by measurement rather than assumed. */
             const char *pspec = recomp_env(RENV_USB_PORT);
             unsigned port = pspec ? (unsigned)atoi(pspec) : 0u;
+            /* Fix xapi_port_order: root port 3 is front port 1 (slot 0), and
+             * the next pad, on root port 4, is slot 1. */
+            if (!pspec && recomp_fix_on(RFIX_XAPI_PORT_ORDER)) port = 2u;
             if (port >= s_ndp) port = s_ndp - 1u;
             hc->reg[(HcRhPortStatus1 + port * 4) / 4] |= PORT_CCS | PORT_CSC;
             hc->reg[HcInterruptStatus / 4] |= INTR_RHSC;
@@ -1182,7 +1192,7 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
             s_plugged_pads = 1;
             first_port = port;
             fprintf(stderr, "  [OHCI0] operational after %u ms; device "
-                            "arriving on port 1\n", waited * 20);
+                            "arriving on port %u\n", waited * OHCI_TICK_MS, port + 1);
             fflush(stderr);
         }
 
@@ -1410,6 +1420,8 @@ void xbox_OhciInit(void)
         if (ndpspec) {
             int n = atoi(ndpspec);
             if (n >= 1 && n <= 4) s_ndp = (unsigned)n;
+        } else if (recomp_fix_on(RFIX_XAPI_PORT_ORDER)) {
+            s_ndp = 4;      /* the console's four ports: see the plug below */
         }
         if (padspec) {
             int n = atoi(padspec);

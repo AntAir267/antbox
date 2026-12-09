@@ -1,12 +1,239 @@
 /* The texture helpers every path shares (nv2a_backend_common.h): cube-map
  * face selection and face stride, and SET_TEXTURE_FILTER's linear rule. */
 #include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
 #include "nv2a_backend_common.h"
 
 #define CHECK(x) do { if (!(x)) { printf("FAIL line %d: %s\n", __LINE__, #x); return 1; } } while (0)
 #define NEAR(a, b) ((a) - (b) < 1e-6f && (b) - (a) < 1e-6f)
 
 static uint32_t resolve_id(uint32_t offset) { return offset; }
+
+static uint32_t rng_state = 0x12345678u;
+static uint32_t rng(void)
+{
+    rng_state ^= rng_state << 13; rng_state ^= rng_state >> 17; rng_state ^= rng_state << 5;
+    return rng_state;
+}
+
+static double now_s(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
+/* Volume textures (nv2a_tex_decode_volume) on known data. A swizzled box:
+ * each texel's value names its (x, y, z), written at the address
+ * xbox_swizzle_offset_3d gives (the per-texel Z order, an independent
+ * walker from the masks the decoder uses), for 8x4x2 A8R8G8B8 with its
+ * second level (4x2x1) after it, and 64x64x4 A8Y8 (MechAssault 2's smoke).
+ * A DXT1 volume: 8x8x8, one solid-colour block per (block x, block y,
+ * slice), laid out as xemu's s3tc_decompress_3d reads it -- slices in
+ * groups of four, block row, block column, slice -- then 8x8x2 (one group,
+ * two slices) and a 2x2x1 level. */
+static uint32_t vol_argb(uint32_t x, uint32_t y, uint32_t z, uint32_t l)
+{
+    return 0x80000000u | (l << 28) | (x << 16) | (y << 8) | z;
+}
+
+static int volume_decode(void)
+{
+    static uint8_t mem[64 * 64 * 4 * 4];
+    static uint32_t out[64 * 64 * 4 + 64];
+    uint32_t x, y, z, i, n;
+
+    /* 8x4x2 A8R8G8B8, two levels. */
+    {
+        uint32_t *m = (uint32_t *)mem, l, base = 0;
+        for (l = 0; l < 2; l++) {
+            uint32_t w = 8u >> l, h = 4u >> l, d = 2u >> l;
+            for (z = 0; z < d; z++)
+                for (y = 0; y < h; y++)
+                    for (x = 0; x < w; x++)
+                        m[base + xbox_swizzle_offset_3d(x, y, z, w, h, d)] = vol_argb(x, y, z, l);
+            base += w * h * d;
+        }
+        CHECK(nv2a_tex_volume_extent(0x06, 8, 4, 2, 2) == base * 4u);
+        CHECK(nv2a_tex_volume_texels(8, 4, 2, 2) == base);
+        memset(out, 0xCD, sizeof out);
+        nv2a_tex_decode_volume(mem, 0x06, 8, 4, 2, 2, NULL, 0, out);
+        for (i = 0, l = 0; l < 2; l++) {
+            uint32_t w = 8u >> l, h = 4u >> l, d = 2u >> l;
+            for (z = 0; z < d; z++)
+                for (y = 0; y < h; y++)
+                    for (x = 0; x < w; x++, i++)
+                        if (out[i] != vol_argb(x, y, z, l)) {
+                            printf("FAIL volume A8R8G8B8 l%u (%u,%u,%u): %08X\n", l, x, y, z, out[i]);
+                            return 1;
+                        }
+        }
+        CHECK(out[i] == 0xCDCDCDCDu);
+    }
+    /* 64x64x4 A8Y8: Y low byte, A high (LIN_A8Y8's decode). */
+    {
+        uint16_t *m = (uint16_t *)mem;
+        for (z = 0; z < 4; z++)
+            for (y = 0; y < 64; y++)
+                for (x = 0; x < 64; x++)
+                    m[xbox_swizzle_offset_3d(x, y, z, 64, 64, 4)] =
+                        (uint16_t)(((x * 4 + z) << 8) | (y * 4 + z));
+        CHECK(nv2a_tex_volume_level_bytes(0x1A, 64, 64, 4) == 64u * 64u * 4u * 2u);
+        nv2a_tex_decode_volume(mem, 0x1A, 64, 64, 4, 1, NULL, 0, out);
+        for (z = 0; z < 4; z++)
+            for (y = 0; y < 64; y++)
+                for (x = 0; x < 64; x++) {
+                    uint32_t a = x * 4 + z, yy = y * 4 + z;
+                    CHECK(out[(z * 64 + y) * 64 + x] == ((a << 24) | yy * 0x010101u));
+                }
+    }
+    /* DXT1 8x8x8 (two groups of four slices), then 4x4x4 and 2x2x2 levels.
+     * A solid block: c0 = c1 = the colour, every index 0. */
+    {
+        uint8_t *b = mem;
+        uint32_t lw[3] = { 8, 4, 2 }, ld[3] = { 8, 4, 2 }, l, z0, bx, by, sl, total = 0;
+        for (l = 0; l < 3; l++) {
+            uint32_t nb = (lw[l] + 3) / 4;
+            for (z0 = 0; z0 < ld[l]; z0 += 4)
+                for (by = 0; by < nb; by++)
+                    for (bx = 0; bx < nb; bx++)
+                        for (sl = 0; sl < 4 && z0 + sl < ld[l]; sl++) {
+                            /* 565: r = bx * 8 + l, g = by * 16 + 1, b = slice */
+                            uint16_t c = (uint16_t)(((bx * 8 + l) << 11) | ((by * 16 + 1) << 5) | (z0 + sl));
+                            b[0] = (uint8_t)c; b[1] = (uint8_t)(c >> 8);
+                            b[2] = (uint8_t)c; b[3] = (uint8_t)(c >> 8);
+                            b[4] = b[5] = b[6] = b[7] = 0;
+                            b += 8;
+                        }
+            total += nb * nb * ld[l] * 8;
+        }
+        CHECK(nv2a_tex_volume_extent(0x0C, 8, 8, 8, 3) == total);
+        CHECK((uint32_t)(b - mem) == total);
+        n = (uint32_t)nv2a_tex_volume_texels(8, 8, 8, 3);
+        memset(out, 0xCD, sizeof out);
+        nv2a_tex_decode_volume(mem, 0x0C, 8, 8, 8, 3, NULL, 0, out);
+        for (i = 0, l = 0; l < 3; l++)
+            for (z = 0; z < ld[l]; z++)
+                for (y = 0; y < lw[l]; y++)
+                    for (x = 0; x < lw[l]; x++, i++) {
+                        uint32_t want = 0xFF000000u
+                            | (d3d8_expand_channel((x / 4) * 8 + l, 5) << 16)
+                            | (d3d8_expand_channel((y / 4) * 16 + 1, 6) << 8)
+                            | d3d8_expand_channel(z, 5);
+                        if (out[i] != want) {
+                            printf("FAIL volume DXT1 l%u (%u,%u,%u): %08X want %08X\n",
+                                   l, x, y, z, out[i], want);
+                            return 1;
+                        }
+                    }
+        CHECK(i == n && out[n] == 0xCDCDCDCDu);
+        /* Six slices: a group of four, then one of two. */
+        CHECK(nv2a_tex_volume_level_bytes(0x0C, 8, 8, 6) == 2u * 2u * 6u * 8u);
+        CHECK(nv2a_tex_volume_level_bytes(0x0F, 4, 4, 3) == 3u * 16u);
+        CHECK(nv2a_tex_volume_level_bytes(0x12, 4, 4, 2) == 0);   /* linear: none */
+    }
+    {   /* FORMAT: BASE_SIZE_P [31:28] is the depth; ADDRESS P [19:16];
+         * a volume's levels stop at 4x4 (xemu). 64x64x4, 7 levels asked. */
+        uint32_t r[16] = { 0 };
+        uint8_t set[16] = { 0 };
+        struct nv2a_stage st;
+        r[0] = 0x1000;
+        r[0x08 / 4] = 0x00030101u;
+        r[0x0C / 4] = (1u << 30) | (0xFFFu << 6);
+        r[0x04 / 4] = (2u << 28) | (6u << 24) | (6u << 20) | (7u << 16) | (0x1Au << 8) | (3u << 4);
+        nv2a_stage_decode(0, r, set, 0, 0, resolve_id, NV2A_STAGE_MIPS, &st);
+        CHECK(st.dims == 3 && st.depth == 4 && st.width == 64 && st.height == 64);
+        CHECK(st.addr_p == 3 && st.levels == 5 && st.lod_max == 4);
+        r[0x04 / 4] = (r[0x04 / 4] & ~0xF0u) | (2u << 4);    /* 2D: depth 1 */
+        nv2a_stage_decode(0, r, set, 0, 0, resolve_id, NV2A_STAGE_MIPS, &st);
+        CHECK(st.depth == 1 && st.levels == 7);
+    }
+    return 0;
+}
+
+/* The block decoder against the texel decoder it replaces in whole-level
+ * uploads: every texel the same, on random blocks (both DXT1 modes, both
+ * DXT5 alpha modes, by chance and forced) and on levels below 4x4 and not a
+ * multiple of 4. Then the time for a 256x256 level each way. */
+static int dxt_block_vs_texel(void)
+{
+    static const uint32_t fmts[3] = { 0x0C, 0x0E, 0x0F };
+    static const uint32_t dims[][2] = { {1,1}, {2,2}, {4,4}, {8,4}, {2,8}, {12,20}, {64,64}, {256,256} };
+    static uint8_t img[256 * 256];
+    static uint32_t a[256 * 256], b[256 * 256 + 1];
+    uint32_t f, d, i, x, y;
+    for (f = 0; f < 3; f++)
+        for (d = 0; d < sizeof dims / sizeof dims[0]; d++) {
+            uint32_t w = dims[d][0], h = dims[d][1], bb = d3d8_format_dxt_block_bytes(fmts[f]);
+            uint32_t n = ((w + 3) / 4) * ((h + 3) / 4) * bb, k;
+            for (k = 0; k < 4; k++) {       /* 0: random; 1/2: endpoint order forced */
+                for (i = 0; i < n; i++)
+                    img[i] = (uint8_t)rng();
+                if (k) {
+                    for (i = 0; i < n; i += bb) {
+                        uint8_t *c = img + i + (bb == 16 ? 8 : 0), t;
+                        uint32_t c0 = c[0] | c[1] << 8, c1 = c[2] | c[3] << 8;
+                        if ((k == 1) != (c0 > c1)) {     /* k 1: c0 > c1, else c0 <= c1 */
+                            t = c[0]; c[0] = c[2]; c[2] = t; t = c[1]; c[1] = c[3]; c[3] = t;
+                        }
+                        if (k == 3) { c[2] = c[0]; c[3] = c[1]; }    /* equal endpoints */
+                        if (bb == 16 && (k == 2) != (img[i] <= img[i + 1])) {
+                            t = img[i]; img[i] = img[i + 1]; img[i + 1] = t;
+                        }
+                    }
+                }
+                for (y = 0; y < h; y++)
+                    for (x = 0; x < w; x++) {
+                        a[y * w + x] = 0xDEADBEEFu;
+                        if (!d3d8_dxt_decode_texel(img, fmts[f], x, y, w, &a[y * w + x])) {
+                            printf("FAIL texel decode fmt %02X\n", fmts[f]);
+                            return 1;
+                        }
+                    }
+                memset(b, 0xCD, sizeof b);
+                if (nv2a_tex_decode_level(img, fmts[f], w, h, NULL, 0, b) != n) {
+                    printf("FAIL level size fmt %02X %ux%u\n", fmts[f], w, h);
+                    return 1;
+                }
+                for (i = 0; i < w * h; i++)
+                    if (a[i] != b[i]) {
+                        printf("FAIL dxt fmt %02X %ux%u case %u texel %u: block %08X texel %08X\n",
+                               fmts[f], w, h, k, i, b[i], a[i]);
+                        return 1;
+                    }
+                if (b[w * h] != 0xCDCDCDCDu) {
+                    printf("FAIL dxt fmt %02X %ux%u wrote past the level\n", fmts[f], w, h);
+                    return 1;
+                }
+            }
+        }
+    for (f = 0; f < 3; f++) {
+        const int reps = 20;
+        double t0, t1, t2;
+        int r;
+        uint32_t sink = 0;
+        for (i = 0; i < sizeof img; i++)
+            img[i] = (uint8_t)rng();
+        t0 = now_s();
+        for (r = 0; r < reps; r++) {
+            for (y = 0; y < 256; y++)
+                for (x = 0; x < 256; x++)
+                    d3d8_dxt_decode_texel(img, fmts[f], x, y, 256, &a[y * 256 + x]);
+            sink += a[r];
+        }
+        t1 = now_s();
+        for (r = 0; r < reps; r++) {
+            nv2a_tex_decode_level(img, fmts[f], 256, 256, NULL, 0, b);
+            sink += b[r];
+        }
+        t2 = now_s();
+        printf("nv2a_tex: DXT fmt %02X 256x256: per texel %.3f ms, per block %.3f ms (x%.1f)%s\n",
+               fmts[f], (t1 - t0) * 1e3 / reps, (t2 - t1) * 1e3 / reps,
+               (t1 - t0) / (t2 - t1 > 0 ? t2 - t1 : 1e-9), sink == 1 ? " " : "");
+    }
+    return 0;
+}
 
 int main(void)
 {
@@ -123,6 +350,11 @@ int main(void)
         nv2a_stage_decode(0, r, set, 0, 0, resolve_id, NV2A_STAGE_MIPS, &st);
         CHECK(st.dims == 2 && st.cube);
     }
+
+    if (dxt_block_vs_texel())
+        return 1;
+    if (volume_decode())
+        return 1;
 
     puts("nv2a_tex: all passed");
     return 0;

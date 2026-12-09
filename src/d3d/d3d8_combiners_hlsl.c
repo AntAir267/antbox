@@ -41,6 +41,16 @@ static void input_src(const NV2ACombinerInput *in, int alpha_portion,
         snprintf(out, n, "x%d.%s", reg, in->alpha_rep ? "aaa" : "rgb");
 }
 
+/* NV2A_TEXMODE_CUBE_2D: as d3d8_combiners_glsl.c's rc_cube_2d. */
+static const char s_cube_2d[] =
+    "float2 rc_cube_2d(float3 d) {\n"
+    "    float3 a = abs(d), f;\n"
+    "    if (a.x > a.y && a.x > a.z) f = float3(d.x > 0.0 ? -d.z : d.z, d.y, a.x);\n"
+    "    else if (a.y > a.x && a.y > a.z) f = float3(d.x, d.y > 0.0 ? -d.z : d.z, a.y);\n"
+    "    else f = float3(d.z > 0.0 ? d.x : -d.x, d.y, a.z);\n"
+    "    return f.z > 0.0 ? f.xy / f.z : float2(0.0, 0.0);\n"
+    "}\n";
+
 static const char s_rc_helpers[] =
     "float rc_map(float x, int m) {\n"
     "    if (m == 0) return max(x, 0.0);\n"
@@ -107,6 +117,11 @@ int d3d8_combiners_generate_hlsl(const NV2ACombinerState *state,
         EMIT("    float  fog : FOG;\n");
     EMIT("};\n");
     EMIT("%s", s_rc_helpers);
+    for (i = 0; i < NV2A_MAX_TEXTURES; i++)
+        if (state->tex_mode[i] == NV2A_TEXMODE_CUBE_2D) {
+            EMIT("%s", s_cube_2d);
+            break;
+        }
 
     EMIT("float4 main(PS_IN i) : SV_Target {\n");
     for (k = 0; k < 16; k++)
@@ -144,6 +159,8 @@ int d3d8_combiners_generate_hlsl(const NV2ACombinerState *state,
                  * as the CPU path's stage_sample does. */
                 EMIT("        if (tex_mode[%d] == 1u && i.tc%d.w != 0.0 && i.tc%d.w != 1.0)"
                      " uv /= i.tc%d.w;\n", i, i, i, i);
+            else if (m == NV2A_TEXMODE_CUBE_2D)
+                EMIT("        uv = rc_cube_2d(i.tc%d.xyz);\n", i);
             EMIT("        x%d = tex%d.Sample(samp%d, uv * tex_scale[%d].xy);\n",
                  8 + i, i, i, i);
             EMIT("    }\n");

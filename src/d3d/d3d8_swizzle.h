@@ -102,6 +102,25 @@ static inline void xbox_swizzle_masks(uint32_t width, uint32_t height,
     *mask_y = y;
 }
 
+/* The same for a volume (w x h x d): x, y and z take a bit each in turn
+ * while they have one left, as xbox_swizzle_offset_3d walks them (and xemu
+ * swizzle.c generate_swizzle_masks). */
+static inline void xbox_swizzle_masks_3d(uint32_t width, uint32_t height, uint32_t depth,
+                                         uint32_t *mask_x, uint32_t *mask_y, uint32_t *mask_z)
+{
+    uint32_t x = 0, y = 0, z = 0;
+    uint32_t bit = 1, mask_bit = 1;
+    while (bit < width || bit < height || bit < depth) {
+        if (bit < width)  { x |= mask_bit; mask_bit <<= 1; }
+        if (bit < height) { y |= mask_bit; mask_bit <<= 1; }
+        if (bit < depth)  { z |= mask_bit; mask_bit <<= 1; }
+        bit <<= 1;
+    }
+    *mask_x = x;
+    *mask_y = y;
+    *mask_z = z;
+}
+
 /**
  * Compute the swizzled (Morton code) offset for coordinates (x, y)
  * within a texture of dimensions (width, height).
@@ -337,7 +356,7 @@ static inline uint32_t d3d8_format_dxt_block_bytes(uint32_t fmt)
  * decodes each block up to sixteen times. It is ~20 arithmetic ops on 16 bytes
  * that are already in L1 from the neighbouring texel, and the menu draws at
  * 640x480. Cache the last block by index if a textured 3D scene ever runs
- * through here.
+ * through here. Whole-level uploads use d3d8_dxt_decode_block below.
  */
 static inline int d3d8_dxt_decode_texel(const uint8_t *base, uint32_t fmt,
                                         uint32_t u, uint32_t v,
@@ -413,6 +432,105 @@ static inline int d3d8_dxt_decode_texel(const uint8_t *base, uint32_t fmt,
 
     *argb = (alpha << 24) | (c[idx] & 0x00FFFFFFu);
     return 1;
+}
+
+/* Decode a whole DXT1/DXT3/DXT5 4x4 block into out[16] (row-major, texel
+ * (x, y) at out[y * 4 + x]), the same ARGB d3d8_dxt_decode_texel gives for
+ * each texel. A whole-texture upload decodes every block once this way
+ * instead of sixteen times through the texel decoder; the per-texel one
+ * stays for the CPU sampler, which reads a texel at a time. Returns 0 for a
+ * format with no decoder. */
+static inline int d3d8_dxt_decode_block(const uint8_t *b, uint32_t fmt,
+                                        uint32_t out[16])
+{
+    uint32_t block_bytes = d3d8_format_dxt_block_bytes(fmt);
+    uint32_t alpha[16], c[4], c0, c1, idx, i;
+    int punch;
+
+    if (!block_bytes)
+        return 0;
+    if (fmt == 0x0E) {                     /* DXT3: 4 bits per texel, packed */
+        for (i = 0; i < 16; i++) {
+            uint32_t nib = b[i >> 1];
+            alpha[i] = d3d8_expand_channel((i & 1u) ? (nib >> 4) : (nib & 0x0Fu), 4);
+        }
+    } else if (fmt == 0x0F) {              /* DXT5: two endpoints + 3-bit index */
+        uint32_t a0 = b[0], a1 = b[1], a[8];
+        uint64_t bits = 0;
+        for (i = 0; i < 6; i++)
+            bits |= (uint64_t)b[2 + i] << (8 * i);
+        a[0] = a0; a[1] = a1;
+        if (a0 > a1)
+            for (i = 1; i < 7; i++)
+                a[i + 1] = ((7 - i) * a0 + i * a1) / 7;
+        else {
+            for (i = 1; i < 5; i++)
+                a[i + 1] = ((5 - i) * a0 + i * a1) / 5;
+            a[6] = 0; a[7] = 255;
+        }
+        for (i = 0; i < 16; i++)
+            alpha[i] = a[(bits >> (3 * i)) & 7u];
+    } else {
+        for (i = 0; i < 16; i++)
+            alpha[i] = 255u;
+    }
+    if (block_bytes == 16)
+        b += 8;
+
+    c0 = (uint32_t)b[0] | ((uint32_t)b[1] << 8);
+    c1 = (uint32_t)b[2] | ((uint32_t)b[3] << 8);
+    for (i = 0; i < 2; i++) {
+        uint32_t rgb = i ? c1 : c0;
+        c[i] = (d3d8_expand_channel((rgb >> 11) & 0x1Fu, 5) << 16)
+             | (d3d8_expand_channel((rgb >>  5) & 0x3Fu, 6) <<  8)
+             |  d3d8_expand_channel( rgb        & 0x1Fu, 5);
+    }
+    /* As the texel decoder: three-colour + punch-through only for DXT1. */
+    punch = block_bytes == 8 && c0 <= c1;
+    c[2] = c[3] = 0;
+    for (i = 0; i < 3; i++) {
+        uint32_t sh = i * 8, m0 = (c[0] >> sh) & 0xFFu, m1 = (c[1] >> sh) & 0xFFu;
+        if (!punch) {
+            c[2] |= ((2 * m0 + m1) / 3) << sh;
+            c[3] |= ((m0 + 2 * m1) / 3) << sh;
+        } else {
+            c[2] |= ((m0 + m1) / 2) << sh;
+        }
+    }
+    idx = (uint32_t)b[4] | ((uint32_t)b[5] << 8)
+        | ((uint32_t)b[6] << 16) | ((uint32_t)b[7] << 24);
+    for (i = 0; i < 16; i++) {
+        uint32_t s = (idx >> (2 * i)) & 3u;
+        uint32_t a = (punch && s == 3) ? 0 : alpha[i];
+        out[i] = (a << 24) | c[s];
+    }
+    return 1;
+}
+
+/* Decode a w x h DXT1/3/5 image (one mip level) to ARGB rows of w texels.
+ * A level smaller than 4 in either axis still occupies whole blocks; only
+ * the texels inside w x h are written. Returns the level's size in bytes,
+ * 0 for a format with no decoder. */
+static inline uint32_t d3d8_dxt_decode_image(const uint8_t *base, uint32_t fmt,
+                                             uint32_t w, uint32_t h,
+                                             uint32_t *out)
+{
+    uint32_t bb = d3d8_format_dxt_block_bytes(fmt);
+    uint32_t bw = (w + 3u) / 4u, bh = (h + 3u) / 4u, bx, by, x, y;
+    uint32_t blk[16];
+    if (!bb)
+        return 0;
+    for (by = 0; by < bh; by++)
+        for (bx = 0; bx < bw; bx++) {
+            uint32_t nx = w - bx * 4u < 4u ? w - bx * 4u : 4u;
+            uint32_t ny = h - by * 4u < 4u ? h - by * 4u : 4u;
+            uint32_t *dst = out + (size_t)by * 4u * w + bx * 4u;
+            d3d8_dxt_decode_block(base + ((size_t)by * bw + bx) * bb, fmt, blk);
+            for (y = 0; y < ny; y++)
+                for (x = 0; x < nx; x++)
+                    dst[(size_t)y * w + x] = blk[y * 4u + x];
+        }
+    return bw * bh * bb;
 }
 
 static inline int d3d8_format_is_swizzled(uint32_t fmt)

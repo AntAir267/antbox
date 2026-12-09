@@ -71,6 +71,10 @@ py -3 -m tools.xbe_parser game_files/default.xbe
 - Kernel thunk table (ordinal imports)
 - TLS directory
 - Library versions (statically linked XDK libs)
+- XDK and middleware: the title's XDK and each library's build/QFE, and the
+  engines and middleware its markers show (`ident.py`, `middleware.json`:
+  RenderWare and Bink verified; Havok, Gamebryo, LithTech, Miles, Unreal 2
+  flagged unverified). `--game-dir DIR` also scans disc files (Unreal packages).
 
 **Output format:** Human-readable text to stdout. Key values for your project:
 
@@ -138,6 +142,9 @@ py -3 -m tools.func_id game_files/default.xbe -v
 |------|-------------|
 | `-v` / `--verbose` | Show identification details |
 | `--output-dir DIR` | Output directory (default: `tools/func_id/output/`) |
+| `--xdk-sigs` | Seed with the XDK names tools/xdk finds (hk21x tables + OOVPAs) before any other stage |
+| `--xdk-names JSON` | Seed with saved names (`tools.xdk.match --json`, or a `{"0xVA": "name"}` map) |
+| `--xdk-min-confidence` | `high` (default), `medium` or `low`: the weakest match taken as a seed |
 
 **Classification strategies:**
 
@@ -251,6 +258,36 @@ Set `GHIDRA_HOME` if Ghidra is not at the default path. Since retail XBEs are
 stripped, the realistic yield is the statically-linked CRT/XDK/library functions
 (FidDb signatures); proprietary engine code keeps `sub_` names unless you add
 RTTI/vtable recovery or library signatures. See `tools/ghidra_naming/README.md`.
+
+### 7. lockstep — Does the game's core still do the same thing?
+
+A run with `RECOMP_DEBUG=lockstep=1` (one vblank per flip, the guest's clocks a
+function of the ticks, pad scripts latched per tick) writes a hash of the
+title's state at each tick. `compare.py` names the first tick and guest
+address where two such runs part: two runs of one build must match, and so
+must runs before and after a change that should not touch game logic. See
+[docs/pipeline/lockstep.md](../docs/pipeline/lockstep.md).
+
+```bash
+python3 tools/lockstep/compare.py a.trace b.trace [--ignore LO-HI]
+python3 tools/lockstep/compare.py --info a.trace
+```
+
+### 8. memscan — Which address holds that number?
+
+`RECOMP_DEBUG=memscan=scan.txt` runs a value scanner on guest RAM while the
+title plays (src/kernel/memscan.h): append `find u32 3`, change the value in
+the game, append `next eq 2`, then `list`. Answers go to `scan.txt.out` and
+stderr. `dump <path>` writes the RAM for offline narrowing:
+
+```bash
+python3 tools/memscan_diff.py --type u32 a.bin b.bin c.bin --start 3 --step eq=2 --step decby=1
+```
+
+Other debug views, all off by default: `RECOMP_TRACE=wait_prof[=file]` (the
+blocking kernel calls by guest call site, written at exit) and
+`RECOMP_TRACE=apu_binstat=levels.csv` (every mixbin's peak and RMS, per
+video frame). `RECOMP_TRACE=help` lists them all.
 
 ---
 

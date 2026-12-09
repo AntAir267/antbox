@@ -49,6 +49,9 @@ class _Image:
     def get_section_data(self, section):
         return section.data
 
+    def get_decode_data(self, section):
+        return self.get_section_data(section)
+
 
 def _engine(va, data, executable=True):
     s = _Section(va, data, executable)

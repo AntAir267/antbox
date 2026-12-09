@@ -27,6 +27,17 @@ static int    s_ready;
 static volatile int s_requested;
 static void (*s_hook)(void);
 static int    s_out_fd = -1, s_err_fd = -1;  /* recomp_restart_stdio */
+/* The window's display: told by the video layer, passed to the next run in
+ * RECOMP_RESTART_DISPLAY (recomp_restart_setenv), and taken out again at the
+ * start. */
+#define RESTART_DISPLAY "RECOMP_RESTART_DISPLAY"
+static int    s_prev_display = -1;      /* the last run's, in a restart */
+/* recomp_restart_set_program / recomp_restart_setenv: another program to
+ * start, and entries on top of the environment as given. */
+static char  *s_program;
+#define RESTART_EXTRA_MAX 8
+static char  *s_extra[RESTART_EXTRA_MAX];
+static int    s_nextra;
 #if defined(_WIN32)
 static wchar_t *s_wenv;                 /* the environment block as given */
 static wchar_t  s_wcwd[2048];
@@ -172,6 +183,79 @@ static void plan_appimage(void)
 }
 #endif
 
+/* The length of a "NAME=value" entry's name (to the '='). */
+static size_t env_name_len(const char *kv)
+{
+    const char *eq = strchr(kv, '=');
+    return eq ? (size_t)(eq - kv) : strlen(kv);
+}
+
+#if !defined(_WIN32) && !defined(__ANDROID__)
+/* An entry of the environment as given that an added one replaces. */
+static int env_replaced(const char *kv)
+{
+    size_t n = env_name_len(kv);
+    int i;
+    for (i = 0; i < s_nextra; i++)
+        if (env_name_len(s_extra[i]) == n && !strncmp(kv, s_extra[i], n))
+            return 1;
+    return 0;
+}
+
+/* What the exec starts: the program (this one, the AppImage, or the program
+ * set by recomp_restart_set_program), its arguments and its environment with
+ * the added entries. Built once, at the restart or for the tests. */
+static const char *s_built_exe;
+static char **s_built_argv, **s_built_envp;
+
+static void build_exec(void)
+{
+    char **argv = s_exe ? s_exec_argv : s_argv;
+    char **envp = s_exe ? s_exec_envp : s_envp;
+    int i, n = 0, argc = 0;
+
+    s_built_exe = s_exe ? s_exe : exe_path();
+    s_built_argv = argv;
+    if (s_program && *s_program && !s_exe) {
+        while (argv && argv[argc])
+            argc++;
+        s_built_argv = (char **)calloc((size_t)argc + 2, sizeof *s_built_argv);
+        if (s_built_argv) {
+            s_built_argv[0] = s_program;
+            for (i = 1; i < argc; i++)
+                s_built_argv[i] = argv[i];
+        } else {
+            s_built_argv = argv;
+        }
+        s_built_exe = s_program;
+    } else if (s_program && *s_program && s_exe) {
+        /* The AppImage starts again and its AppRun picks the program. */
+        static char pick[512];
+        const char *base = strrchr(s_program, '/');
+        snprintf(pick, sizeof pick, "RECOMP_LAUNCH_PROGRAM=%s", base ? base + 1 : s_program);
+        recomp_restart_setenv(pick);
+    }
+    s_built_envp = envp;
+    if (s_nextra) {
+        while (envp && envp[n])
+            n++;
+        s_built_envp = (char **)calloc((size_t)n + (size_t)s_nextra + 1, sizeof *s_built_envp);
+        if (s_built_envp) {
+            int k = 0;
+            for (i = 0; i < n; i++)
+                if (!env_replaced(envp[i]))
+                    s_built_envp[k++] = envp[i];
+            for (i = 0; i < s_nextra; i++)
+                if (s_extra[i][env_name_len(s_extra[i])] == '=' &&
+                    s_extra[i][env_name_len(s_extra[i]) + 1])
+                    s_built_envp[k++] = s_extra[i];
+        } else {
+            s_built_envp = envp;
+        }
+    }
+}
+#endif
+
 /* The last atexit handler to run (the first registered). */
 static void restart_at_exit(void)
 {
@@ -191,27 +275,65 @@ static void restart_at_exit(void)
         STARTUPINFOW si;
         PROCESS_INFORMATION pi;
         wchar_t *cmd = _wcsdup(GetCommandLineW());
-        wchar_t *env = NULL, var[64];
+        wchar_t *env = NULL, var[128];
         size_t len = 0, vlen;
+
+        wchar_t wprog[MAX_PATH], wextra[RESTART_EXTRA_MAX][1024];
+        size_t extra_len = 0;
+        int i;
 
         swprintf(var, 64, L"%ls=%lu", RESTART_PARENT_W, (unsigned long)GetCurrentProcessId());
         vlen = wcslen(var) + 1;
+        /* recomp_restart_setenv's entries, wide; a variable they name is
+         * left out of the block as given. */
+        for (i = 0; i < s_nextra; i++) {
+            if (!MultiByteToWideChar(CP_UTF8, 0, s_extra[i], -1, wextra[i], 1024))
+                wextra[i][0] = 0;
+            extra_len += wcslen(wextra[i]) + 1;
+        }
         if (s_wenv) {
             const wchar_t *p = s_wenv;
             while (*p)
                 p += wcslen(p) + 1;
             len = (size_t)(p - s_wenv);
         }
-        env = (wchar_t *)malloc((len + vlen + 1) * sizeof *env);
+        env = (wchar_t *)malloc((len + vlen + extra_len + 1) * sizeof *env);
         if (env) {
-            if (len)
-                memcpy(env, s_wenv, len * sizeof *env);
-            memcpy(env + len, var, vlen * sizeof *env);
-            env[len + vlen] = 0;
+            size_t at = 0;
+            const wchar_t *p = s_wenv;
+            while (p && *p) {
+                size_t pl = wcslen(p) + 1, j;
+                int drop = 0;
+                for (j = 0; j < (size_t)s_nextra && !drop; j++) {
+                    const wchar_t *eq = wcschr(wextra[j], L'=');
+                    size_t nl = eq ? (size_t)(eq - wextra[j]) : 0;
+                    drop = nl && !_wcsnicmp(p, wextra[j], nl) && p[nl] == L'=';
+                }
+                if (!drop) {
+                    memcpy(env + at, p, pl * sizeof *env);
+                    at += pl;
+                }
+                p += pl;
+            }
+            for (i = 0; i < s_nextra; i++) {
+                const wchar_t *eq = wcschr(wextra[i], L'=');
+                if (eq && eq[1]) {
+                    size_t el = wcslen(wextra[i]) + 1;
+                    memcpy(env + at, wextra[i], el * sizeof *env);
+                    at += el;
+                }
+            }
+            memcpy(env + at, var, vlen * sizeof *env);
+            env[at + vlen] = 0;
         }
+        if (!s_program || !MultiByteToWideChar(CP_UTF8, 0, s_program, -1, wprog, MAX_PATH))
+            wprog[0] = 0;
         memset(&si, 0, sizeof si);
         si.cb = sizeof si;
-        if (cmd && env && CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_UNICODE_ENVIRONMENT,
+        /* Another program (recomp_restart_set_program): named as the
+         * application; the command line keeps this run's arguments. */
+        if (cmd && env && CreateProcessW(wprog[0] ? wprog : NULL, cmd, NULL, NULL, FALSE,
+                                         CREATE_UNICODE_ENVIRONMENT,
                                          env, s_wcwd[0] ? s_wcwd : NULL, &si, &pi)) {
             CloseHandle(pi.hThread);
             CloseHandle(pi.hProcess);
@@ -245,9 +367,10 @@ static void restart_at_exit(void)
             dup2(s_err_fd, 2);
         if (s_out_fd >= 0)
             dup2(s_out_fd, 1);
-        if (s_exe)
-            exe = s_exe;                /* the AppImage itself (plan_appimage) */
-        execve(exe, s_exe ? s_exec_argv : s_argv, s_exe ? s_exec_envp : s_envp);
+        (void)exe;
+        build_exec();                   /* this program, the AppImage, or another */
+        exe = s_built_exe;
+        execve(exe, s_built_argv, s_built_envp);
         fprintf(stderr, "[RESTART] the program could not be started again (%s)\n", exe);
         fflush(stderr);
     }
@@ -262,6 +385,25 @@ void recomp_restart_init(int argc, char **argv)
         return;
     s_argc = argc;
     s_argv = dup_vec(argv, argc);
+    {
+        /* A restart's display (RECOMP_RESTART_DISPLAY): kept for the video
+         * layer, and taken out before the environment is kept, so it is
+         * never passed on as if the user had set it. */
+        const char *d = getenv(RESTART_DISPLAY);
+        if (d && *d) {
+            s_prev_display = atoi(d);
+            if (s_prev_display < 0)
+                s_prev_display = -1;
+        }
+        if (d) {
+#if defined(_WIN32)
+            _putenv_s(RESTART_DISPLAY, "");
+            SetEnvironmentVariableA(RESTART_DISPLAY, NULL);
+#else
+            unsetenv(RESTART_DISPLAY);
+#endif
+        }
+    }
 #if defined(_WIN32)
     {
         /* Started by a restart: wait for the process that started this one
@@ -344,6 +486,35 @@ void recomp_restart_set_hook(void (*fn)(void))
     s_hook = fn;
 }
 
+void recomp_restart_set_program(const char *exe)
+{
+    free(s_program);
+    s_program = exe && *exe ? dup_str(exe) : NULL;
+#if defined(__ANDROID__)
+    if (s_program)
+        fprintf(stderr, "[RESTART] starting another program is not done on Android: %s\n",
+                s_program);
+#endif
+}
+
+void recomp_restart_setenv(const char *kv)
+{
+    size_t n;
+    int i;
+
+    if (!kv || !*kv || !strchr(kv, '='))
+        return;
+    n = env_name_len(kv);
+    for (i = 0; i < s_nextra; i++)
+        if (env_name_len(s_extra[i]) == n && !strncmp(kv, s_extra[i], n)) {
+            free(s_extra[i]);
+            s_extra[i] = dup_str(kv);
+            return;
+        }
+    if (s_nextra < RESTART_EXTRA_MAX)
+        s_extra[s_nextra++] = dup_str(kv);
+}
+
 void recomp_restart_stdio(int out_fd, int err_fd)
 {
     s_out_fd = out_fd;
@@ -377,6 +548,23 @@ void recomp_quit_set_hook(void (*fn)(void))
     s_quit_hook = fn;
 }
 
+void recomp_restart_set_display(int display)
+{
+    char kv[48];
+    /* An entry on top of the environment as given (recomp_restart_setenv);
+     * "NAME=" alone keeps it out. */
+    if (display >= 0)
+        snprintf(kv, sizeof kv, "%s=%d", RESTART_DISPLAY, display);
+    else
+        snprintf(kv, sizeof kv, "%s=", RESTART_DISPLAY);
+    recomp_restart_setenv(kv);
+}
+
+int recomp_restart_display(void)
+{
+    return s_prev_display;
+}
+
 void recomp_quit_request(const char *why)
 {
     fprintf(stderr, "[QUIT] asked for: %s\n", why && *why ? why : "(no reason given)");
@@ -387,9 +575,10 @@ void recomp_quit_request(const char *why)
 void recomp_restart_target(const char **exe, char ***argv, char ***envp)
 {
 #if !defined(_WIN32) && !defined(__ANDROID__)
-    if (exe) *exe = s_exe ? s_exe : exe_path();
-    if (argv) *argv = s_exe ? s_exec_argv : s_argv;
-    if (envp) *envp = s_exe ? s_exec_envp : s_envp;
+    build_exec();
+    if (exe) *exe = s_built_exe;
+    if (argv) *argv = s_built_argv;
+    if (envp) *envp = s_built_envp;
 #else
     if (exe) *exe = NULL;
     if (argv) *argv = s_argv;

@@ -43,6 +43,13 @@ void recomp_restart_init(int argc, char **argv);
  * one line saying so, for the log once it is open ("" otherwise). */
 const char *recomp_restart_note(void);
 int  recomp_restart_available(void);
+/* The display the window is on as it closes (the video layer, just before
+ * it destroys the window): a restart opens the next run's window there,
+ * as XboxXBERecomp's relaunch keeps its window's monitor. -1: not known. */
+void recomp_restart_set_display(int display);
+/* In a run a restart started: the display the last run's window was on;
+ * -1 otherwise. */
+int  recomp_restart_display(void);
 
 /* Ask for it: the next ordinary exit (exit(), main returning) starts the
  * program again instead of just ending. The caller then quits the usual way
@@ -55,6 +62,19 @@ void recomp_restart_cancel(void);
 
 /* A host whose restart is not an exec (Android: the activity). */
 void recomp_restart_set_hook(void (*fn)(void));
+
+/* The next restart starts another program in place of this one: a sibling
+ * executable of the same game (a title on two XBEs runs each as its own
+ * program, and XLaunchNewImage from one starts the other: kernel_launch.h).
+ * A full path; its arguments are this run's, with argv[0] the new program.
+ * NULL or "" goes back to this program. In an AppImage the image itself is
+ * started again with RECOMP_LAUNCH_PROGRAM=<the program's file name> in its
+ * environment, for its AppRun to pick the program by. Not on Android. */
+void recomp_restart_set_program(const char *exe);
+/* An entry ("NAME=value") the next run's environment gets on top of the
+ * environment as given, replacing a variable of that name (the launch data
+ * file: kernel_launch.h). At most 8; "NAME=" alone takes the variable out. */
+void recomp_restart_setenv(const char *kv);
 
 /* Where stdout and stderr went before a log capture took them over
  * (xbox_crash.c's tee puts them on pipes it reads): descriptors holding the

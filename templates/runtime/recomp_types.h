@@ -65,9 +65,15 @@
 #endif
 
 /* The x87 transcendentals (fsin, fcos, fptan, fpatan, fyl2x, fyl2xp1, f2xm1).
- * Hosts' libm need not agree in the last bit, so a project that compares
- * guest state across machines, such as netplay, defines RECOMP_PORTABLE_MATH
- * and links one implementation of these for every host. */
+ * Hosts' libm do not agree in the last bit (glibc and musl differ by an ulp on
+ * 1 in 40 sines and 1 in 5 atan2s of everyday angles; the UCRT and MinGW are
+ * others again), and a title that feeds those bits back into its state then
+ * plays differently per host.
+ * RECOMP_PORTABLE_MATH links musl's, built the same way on every host
+ * (third_party/musl-math, recomp_musl_math): the runtime's CMake defines it
+ * for everything that links xboxrecomp unless XBOXRECOMP_PORTABLE_MATH is
+ * OFF. Without it (standalone snippets, the lifter's tests) they are the
+ * host's libm. tests/portable_math checks the bits against a checked-in hash. */
 #ifdef RECOMP_PORTABLE_MATH
 #ifdef __cplusplus
 extern "C" {
@@ -223,6 +229,20 @@ void recomp_regs_mismatch(const char *reg, const char *func, int line,
     ((g_##r != (r)) ? recomp_regs_mismatch(#r, __func__, __LINE__, (r), g_##r) : (void)0)
 #define RECOMP_SEH_SKIPPED() \
     ((g_seh_ebp != ebp) ? recomp_regs_mismatch("seh_ebp", __func__, __LINE__, ebp, g_seh_ebp) : (void)0)
+/* --reg-verify: the rule the ebp narrowing rests on, that a call leaves
+ * g_ebp and g_seh_ebp as it found them, checked at every return. A
+ * RECOMP_REGS_SKIPPED(ebp) mismatch says where a caller saw it broken; this
+ * names the function that broke it (the innermost one reports first).
+ * Functions that build their caller's frame (__SEH_prolog and kin) are
+ * expected to report. */
+void recomp_ebp_changed(const char *func, int line, uint32_t ebp_in,
+                        uint32_t seh_in);
+#define RECOMP_EBP_ENTRY() \
+    uint32_t _recomp_ebp_in = g_ebp, _recomp_seh_in = g_seh_ebp; \
+    (void)_recomp_ebp_in; (void)_recomp_seh_in
+#define RECOMP_EBP_RET() \
+    ((g_ebp != _recomp_ebp_in || g_seh_ebp != _recomp_seh_in) \
+     ? recomp_ebp_changed(__func__, __LINE__, _recomp_ebp_in, _recomp_seh_in) : (void)0)
 #else
 #define RECOMP_REGS_OUT() ((void)0)
 #define RECOMP_REGS_IN() ((void)0)
@@ -473,14 +493,31 @@ static inline uint16_t recomp_fxam(double value) {
  * `fsin; fnstsw ax; sahf; jp reduce`, and reduces with an fprem1 loop. Inf
  * and NaN give NaN with C2 clear (invalid is masked), as libm's do, and the
  * value FSINCOS and FPTAN push is that NaN too: FPTAN pushes no 1.0 then
- * (measured with tools.conformance and a stack probe on a Ryzen 7 3700X). Each
+ * (measured with tools.conformance and a stack probe on an 8-core desktop CPU). Each
  * helper returns whether the operation completed, so the lifted FSINCOS and
  * FPTAN push only when the hardware does. */
 #define RECOMP_X87_PI66_D 1.2874146789751208e-21 /* 0x1.8518e2da2e893p-70 */
 static inline int recomp_x87_trig_oor(double x) {
     return isfinite(x) && fabs(x) >= 9223372036854775808.0; /* 2^63 */
 }
-static inline void recomp_x87_shift(double x, double *s, double *c) {
+/* With portable maths the shift is out of line, in recomp_musl_math, built
+ * with contraction off: gcc's default -ffp-contract=fast fuses c*se - s*v
+ * into an FMA wherever the target has one (arm64, -march=native), which
+ * moved the last bit of 28 FSIN and 41 FCOS results of the ~470,000 that
+ * take this path in tests/portable_math (gcc 15, -march=native). third_party/musl-math/recomp_x87_shift.c defines
+ * RECOMP_X87_SHIFT_DEFINE to emit this body there. */
+#if defined(RECOMP_PORTABLE_MATH) && !defined(RECOMP_X87_SHIFT_DEFINE)
+#ifdef __cplusplus
+extern "C"
+#endif
+void recomp_x87_shift(double x, double *s, double *c);
+#else
+#ifdef RECOMP_X87_SHIFT_DEFINE
+#define RECOMP_X87_SHIFT_LINKAGE
+#else
+#define RECOMP_X87_SHIFT_LINKAGE static inline
+#endif
+RECOMP_X87_SHIFT_LINKAGE void recomp_x87_shift(double x, double *s, double *c) {
     double e = x * RECOMP_X87_PI66_D, se, v, sx = *s, cx = *c;
     if (fabs(e) < 1.4901161193847656e-08) { /* 2^-26 */
         se = e; v = 0.0;
@@ -491,6 +528,7 @@ static inline void recomp_x87_shift(double x, double *s, double *c) {
     *s = sx + (cx * se - sx * v);
     *c = cx - (sx * se + cx * v);
 }
+#endif
 static inline int recomp_x87_cc_c2(uint16_t *cc, int oor) {
     *cc = (uint16_t)((*cc & ~0x0400u) | (oor ? 0x0400u : 0u));
     return !oor;
@@ -545,6 +583,26 @@ static inline int recomp_x87_fptan(double *st0, double *push, uint16_t *cc) {
         *st0 = s / c;
     }
     return recomp_x87_cc_c2(cc, 0);
+}
+/* FPREM (ieee 0: quotient truncated, fmod) and FPREM1 (ieee 1: rounded to
+ * nearest, remainder): st0 becomes the remainder, C2 clears (complete), and
+ * the quotient's low three bits go to C0 (q2), C3 (q1), C1 (q0) as the SDM
+ * gives them; code that reduces an angle into octants reads those. remquo
+ * gives the nearest quotient's low bits; a truncated quotient is one less
+ * in magnitude when rounding went up, which the nearest remainder's sign
+ * shows. */
+static inline void recomp_x87_fprem(double *st0, double st1, int ieee, uint16_t *cc) {
+    double a = *st0;
+    int q = 0;
+    double r = remquo(a, st1, &q);
+    unsigned m = (unsigned)(q < 0 ? -q : q);
+    if (!ieee) {
+        if (r != 0.0 && signbit(r) != signbit(a)) m -= 1u;
+        r = fmod(a, st1);
+    }
+    *st0 = r;
+    *cc = (uint16_t)((*cc & ~0x4700u) | ((m & 1u) ? 0x0200u : 0u)
+                     | ((m & 2u) ? 0x4000u : 0u) | ((m & 4u) ? 0x0100u : 0u));
 }
 
 /* Result of an x87 compare, in the shape the status word wants:
@@ -611,14 +669,51 @@ static inline int32_t recomp_cvt_si32(double value, uint32_t mxcsr, int truncate
 /** Size of the ring buffer (must be power of 2). */
 #define ICALL_TRACE_SIZE 16
 
-/** Ring buffer of recent indirect call target VAs. */
+/* Every indirect call records its target, and the record is per thread.
+ *
+ * It used to go straight into the process-wide ring below, a volatile store
+ * and two volatile increments on every indirect call of every guest thread.
+ * Those three words share a cache line that every core then fights over:
+ * option-c measured dispatch about 8x slower at four threads for exactly
+ * this (almost-drowned-rat/xboxrecomp-option-c, docs/option_c.md section 3:
+ * 69 vs 8.7 ns a call). Now each thread writes its own ring and count, which
+ * stay in its own cache.
+ *
+ * The process-wide names stay, as the published copy: what crash reports,
+ * the watchdog and every game's recomp_manual.c / main.c already read.
+ * recomp_icall_trace_publish() copies the calling thread's ring and count
+ * there. Generated code calls it on an indirect call's failure paths (before
+ * recomp_icall_fail_log / recomp_icall_not_code_log), the runtime's crash
+ * report and the MMIO fault hooks (a fault no device takes is about to be a
+ * crash report) call it on the faulting thread. So a report shows the
+ * faulting thread's last targets and its own indirect-call count, where it
+ * used to show every thread's interleaved.
+ *
+ * -DRECOMP_ICALL_TRACE_SHARED brings back the shared ring (all threads, in
+ * order, at the old cost) for hunting a cross-thread interleaving. */
+extern RECOMP_TLS uint32_t g_icall_ring[ICALL_TRACE_SIZE];
+extern RECOMP_TLS uint64_t g_icall_ring_count;
+void recomp_icall_trace_publish(void);
+
+/** The published ring of recent indirect call target VAs. */
 extern volatile uint32_t g_icall_trace[ICALL_TRACE_SIZE];
 
-/** Current write index into the ring buffer. */
+/** Write index into the published ring (oldest entry at idx & 15). */
 extern volatile uint32_t g_icall_trace_idx;
 
-/** Total count of indirect calls executed. */
+/** Indirect calls the publishing thread has made. */
 extern volatile uint64_t g_icall_count;
+
+#ifdef RECOMP_ICALL_TRACE_SHARED
+#define RECOMP_ICALL_RECORD(va) \
+    ((void)(g_icall_trace[g_icall_trace_idx & (ICALL_TRACE_SIZE-1)] = (va), \
+            g_icall_trace_idx++, g_icall_count++))
+#define RECOMP_ICALL_TRACE_PUBLISH() ((void)0)
+#else
+#define RECOMP_ICALL_RECORD(va) \
+    ((void)(g_icall_ring[(uint32_t)g_icall_ring_count++ & (ICALL_TRACE_SIZE-1)] = (va)))
+#define RECOMP_ICALL_TRACE_PUBLISH() recomp_icall_trace_publish()
+#endif
 
 /**
  * Called when an indirect call target cannot be resolved.
@@ -676,9 +771,14 @@ extern volatile int g_xbox_spin_sleep;
  * wait is then also the holder's safe point to run it, at any pacing
  * (src/kernel/kernel_hal.c, xbox_IrqPost). */
 extern volatile int g_xbox_irq_pending;
+/* Non-zero while the push-buffer executor sleeps waiting for work
+ * (RECOMP_DEBUG=pb_wake=1): a pass then tells it when the guest has some (a
+ * KickOff spinning on its flush, PUT moved), at any pacing
+ * (src/kernel/xbox_memory_layout.c, xbox_Nv2aPoke). Always 0 without it. */
+extern volatile int g_xbox_pb_armed;
 void xbox_SpinWait(uint32_t va);
 #define RECOMP_SPIN_WAIT(va) \
-    do { if (g_xbox_spin_sleep | g_xbox_irq_pending) { RECOMP_REGS_OUT(); xbox_SpinWait(va); RECOMP_REGS_IN(); } } while (0)
+    do { if (g_xbox_spin_sleep | g_xbox_irq_pending | g_xbox_pb_armed) { RECOMP_REGS_OUT(); xbox_SpinWait(va); RECOMP_REGS_IN(); } } while (0)
 
 /* Guest memory ordering on arm64 (tools/recomp/mem_order.py, --mem-order).
  *
@@ -1490,12 +1590,10 @@ extern volatile uint64_t g_icall_guard_misses;
  */
 #define RECOMP_ICALL(xbox_va) do { \
     uint32_t _va = (uint32_t)(xbox_va); \
-    g_icall_trace[g_icall_trace_idx & (ICALL_TRACE_SIZE-1)] = _va; \
-    g_icall_trace_idx++; \
-    g_icall_count++; \
+    RECOMP_ICALL_RECORD(_va); \
     /* Skip garbage VAs outside code section + kernel thunk range */ \
     if (!RECOMP_ICALL_IS_CODE(_va)) { \
-        recomp_icall_not_code_log(_va); \
+        RECOMP_ICALL_TRACE_PUBLISH(); recomp_icall_not_code_log(_va); \
         RECOMP_REG_ESP += 4; eax = 0; break; \
     } \
     recomp_func_t _fn = recomp_lookup_manual(_va); \
@@ -1504,7 +1602,7 @@ extern volatile uint64_t g_icall_guard_misses;
     if (_fn) { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_RESOLVED); \
                RECOMP_ABI_CALL(_va, _fn); } \
     else { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \
-           recomp_icall_fail_log(_va); RECOMP_REG_ESP += 4; eax = 0; } \
+           RECOMP_ICALL_TRACE_PUBLISH(); recomp_icall_fail_log(_va); RECOMP_REG_ESP += 4; eax = 0; } \
 } while(0)
 
 /**
@@ -1517,11 +1615,9 @@ extern volatile uint64_t g_icall_guard_misses;
  */
 #define RECOMP_ICALL_SAFE(xbox_va, saved_esp) do { \
     uint32_t _va = (uint32_t)(xbox_va); \
-    g_icall_trace[g_icall_trace_idx & (ICALL_TRACE_SIZE-1)] = _va; \
-    g_icall_trace_idx++; \
-    g_icall_count++; \
+    RECOMP_ICALL_RECORD(_va); \
     if (!RECOMP_ICALL_IS_CODE(_va)) { \
-        recomp_icall_not_code_log(_va); \
+        RECOMP_ICALL_TRACE_PUBLISH(); recomp_icall_not_code_log(_va); \
         RECOMP_REG_ESP = (saved_esp); eax = 0; break; \
     } \
     recomp_func_t _fn = recomp_lookup_manual(_va); \
@@ -1530,7 +1626,7 @@ extern volatile uint64_t g_icall_guard_misses;
     if (_fn) { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_RESOLVED); \
                RECOMP_ABI_CALL(_va, _fn); } \
     else { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \
-           recomp_icall_fail_log(_va); RECOMP_REG_ESP = (saved_esp); eax = 0; } \
+           RECOMP_ICALL_TRACE_PUBLISH(); recomp_icall_fail_log(_va); RECOMP_REG_ESP = (saved_esp); eax = 0; } \
 } while(0)
 
 /**
@@ -1543,11 +1639,9 @@ extern volatile uint64_t g_icall_guard_misses;
  */
 #define RECOMP_ICALL_SAFE_AT(xbox_va, saved_esp, site) do { \
     uint32_t _va = (uint32_t)(xbox_va); \
-    g_icall_trace[g_icall_trace_idx & (ICALL_TRACE_SIZE-1)] = _va; \
-    g_icall_trace_idx++; \
-    g_icall_count++; \
+    RECOMP_ICALL_RECORD(_va); \
     if (!RECOMP_ICALL_IS_CODE(_va)) { \
-        recomp_icall_not_code_log(_va); \
+        RECOMP_ICALL_TRACE_PUBLISH(); recomp_icall_not_code_log(_va); \
         RECOMP_REG_ESP = (saved_esp); eax = 0; break; \
     } \
     RECOMP_ICALL_OBSERVE_SITE((site), _va); \
@@ -1557,7 +1651,7 @@ extern volatile uint64_t g_icall_guard_misses;
     if (_fn) { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_RESOLVED); \
                RECOMP_ABI_CALL(_va, _fn); } \
     else { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \
-           recomp_icall_fail_log(_va); RECOMP_REG_ESP = (saved_esp); eax = 0; } \
+           RECOMP_ICALL_TRACE_PUBLISH(); recomp_icall_fail_log(_va); RECOMP_REG_ESP = (saved_esp); eax = 0; } \
 } while(0)
 
 /**
@@ -1575,7 +1669,7 @@ extern volatile uint64_t g_icall_guard_misses;
     if (_fn) { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_RESOLVED); \
                RECOMP_ABI_CALL(_va, _fn); } \
     else { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \
-           recomp_icall_fail_log(_va); RECOMP_REG_ESP += 4; RECOMP_REG_EAX = 0; } \
+           RECOMP_ICALL_TRACE_PUBLISH(); recomp_icall_fail_log(_va); RECOMP_REG_ESP += 4; RECOMP_REG_EAX = 0; } \
 } while(0)
 
 /* ================================================================
@@ -1912,5 +2006,119 @@ static inline RecompMmx MMX_PSADBW(RecompMmx a, RecompMmx b) {
  * enumerates every site whether or not it is ever reached. */
 void recomp_unimpl(const char *text, uint32_t va);
 #define RECOMP_UNIMPL(_text, _va) recomp_unimpl((_text), (_va))
+
+/* ================================================================
+ * Plain guest memory (tools.recomp --plain-mem; off by default)
+ *
+ * Without it every MEMn access is volatile and XBOX_PTR reads the global
+ * g_xbox_mem_offset each time -- which a guest store may alias, so the
+ * compiler reloads it after every store. With it (the lifter defines
+ * RECOMP_PLAIN_MEM in each generated file), and only for generated
+ * function bodies -- the inline helpers above were expanded already and
+ * keep the volatile, global-offset forms:
+ * - XBOX_PTR adds recomp_mbase, a const local each lifted function copies
+ *   from g_xbox_mem_offset at entry (translator.py, PLAIN_MEM_DECL);
+ * - MEMn are RECOMP_MEMQ-qualified accesses through RECOMP_GPTR, with
+ *   element types that may alias anything and be unaligned (the guest is
+ *   an x86 that does both), so neither type-based aliasing nor an aligned
+ *   vector load can be assumed. RECOMP_MEMQ is empty in the title's own
+ *   code and `volatile` around functions in XDK library sections, where
+ *   the lifter also points RECOMP_GPTR at RECOMP_LIB_GPTR;
+ * - RECOMP_BACKEDGE(), a compiler barrier, sits on every backward goto,
+ *   so a polling loop re-reads memory each round.
+ * After almost-drowned-rat/xboxrecomp-option-c's C.2 code model (MIT,
+ * docs/option_c.md, templates/runtime/recomp_types.h there), on AntBox's
+ * global-offset layout instead of its base parameter.
+ * ================================================================ */
+#if defined(RECOMP_GENERATED_CODE) && defined(RECOMP_PLAIN_MEM)
+#if defined(__GNUC__) || defined(__clang__)
+typedef uint8_t  __attribute__((aligned(1), may_alias)) recomp_u8;
+typedef uint16_t __attribute__((aligned(1), may_alias)) recomp_u16;
+typedef uint32_t __attribute__((aligned(1), may_alias)) recomp_u32;
+typedef int8_t   __attribute__((aligned(1), may_alias)) recomp_s8;
+typedef int16_t  __attribute__((aligned(1), may_alias)) recomp_s16;
+typedef int32_t  __attribute__((aligned(1), may_alias)) recomp_s32;
+typedef int64_t  __attribute__((aligned(1), may_alias)) recomp_s64;
+typedef float    __attribute__((aligned(1), may_alias)) recomp_f32;
+typedef double   __attribute__((aligned(1), may_alias)) recomp_f64;
+#define RECOMP_BACKEDGE() __asm__ __volatile__("" ::: "memory")
+/* Release: on x86 a compiler barrier only (TSO orders the stores), on
+ * arm64 a dmb. */
+#define RECOMP_FENCE_STORE() __atomic_thread_fence(__ATOMIC_RELEASE)
+#else
+/* MSVC: x86 does unaligned accesses and MSVC assumes no strict aliasing. */
+typedef uint8_t  recomp_u8;
+typedef uint16_t recomp_u16;
+typedef uint32_t recomp_u32;
+typedef int8_t   recomp_s8;
+typedef int16_t  recomp_s16;
+typedef int32_t  recomp_s32;
+typedef int64_t  recomp_s64;
+typedef float    recomp_f32;
+typedef double   recomp_f64;
+#define RECOMP_BACKEDGE() _ReadWriteBarrier()
+#define RECOMP_FENCE_STORE() _ReadWriteBarrier()
+#endif
+
+#undef XBOX_PTR
+#define XBOX_PTR(addr) ((uintptr_t)(uint32_t)(addr) + recomp_mbase)
+
+/* XDK library code: the pushbuffer kickoff. The title writes pushbuffer
+ * words with plain stores, then D3D stores DMA_PUT in the NV2A USER area
+ * (0xFD800040; xbox_memory_layout.c, NV2A_USER_DMA_PUT), and the executor
+ * thread reads PUT and then the words. An access to the USER area gets a
+ * release fence first, so the plain stores -- a game function inlined into
+ * this one included -- are emitted before the PUT store. Keyed to the
+ * address, not to a function, so it holds for every XDK build. */
+static inline uintptr_t recomp_lib_ptr(ptrdiff_t base, uint32_t a)
+{
+    if (a - 0xFD800000u < 0x100u)
+        RECOMP_FENCE_STORE();
+    return (uintptr_t)a + (uintptr_t)base;
+}
+#define RECOMP_LIB_GPTR(addr) recomp_lib_ptr(recomp_mbase, (uint32_t)(addr))
+
+/* -DRECOMP_PLAIN_MEM_GUARD: every plain access is checked against the
+ * device window (0xFD000000 and up: NV2A, APU, USB, flash); a hit is
+ * reported once per function (recomp_trace.c). The title's own code
+ * reaching a device register with a plain access -- an LTCG title's
+ * inlined kickoff, say -- is what this mode cannot order; the guard is
+ * how a game is checked before --plain-mem is turned on for it. */
+#ifdef RECOMP_PLAIN_MEM_GUARD
+void recomp_plain_mem_guard_hit(const char *func, uint32_t addr);
+static inline uintptr_t recomp_guard_ptr(ptrdiff_t base, uint32_t a,
+                                         const char *func)
+{
+    if (a >= 0xFD000000u)
+        recomp_plain_mem_guard_hit(func, a);
+    return (uintptr_t)a + (uintptr_t)base;
+}
+#define RECOMP_GAME_GPTR(addr) recomp_guard_ptr(recomp_mbase, (uint32_t)(addr), __func__)
+#else
+#define RECOMP_GAME_GPTR(addr) XBOX_PTR(addr)
+#endif
+
+#define RECOMP_MEMQ
+#define RECOMP_GPTR(addr) RECOMP_GAME_GPTR(addr)
+
+#undef MEM8
+#undef MEM16
+#undef MEM32
+#undef SMEM8
+#undef SMEM16
+#undef SMEM32
+#undef SMEM64
+#undef MEMF
+#undef MEMD
+#define MEM8(addr)   (*(RECOMP_MEMQ recomp_u8  *)RECOMP_GPTR(addr))
+#define MEM16(addr)  (*(RECOMP_MEMQ recomp_u16 *)RECOMP_GPTR(addr))
+#define MEM32(addr)  (*(RECOMP_MEMQ recomp_u32 *)RECOMP_GPTR(addr))
+#define SMEM8(addr)  (*(RECOMP_MEMQ recomp_s8  *)RECOMP_GPTR(addr))
+#define SMEM16(addr) (*(RECOMP_MEMQ recomp_s16 *)RECOMP_GPTR(addr))
+#define SMEM32(addr) (*(RECOMP_MEMQ recomp_s32 *)RECOMP_GPTR(addr))
+#define SMEM64(addr) (*(RECOMP_MEMQ recomp_s64 *)RECOMP_GPTR(addr))
+#define MEMF(addr)   (*(RECOMP_MEMQ recomp_f32 *)RECOMP_GPTR(addr))
+#define MEMD(addr)   (*(RECOMP_MEMQ recomp_f64 *)RECOMP_GPTR(addr))
+#endif /* RECOMP_GENERATED_CODE && RECOMP_PLAIN_MEM */
 
 #endif /* RECOMP_TYPES_H */

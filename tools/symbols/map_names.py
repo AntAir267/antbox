@@ -16,6 +16,19 @@ Two modes:
             versions to port names between them. Prefer several donors over one
             and merge the results; the union beat either alone (735 vs 504).
 
+            A signature found at several of the target's function starts
+            (look-alike wrappers: the same opening bytes, different callees) is
+            settled by spacing: the one candidate as far from a matched
+            neighbour as the donor function is from that neighbour in the
+            donor (library code keeps its order and spacing within an object).
+            Repeated until nothing changes; --no-anchor turns it off. An
+            anchored match says where, not what: HP3-Recompiled found one
+            anchored "SetVolume" that was SetMixBinVolumes. So they are counted
+            apart ("anchored") and listed with --anchored-out for checking.
+            The rule is HP3-Recompiled's tools/xdk_port/match.py _anchor
+            (Barthes-Recompiled/HP3-Recompiled ecd59ade, MIT, (c) 2026
+            MiddleDucky and the barthes_recompiled contributors), adapted.
+
 Why section:offset and not Rva+Base
 -----------------------------------
 A MAP's `Rva+Base` column is relative to the PE's preferred load address
@@ -134,17 +147,52 @@ def _find_all(blob, sig, limit=2):
     return out
 
 
+# how many places a signature is looked for, for the spacing rule
+ANCHOR_CANDIDATES = 16
+
+
+def anchor_by_spacing(ambiguous, matched):
+    """Settle donor functions found at several target starts by their spacing
+    to a matched neighbour (see the module docstring).
+
+    ambiguous: {donor_va: [target candidate va, ...]}; matched: {donor_va:
+    target_va}, extended in place. Returns the donor addresses settled.
+    A candidate already matched to another donor function is never taken,
+    and an anchored match can anchor further ones."""
+    import bisect
+    anchored = set()
+    progress = True
+    while progress:
+        progress = False
+        done = sorted(matched)
+        taken = set(matched.values())
+        for a in sorted(set(ambiguous) - anchored):
+            i = bisect.bisect_left(done, a)
+            deltas = {matched[n] - n for n in done[max(0, i - 1):i + 1]}
+            fit = [c for c in ambiguous[a] if c - a in deltas and c not in taken]
+            if len(fit) == 1:
+                matched[a] = fit[0]
+                taken.add(fit[0])
+                anchored.add(a)
+                bisect.insort(done, a)
+                progress = True
+    return anchored
+
+
 def port_names(donor_raw, donor_secs, donor_syms, tgt_raw, tgt_secs,
-               tgt_starts, xdk_sections, sig_len):
+               tgt_starts, xdk_sections, sig_len, anchor=True):
     """Match donor XDK code into the target. Keeps only unambiguous matches
-    that land on a function the target's own detector already found."""
+    that land on a function the target's own detector already found; with
+    anchor, also signatures found at several starts that one neighbour's
+    spacing settles (stats["anchored"], stats["anchored_at"])."""
     ranges = {n: (va, va + vsz) for n, va, vsz, _ra, _rsz in donor_secs
               if n in xdk_sections}
     blobs = [(sva, tgt_raw[ra:ra + rsz]) for n, sva, _vsz, ra, rsz in tgt_secs
              if n in xdk_sections]
 
     names, stats = {}, {"unique": 0, "ambiguous": 0, "absent": 0,
-                        "unusable": 0, "off_start": 0}
+                        "unusable": 0, "off_start": 0, "anchored": 0, "anchored_at": []}
+    matched, ambiguous = {}, {}
     for va, name in donor_syms.items():
         if not any(lo <= va < hi for lo, hi in ranges.values()):
             continue
@@ -160,22 +208,36 @@ def port_names(donor_raw, donor_secs, donor_syms, tgt_raw, tgt_secs,
 
         found = []
         for sva, blob in blobs:
-            for p in _find_all(blob, sig):
+            for p in _find_all(blob, sig, ANCHOR_CANDIDATES if anchor else 2):
                 found.append(sva + p)
-            if len(found) > 1:
+            if len(found) > 1 and not anchor:
                 break
         if not found:
             stats["absent"] += 1
         elif len(found) > 1:
             stats["ambiguous"] += 1
+            at = [f for f in found if f in tgt_starts]
+            if at:
+                ambiguous[va] = (at, name)
         else:
             stats["unique"] += 1
             # The check that makes this trustworthy: agree with the target's
             # own analysis, or drop it.
             if found[0] in tgt_starts:
                 names[found[0]] = name
+                matched[va] = found[0]
             else:
                 stats["off_start"] += 1
+    if anchor and ambiguous:
+        # one target address named by two donor names: neither (as below)
+        settled = anchor_by_spacing({a: c for a, (c, _) in ambiguous.items()}, matched)
+        for a in sorted(settled):
+            t = matched[a]
+            if t in names:
+                continue
+            names[t] = ambiguous[a][1]
+            stats["anchored"] += 1
+            stats["anchored_at"].append(t)
     return names, stats
 
 
@@ -208,6 +270,11 @@ def main():
                         "match against and nearly everything is discarded.")
     t.add_argument("--sig-len", type=int, default=DEFAULT_SIG_LEN)
     t.add_argument("--sections", default=",".join(DEFAULT_XDK_SECTIONS))
+    t.add_argument("--no-anchor", action="store_true",
+                   help="drop every signature found at several function starts, as "
+                        "before (no spacing rule)")
+    t.add_argument("--anchored-out", metavar="JSON",
+                   help="also write the names placed by spacing alone, to check by hand")
     t.add_argument("-o", "--output", required=True)
 
     a = p.parse_args()
@@ -244,19 +311,24 @@ def main():
     names, stats = port_names(
         Path(a.donor_xbe).read_bytes(), donor_secs, donor_syms,
         Path(a.target_xbe).read_bytes(), tgt_secs, _load_starts(a.target_functions),
-        [s.strip() for s in a.sections.split(",")], a.sig_len)
+        [s.strip() for s in a.sections.split(",")], a.sig_len, anchor=not a.no_anchor)
 
-    kept = len(names)
+    kept = len(names) - stats["anchored"]
     print(f"  unique matches:  {stats['unique']}")
-    print(f"  ambiguous:       {stats['ambiguous']}")
+    print(f"  ambiguous:       {stats['ambiguous']} ({stats['anchored']} settled by spacing)")
     print(f"  absent:          {stats['absent']}")
     print(f"  unusable sig:    {stats['unusable']}")
     print(f"  dropped (not a detected function start): {stats['off_start']}")
     if stats["unique"]:
-        print(f"  kept {kept} names ({100*kept/stats['unique']:.1f}% of unique matches)")
+        print(f"  kept {kept} names ({100*kept/stats['unique']:.1f}% of unique matches)"
+              + (f", and {stats['anchored']} by spacing" if stats["anchored"] else ""))
     json.dump({f"{v:#010x}": n for v, n in sorted(names.items())},
               open(a.output, "w"), indent=1)
     print(f"wrote {a.output}")
+    if a.anchored_out:
+        json.dump({f"{v:#010x}": names[v] for v in sorted(stats["anchored_at"])},
+                  open(a.anchored_out, "w"), indent=1)
+        print(f"wrote {a.anchored_out} (placed by spacing: where, not what)")
 
 
 if __name__ == "__main__":

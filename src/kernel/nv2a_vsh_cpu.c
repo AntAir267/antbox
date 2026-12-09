@@ -18,20 +18,27 @@
  * 5dc1e34): each source is read as a vec4 value, swizzled straight from its
  * swizzle byte, and the MAC and ILU units are small functions returning
  * their result. It runs once per vertex for every 3D batch the CPU path
- * draws, so its shape is its speed; the arithmetic is unchanged.
+ * draws, so its shape is its speed. The arithmetic is the hardware's, from
+ * nv2a_vsh_alu.h (zero times anything is +0, denormals flush, overflow
+ * saturates, sign-magnitude MIN/MAX), checked bit for bit against results
+ * measured on a real Xbox by tests/nv2a_vsh (nv2a-vsh-hw).
  */
 #include "nv2a_vsh_cpu.h"
 #include "nv2a_vsh_fields.h"
+#include "nv2a_vsh_alu.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
 
 enum {
-    MAC_NOP, MAC_MOV, MAC_MUL, MAC_ADD, MAC_MAD, MAC_DP3, MAC_DPH, MAC_DP4,
-    MAC_DST, MAC_MIN, MAC_MAX, MAC_SLT, MAC_SGE, MAC_ARL
+    MAC_NOP = NV2A_MAC_NOP, MAC_MOV = NV2A_MAC_MOV, MAC_MUL = NV2A_MAC_MUL,
+    MAC_ADD = NV2A_MAC_ADD, MAC_MAD = NV2A_MAC_MAD, MAC_DP3 = NV2A_MAC_DP3,
+    MAC_DPH = NV2A_MAC_DPH, MAC_DP4 = NV2A_MAC_DP4, MAC_DST = NV2A_MAC_DST,
+    MAC_MIN = NV2A_MAC_MIN, MAC_MAX = NV2A_MAC_MAX, MAC_SLT = NV2A_MAC_SLT,
+    MAC_SGE = NV2A_MAC_SGE, MAC_ARL = NV2A_MAC_ARL
 };
-enum { ILU_NOP, ILU_MOV, ILU_RCP, ILU_RCC, ILU_RSQ, ILU_EXP, ILU_LOG, ILU_LIT };
+enum { ILU_RCP = NV2A_ILU_RCP, ILU_RCC = NV2A_ILU_RCC, ILU_RSQ = NV2A_ILU_RSQ, ILU_EXP = NV2A_ILU_EXP };
 
 typedef struct { float v[4]; } vec4;
 
@@ -71,90 +78,20 @@ static inline vec4 read_src(const uint32_t *w, int which,
     return o;
 }
 
-static inline vec4 splat(float x)
-{
-    vec4 r;
-    r.v[0] = r.v[1] = r.v[2] = r.v[3] = x;
-    return r;
-}
-
-static float rcc(float x)
-{
-    float r = 1.0f / x, m = fabsf(r);
-    if (m < 5.42101e-20f) m = 5.42101e-20f;
-    else if (!(m <= 1.84467e+19f)) m = 1.84467e+19f;   /* also catches inf/NaN */
-    return signbit(x) ? -m : m;
-}
-
 /* The MAC unit's result for op (ARL, NOP: none, *wr stays 0). */
 static inline vec4 run_mac(uint32_t op, const vec4 *a, const vec4 *b,
                            const vec4 *c, int *wr)
 {
-    vec4 r = *a;
-    int i;
-
-    *wr = 1;
-    switch (op) {
-    case MAC_MOV: break;
-    case MAC_MUL: for (i = 0; i < 4; i++) r.v[i] = a->v[i] * b->v[i]; break;
-    case MAC_ADD: for (i = 0; i < 4; i++) r.v[i] = a->v[i] + c->v[i]; break;
-    case MAC_MAD: for (i = 0; i < 4; i++) r.v[i] = a->v[i] * b->v[i] + c->v[i]; break;
-    case MAC_DP3: r = splat(a->v[0]*b->v[0] + a->v[1]*b->v[1] + a->v[2]*b->v[2]); break;
-    case MAC_DPH: r = splat(a->v[0]*b->v[0] + a->v[1]*b->v[1] + a->v[2]*b->v[2]
-                            + b->v[3]); break;
-    case MAC_DP4: r = splat(a->v[0]*b->v[0] + a->v[1]*b->v[1] + a->v[2]*b->v[2]
-                            + a->v[3]*b->v[3]); break;
-    case MAC_DST: r.v[0] = 1.0f; r.v[1] = a->v[1] * b->v[1];
-                  r.v[2] = a->v[2]; r.v[3] = b->v[3]; break;
-    case MAC_MIN: for (i = 0; i < 4; i++) r.v[i] = a->v[i] < b->v[i] ? a->v[i] : b->v[i]; break;
-    case MAC_MAX: for (i = 0; i < 4; i++) r.v[i] = a->v[i] > b->v[i] ? a->v[i] : b->v[i]; break;
-    case MAC_SLT: for (i = 0; i < 4; i++) r.v[i] = a->v[i] <  b->v[i] ? 1.0f : 0.0f; break;
-    case MAC_SGE: for (i = 0; i < 4; i++) r.v[i] = a->v[i] >= b->v[i] ? 1.0f : 0.0f; break;
-    default: *wr = 0; break;            /* NOP; ARL is applied after reads */
-    }
+    vec4 r = *a;                        /* NOP, ARL: unwritten */
+    *wr = nv2a_vsh_alu_mac(op, a->v, b->v, c->v, r.v);
     return r;
 }
 
 /* The ILU unit's result for op, from source C (NOP: none, *wr stays 0). */
 static inline vec4 run_ilu(uint32_t op, const vec4 *cc, int *wr)
 {
-    float x = cc->v[0];
     vec4 r = *cc;
-
-    *wr = 1;
-    switch (op) {
-    case ILU_MOV: break;
-    case ILU_RCP: r = splat(1.0f / x); break;
-    case ILU_RCC: r = splat(rcc(x)); break;
-    case ILU_RSQ: r = splat(1.0f / sqrtf(fabsf(x))); break;
-    case ILU_EXP: {
-        float f = floorf(x);
-        r.v[0] = exp2f(f); r.v[1] = x - f; r.v[2] = exp2f(x); r.v[3] = 1.0f;
-        break;
-    }
-    case ILU_LOG: {
-        float t = fabsf(x);
-        if (t == 0.0f) {
-            r.v[0] = -INFINITY; r.v[1] = 1.0f; r.v[2] = -INFINITY;
-        } else {
-            float e = floorf(log2f(t));
-            r.v[0] = e; r.v[1] = t / exp2f(e); r.v[2] = log2f(t);
-        }
-        r.v[3] = 1.0f;
-        break;
-    }
-    case ILU_LIT: {
-        float p = cc->v[3];
-        if (p < -127.9961f) p = -127.9961f;
-        if (p >  127.9961f) p =  127.9961f;
-        r.v[0] = 1.0f;
-        r.v[1] = x > 0.0f ? x : 0.0f;
-        r.v[2] = x > 0.0f ? powf(cc->v[1] > 0.0f ? cc->v[1] : 0.0f, p) : 0.0f;
-        r.v[3] = 1.0f;
-        break;
-    }
-    default: *wr = 0; break;
-    }
+    *wr = nv2a_vsh_alu_ilu(op, cc->v, r.v);
     return r;
 }
 
@@ -214,7 +151,7 @@ void nv2a_vsh_run(const uint32_t prog[NV2A_VSH_SLOTS][4], uint32_t start,
 
         /* Writes, after every read. */
         if (mac == MAC_ARL)
-            a0 = (int)floorf(a.v[0] + 0.001f);
+            a0 = nv2a_vsh_arl(a.v[0]);
         if (mac_wr) {
             uint32_t r = NV2A_VSH_OUT_R(w), mask = NV2A_VSH_MAC_MASK(w);
             if (mask && r <= 12)
@@ -343,4 +280,635 @@ char *nv2a_vsh_disasm(const uint32_t w[4], char *b, int size)
         n += snprintf(b + n, ROOM, "  ; final");
 #undef ROOM
     return b;
+}
+
+/* ---- the fixed-function transform as a program (nv2a_vsh_ff_program) -- */
+
+static void ffp_put(uint32_t *w, int word, int shift, int bits, uint32_t v)
+{
+    w[word] &= ~(((1u << bits) - 1u) << shift);
+    w[word] |= (v & ((1u << bits) - 1u)) << shift;
+}
+
+/* Source `which` (0 A, 1 B, 2 C): mux (NV2A_VSH_MUX_*), register, swizzle
+ * byte (x in its top two bits). Inputs and constants use the instruction's
+ * one V and CONST field. */
+static void ffp_src(uint32_t *w, int which, uint32_t mux, uint32_t reg, uint32_t swz)
+{
+    if (which == 0) {
+        ffp_put(w, 1, 0, 8, swz); ffp_put(w, 2, 26, 2, mux);
+        if (mux == NV2A_VSH_MUX_R) ffp_put(w, 2, 28, 4, reg);
+    } else if (which == 1) {
+        ffp_put(w, 2, 17, 8, swz); ffp_put(w, 2, 11, 2, mux);
+        if (mux == NV2A_VSH_MUX_R) ffp_put(w, 2, 13, 4, reg);
+    } else {
+        ffp_put(w, 2, 2, 8, swz); ffp_put(w, 3, 28, 2, mux);
+        if (mux == NV2A_VSH_MUX_R) { ffp_put(w, 2, 0, 2, reg >> 2); ffp_put(w, 3, 30, 2, reg & 3u); }
+    }
+    if (mux == NV2A_VSH_MUX_V) ffp_put(w, 1, 9, 4, reg);
+    if (mux == NV2A_VSH_MUX_C) ffp_put(w, 1, 13, 8, reg);
+}
+
+/* Source `which` negated (the NEG bit of A, B or C). */
+static void ffp_neg(uint32_t *w, int which)
+{
+    if (which == 0) ffp_put(w, 1, 8, 1, 1);
+    else if (which == 1) ffp_put(w, 2, 25, 1, 1);
+    else ffp_put(w, 2, 10, 1, 1);
+}
+
+/* MAC op into output register addr under mask (xyzw = bits 3..0). */
+static void ffp_mac_out(uint32_t *w, uint32_t op, uint32_t addr, uint32_t mask)
+{
+    ffp_put(w, 1, 21, 4, op);
+    ffp_put(w, 3, 12, 4, mask); ffp_put(w, 3, 11, 1, 1);
+    ffp_put(w, 3, 3, 8, addr);  ffp_put(w, 3, 2, 1, 0);
+}
+
+uint32_t nv2a_vsh_ff_program(uint32_t prog[][4], uint32_t max_slots)
+{
+    return nv2a_vsh_ff_program_tex(prog, max_slots, NULL, NULL, 0);
+}
+
+/* MAC op into temp register r under mask. */
+static void ffp_mac_temp(uint32_t *w, uint32_t op, uint32_t r, uint32_t mask)
+{
+    ffp_put(w, 1, 21, 4, op);
+    ffp_put(w, 3, 24, 4, mask); ffp_put(w, 3, 20, 4, r);
+}
+
+uint32_t nv2a_vsh_ff_program_tex(uint32_t prog[][4], uint32_t max_slots,
+                                 const uint32_t texgen[4][4], const uint32_t texmat_en[4],
+                                 int normalize)
+{
+    return nv2a_vsh_ff_program_ex(prog, max_slots, texgen, texmat_en, normalize, 0);
+}
+
+
+uint32_t nv2a_vsh_ff_program_ex(uint32_t prog[][4], uint32_t max_slots,
+                                const uint32_t texgen[4][4], const uint32_t texmat_en[4],
+                                int normalize, uint32_t flags)
+{
+    Nv2aFfpConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.texgen = texgen;
+    cfg.texmat_en = texmat_en;
+    cfg.normalize = normalize;
+    cfg.flags = flags;
+    return nv2a_vsh_ff_program_cfg(prog, max_slots, &cfg);
+}
+
+/* An emitter: one instruction per call, built from a source list. Every
+ * source of one instruction shares the instruction's one V and one CONST
+ * field, so two different inputs or constants in one instruction are a
+ * builder bug: `bad` is set and the program refused rather than run with
+ * the wrong operand. */
+typedef struct { uint8_t mux, reg, swz, neg; } FfpSrc;
+typedef struct {
+    uint32_t (*p)[4];
+    uint32_t n, max;
+    int      over, bad;
+} Ffp;
+
+#define SW(a, b, c, d) ((uint8_t)(((a) << 6) | ((b) << 4) | ((c) << 2) | (d)))
+#define XYZW SW(0, 1, 2, 3)
+static FfpSrc fR(uint32_t r, uint8_t swz) { FfpSrc s = { NV2A_VSH_MUX_R, (uint8_t)r, swz, 0 }; return s; }
+static FfpSrc fV(uint32_t v, uint8_t swz) { FfpSrc s = { NV2A_VSH_MUX_V, (uint8_t)v, swz, 0 }; return s; }
+static FfpSrc fC(uint32_t c, uint8_t swz) { FfpSrc s = { NV2A_VSH_MUX_C, (uint8_t)c, swz, 0 }; return s; }
+static FfpSrc fneg(FfpSrc s) { s.neg = 1; return s; }
+static const FfpSrc f0 = { 0, 0, 0, 0 };
+/* One component broadcast */
+static uint8_t S1(int c) { return SW(c, c, c, c); }
+
+static uint32_t *ffp_next(Ffp *f)
+{
+    static uint32_t sink[4];
+    if (f->n >= f->max) {
+        f->over = 1;
+        memset(sink, 0, sizeof sink);
+        return sink;
+    }
+    memset(f->p[f->n], 0, sizeof f->p[0]);
+    return f->p[f->n++];
+}
+
+static void ffp_srcs(Ffp *f, uint32_t *w, FfpSrc a, FfpSrc b, FfpSrc c)
+{
+    const FfpSrc *s[3] = { &a, &b, &c };
+    int v = -1, k = -1, i;
+    for (i = 0; i < 3; i++) {
+        if (!s[i]->mux)
+            continue;
+        if (s[i]->mux == NV2A_VSH_MUX_V) {
+            if (v >= 0 && v != s[i]->reg) f->bad = 1;
+            v = s[i]->reg;
+        }
+        if (s[i]->mux == NV2A_VSH_MUX_C) {
+            if (k >= 0 && k != s[i]->reg) f->bad = 1;
+            k = s[i]->reg;
+        }
+        ffp_src(w, i, s[i]->mux, s[i]->reg, s[i]->swz);
+        if (s[i]->neg)
+            ffp_neg(w, i);
+    }
+}
+
+/* MAC op into temp r under mask: A, B, C as the op reads them (MOV A; MUL
+ * A B; ADD A C; MAD A B C; DP*, MIN, MAX, SLT, SGE A B). */
+static void e_mac(Ffp *f, uint32_t op, uint32_t r, uint32_t mask, FfpSrc a, FfpSrc b, FfpSrc c)
+{
+    uint32_t *w = ffp_next(f);
+    ffp_mac_temp(w, op, r, mask);
+    ffp_srcs(f, w, a, b, c);
+}
+
+/* MAC op into output register addr under mask. */
+static void e_out(Ffp *f, uint32_t op, uint32_t addr, uint32_t mask, FfpSrc a, FfpSrc b, FfpSrc c)
+{
+    uint32_t *w = ffp_next(f);
+    ffp_mac_out(w, op, addr, mask);
+    ffp_srcs(f, w, a, b, c);
+}
+
+/* ILU op on source C into temp r under mask, alone. */
+static void e_ilu(Ffp *f, uint32_t op, uint32_t r, uint32_t mask, FfpSrc c)
+{
+    uint32_t *w = ffp_next(f);
+    ffp_put(w, 1, 25, 3, op);
+    ffp_put(w, 3, 16, 4, mask); ffp_put(w, 3, 20, 4, r);
+    ffp_srcs(f, w, f0, f0, c);
+}
+
+/* A MAC op into temp r (A, B) paired with an ILU op on C, whose result
+ * goes to R1 under ilu_mask: both units issue together and read the
+ * registers as they were (nv2a_vsh_run). */
+static void e_pair(Ffp *f, uint32_t op, uint32_t r, uint32_t mask, FfpSrc a, FfpSrc b,
+                   uint32_t iop, uint32_t ilu_mask, FfpSrc c)
+{
+    uint32_t *w = ffp_next(f);
+    ffp_mac_temp(w, op, r, mask);
+    ffp_put(w, 1, 25, 3, iop);
+    ffp_put(w, 3, 16, 4, ilu_mask);
+    ffp_srcs(f, w, a, b, c);
+}
+
+/* Material source (SET_COLOR_MATERIAL, two bits): the vertex input it
+ * names, 3 for diffuse (v3), 4 for specular (v4), or 0 for the material
+ * (xemu MATERIAL_COLOR_SRC_*; 3, which names nothing, taken as the
+ * material [guess]). */
+static uint32_t cm_src(uint32_t cm, int shift)
+{
+    uint32_t s = (cm >> shift) & 3u;
+    return s == 1 ? 3u : s == 2 ? 4u : 0u;
+}
+
+/* The lighting of xemu's pgraph/glsl/vsh-ff.c, into R4 (oD0) and R5 (oD1).
+ * In: R6 the eye-space position, R7 the eye-space normal. Scratch: R0, R2,
+ * R3, R8..R11 (texgen runs after and makes its own). Constant rows from
+ * lrow as nv2a_vsh_ff_light_rows lays them out. */
+static void ffp_lighting(Ffp *f, const Nv2aFfpConfig *cfg)
+{
+    enum { MASK_X = 8, MASK_Y = 4, MASK_Z = 2, MASK_W = 1, MASK_XYZ = 0xE };
+    const uint32_t K = cfg->lrow, SPEC = K + 1, SCENE = K + 2, EMI = K + 3;
+    const uint32_t EYEP = 0x38;                       /* NV_IGRAPH_XF_XFCTX_EYEP */
+    uint32_t cm = cfg->color_material;
+    uint32_t emi = cm_src(cm, 0), amb = cm_src(cm, 2), dif = cm_src(cm, 4), spc = cm_src(cm, 6);
+    int local_eye = (cfg->light_ctl >> 16) & 1, any_local = 0, i;
+
+    for (i = 0; i < 8; i++)
+        if (((cfg->lights >> (2 * i)) & 3u) >= 2u)
+            any_local = 1;
+
+    /* oD0 to start: the scene ambient, or what xemu rebuilds it from when
+     * both emission and ambient come from the vertex, plus the vertex colour
+     * that one of them names times the material emission (xemu's
+     * use_scene_ambient); its alpha the material's or the vertex's. */
+    if (emi == 0 || amb == 0) {
+        uint32_t added = emi ? emi : amb;
+        e_mac(f, MAC_MOV, 4, 0xF, fC(SCENE, XYZW), f0, f0);
+        if (added)
+            e_mac(f, MAC_MAD, 4, MASK_XYZ, fV(added, XYZW), fC(EMI, XYZW), fR(4, XYZW));
+        if (dif)
+            e_mac(f, MAC_MOV, 4, MASK_W, fV(dif, XYZW), f0, f0);
+    } else {
+        e_mac(f, MAC_MUL, 4, MASK_XYZ, fV(amb, XYZW), fC(EMI, XYZW), f0);
+        e_mac(f, MAC_ADD, 4, MASK_XYZ, fR(4, XYZW), f0, fV(emi, XYZW));
+        if (dif)
+            e_mac(f, MAC_MOV, 4, MASK_W, fV(dif, XYZW), f0, f0);
+        else
+            e_mac(f, MAC_MOV, 4, MASK_W, fC(SCENE, XYZW), f0, f0);
+    }
+    /* oD1 to start: (0, 0, 0, specular.a) */
+    e_mac(f, MAC_MUL, 5, 0xF, fV(4, XYZW), fC(K, SW(0, 0, 0, 1)), f0);
+
+    if (any_local || local_eye) {                    /* R0: tPosition.xyz / w */
+        e_ilu(f, ILU_RCP, 1, MASK_X, fR(6, S1(3)));
+        e_mac(f, MAC_MUL, 0, MASK_XYZ, fR(6, XYZW), fR(1, S1(0)), f0);
+    }
+    if (local_eye) {                                 /* R3: VPeye */
+        e_ilu(f, ILU_RCP, 1, MASK_X, fC(EYEP, S1(3)));
+        e_mac(f, MAC_MAD, 3, MASK_XYZ, fC(EYEP, XYZW), fR(1, S1(0)), fneg(fR(0, XYZW)));
+        e_mac(f, MAC_DP3, 8, MASK_X, fR(3, XYZW), fR(3, XYZW), f0);
+        e_ilu(f, ILU_RSQ, 1, MASK_X, fR(8, S1(0)));
+        e_mac(f, MAC_MUL, 3, MASK_XYZ, fR(3, XYZW), fR(1, S1(0)), f0);
+    }
+
+    for (i = 0; i < 8; i++) {
+        uint32_t type = (cfg->lights >> (2 * i)) & 3u;
+        uint32_t L = K + 4 + 9 * (uint32_t)i;
+        uint32_t DIR = L, HALF = L + 1, POS = L + 2, ATT = L + 3;
+        uint32_t AMB = L + 4, DIF = L + 5, SPC = L + 6, SPOT = L + 7, FALL = L + 8;
+        int local = type >= 2;
+        if (!type)
+            continue;
+        /* R8.x n.VP, R8.y n.H (both before the clamp); R10.x the
+         * attenuation (local lights only; infinite ones have 1) */
+        if (!local) {
+            e_mac(f, MAC_DP3, 8, MASK_X, fR(7, XYZW), fC(DIR, XYZW), f0);
+            if (local_eye) {                          /* H = normalize(dir + VPeye) */
+                e_mac(f, MAC_ADD, 9, MASK_XYZ, fC(DIR, XYZW), f0, fR(3, XYZW));
+                e_mac(f, MAC_DP3, 10, MASK_X, fR(9, XYZW), fR(9, XYZW), f0);
+                e_ilu(f, ILU_RSQ, 1, MASK_X, fR(10, S1(0)));
+                e_mac(f, MAC_MUL, 9, MASK_XYZ, fR(9, XYZW), fR(1, S1(0)), f0);
+                e_mac(f, MAC_DP3, 8, MASK_Y, fR(7, XYZW), fR(9, XYZW), f0);
+            } else {                                  /* the half vector D3D sent */
+                e_mac(f, MAC_DP3, 8, MASK_Y, fR(7, XYZW), fC(HALF, XYZW), f0);
+            }
+        } else {
+            /* R9: VP, normalised; R10.y d; attenuation 1 / (a0 + a1 d +
+             * a2 d^2), 0 beyond the range (xemu: d <= range, else the
+             * light adds nothing at all, ambient included). */
+            e_mac(f, MAC_ADD, 9, MASK_XYZ, fC(POS, XYZW), f0, fneg(fR(0, XYZW)));
+            e_mac(f, MAC_DP3, 10, MASK_X, fR(9, XYZW), fR(9, XYZW), f0);
+            e_ilu(f, ILU_RSQ, 1, MASK_X, fR(10, S1(0)));
+            e_mac(f, MAC_MUL, 9, MASK_XYZ, fR(9, XYZW), fR(1, S1(0)), f0);
+            e_mac(f, MAC_MUL, 10, MASK_Y, fR(10, S1(0)), fR(1, S1(0)), f0);
+            e_mac(f, MAC_MAD, 10, MASK_Z, fR(10, S1(1)), fC(ATT, S1(2)), fC(ATT, S1(1)));
+            e_mac(f, MAC_MAD, 10, MASK_Z, fR(10, S1(2)), fR(10, S1(1)), fC(ATT, S1(0)));
+            e_pair(f, MAC_SGE, 10, MASK_W, fC(ATT, S1(3)), fR(10, S1(1)),
+                   ILU_RCP, MASK_X, fR(10, S1(2)));
+            e_mac(f, MAC_MUL, 10, MASK_X, fR(1, S1(0)), fR(10, S1(3)), f0);
+            e_mac(f, MAC_DP3, 8, MASK_X, fR(7, XYZW), fR(9, XYZW), f0);
+            if (local_eye) {                          /* H = normalize(VP + VPeye) */
+                e_mac(f, MAC_ADD, 11, MASK_XYZ, fR(9, XYZW), f0, fR(3, XYZW));
+                e_mac(f, MAC_DP3, 2, MASK_X, fR(11, XYZW), fR(11, XYZW), f0);
+                e_ilu(f, ILU_RSQ, 1, MASK_X, fR(2, S1(0)));
+                e_mac(f, MAC_MUL, 11, MASK_XYZ, fR(11, XYZW), fR(1, S1(0)), f0);
+                e_mac(f, MAC_DP3, 8, MASK_Y, fR(7, XYZW), fR(11, XYZW), f0);
+            } else {                                  /* xemu: normalize(VP + 0) */
+                e_mac(f, MAC_DP3, 8, MASK_Y, fR(7, XYZW), fR(9, XYZW), f0);
+            }
+            if (type == 3) {
+                /* The spot factor (xemu, after US6417851B1): s = spot.xyz
+                 * . VP + spot.w; 0 when s <= 0, 1 when s >= 1, between
+                 * them clamp((s + L) / (M s + N), 0, 1) while s + L > 0
+                 * (a zero denominator 1, a negative one 0). R2.x s, R2.z
+                 * the denominator, R2.w the numerator. */
+                e_mac(f, MAC_DPH, 2, MASK_X, fR(9, XYZW), fC(SPOT, XYZW), f0);
+                e_mac(f, MAC_MAD, 2, MASK_Z | MASK_W, fR(2, S1(0)),
+                      fC(FALL, SW(0, 1, 0, 1)), fC(FALL, SW(2, 3, 2, 3)));
+                e_pair(f, MAC_SLT, 11, MASK_X | MASK_W, fC(K, S1(0)), fR(2, XYZW),
+                       ILU_RCP, MASK_X, fR(2, S1(2)));
+                e_mac(f, MAC_MUL, 2, MASK_Z, fR(2, S1(3)), fR(1, S1(0)), f0);
+                e_mac(f, MAC_MAX, 2, MASK_Z, fR(2, XYZW), fC(K, S1(0)), f0);
+                e_mac(f, MAC_MIN, 2, MASK_Z, fR(2, XYZW), fC(K, S1(1)), f0);
+                e_mac(f, MAC_MUL, 2, MASK_Z, fR(2, XYZW), fR(11, S1(3)), f0);
+                e_mac(f, MAC_SGE, 11, MASK_Y, fR(2, S1(0)), fC(K, S1(1)), f0);
+                e_mac(f, MAC_MAX, 2, MASK_Z, fR(2, XYZW), fR(11, S1(1)), f0);
+                e_mac(f, MAC_MUL, 2, MASK_Z, fR(2, XYZW), fR(11, S1(0)), f0);
+                e_mac(f, MAC_MUL, 10, MASK_X, fR(10, XYZW), fR(2, S1(2)), f0);
+            }
+        }
+        /* n.VP and n.H clamped at 0; the specular factor pf = clamp((h +
+         * L) / (M h + N), 0, 10000) when n.VP > 0 and h + L > 0, else 0
+         * (xemu; a zero denominator gives 10000, as 1/0 here is +inf). */
+        e_mac(f, MAC_MAX, 8, MASK_X | MASK_Y, fR(8, XYZW), fC(K, S1(0)), f0);
+        e_mac(f, MAC_MAD, 8, MASK_Z | MASK_W, fR(8, S1(1)),
+              fC(SPEC, SW(0, 1, 0, 1)), fC(SPEC, SW(2, 3, 2, 3)));
+        e_pair(f, MAC_SLT, 11, MASK_X | MASK_W, fC(K, S1(0)), fR(8, XYZW),
+               ILU_RCP, MASK_X, fR(8, S1(2)));
+        e_mac(f, MAC_MUL, 8, MASK_Y, fR(8, S1(3)), fR(1, S1(0)), f0);
+        e_mac(f, MAC_MAX, 8, MASK_Y, fR(8, XYZW), fC(K, S1(0)), f0);
+        e_mac(f, MAC_MIN, 8, MASK_Y, fR(8, XYZW), fC(K, S1(2)), f0);
+        e_mac(f, MAC_MUL, 8, MASK_Y, fR(8, XYZW), fR(11, S1(0)), f0);
+        e_mac(f, MAC_MUL, 8, MASK_Y, fR(8, XYZW), fR(11, S1(3)), f0);
+        if (local)
+            e_mac(f, MAC_MUL, 8, MASK_X | MASK_Y, fR(8, XYZW), fR(10, S1(0)), f0);
+        /* The light's ambient * attenuation, diffuse * attenuation * n.VP
+         * into oD0 and specular * attenuation * pf into oD1, each times
+         * the vertex colour SET_COLOR_MATERIAL names for it. */
+        if (amb) {
+            if (local) {
+                e_mac(f, MAC_MUL, 2, MASK_XYZ, fV(amb, XYZW), fC(AMB, XYZW), f0);
+                e_mac(f, MAC_MAD, 4, MASK_XYZ, fR(2, XYZW), fR(10, S1(0)), fR(4, XYZW));
+            } else {
+                e_mac(f, MAC_MAD, 4, MASK_XYZ, fV(amb, XYZW), fC(AMB, XYZW), fR(4, XYZW));
+            }
+        } else if (local) {
+            e_mac(f, MAC_MAD, 4, MASK_XYZ, fC(AMB, XYZW), fR(10, S1(0)), fR(4, XYZW));
+        } else {
+            e_mac(f, MAC_ADD, 4, MASK_XYZ, fR(4, XYZW), f0, fC(AMB, XYZW));
+        }
+        if (dif) {
+            e_mac(f, MAC_MUL, 2, MASK_XYZ, fV(dif, XYZW), fC(DIF, XYZW), f0);
+            e_mac(f, MAC_MAD, 4, MASK_XYZ, fR(2, XYZW), fR(8, S1(0)), fR(4, XYZW));
+        } else {
+            e_mac(f, MAC_MAD, 4, MASK_XYZ, fC(DIF, XYZW), fR(8, S1(0)), fR(4, XYZW));
+        }
+        if (spc) {
+            e_mac(f, MAC_MUL, 2, MASK_XYZ, fV(spc, XYZW), fC(SPC, XYZW), f0);
+            e_mac(f, MAC_MAD, 5, MASK_XYZ, fR(2, XYZW), fR(8, S1(1)), fR(5, XYZW));
+        } else {
+            e_mac(f, MAC_MAD, 5, MASK_XYZ, fC(SPC, XYZW), fR(8, S1(1)), fR(5, XYZW));
+        }
+    }
+
+    /* Specular on but not separate: the sum goes into oD0 and oD1 is the
+     * vertex's specular (xemu). Specular off: oD1 is (0, 0, 0, 1) after
+     * the program (the executor's rule for every program), and oD0 is
+     * left without it. */
+    if (cfg->specular_enable && !(cfg->light_ctl & 1u)) {
+        e_mac(f, MAC_ADD, 4, MASK_XYZ, fR(4, XYZW), f0, fR(5, XYZW));
+        e_out(f, MAC_MOV, NV2A_VSH_O_D1, 0xF, fV(4, XYZW), f0, f0);
+    } else {
+        e_out(f, MAC_MOV, NV2A_VSH_O_D1, 0xF, fR(5, XYZW), f0, f0);
+    }
+    e_out(f, MAC_MOV, NV2A_VSH_O_D0, 0xF, fR(4, XYZW), f0, f0);
+}
+
+uint32_t nv2a_vsh_ff_program_cfg(uint32_t prog[][4], uint32_t max_slots,
+                                 const Nv2aFfpConfig *cfg)
+{
+    enum { SWZ_W = 0xFF, SWZ_X = 0x00 };
+    static const uint32_t mask_of[4] = { 8, 4, 2, 1 };
+    /* SET_SKIN_MODE to xemu's (count, mix): the matrices blended, and
+     * whether the last weight is 1 minus the others (the "G" modes)
+     * [verified: xemu vsh-ff.c, SKINNING_* in vsh_regs.h in method order] */
+    static const struct { int count, mix; } skin_of[7] = {
+        { 0, 0 }, { 2, 1 }, { 2, 0 }, { 3, 1 }, { 3, 0 }, { 4, 1 }, { 4, 0 } };
+    const uint32_t (*texgen)[4] = cfg->texgen;
+    const uint32_t *texmat_en = cfg->texmat_en;
+    uint32_t flags = cfg->flags;
+    Ffp f;
+    uint32_t k;
+    int eye = 0, nrm = 0, refl = 0, sph = 0, st, c, i;
+    int count = cfg->skin < 7 ? skin_of[cfg->skin].count : 0;
+    int mix = cfg->skin < 7 ? skin_of[cfg->skin].mix : 0;
+    int lit = cfg->lighting != 0, any_light = 0, local_pos = 0;
+
+    f.p = prog; f.n = 0; f.max = max_slots; f.over = 0; f.bad = 0;
+    if (lit) {
+        if (cfg->lrow + NV2A_FFP_LIGHT_ROWS > NV2A_VSH_CONSTANTS)
+            return 0;
+        for (i = 0; i < 8; i++) {
+            uint32_t t = (cfg->lights >> (2 * i)) & 3u;
+            if (t)
+                any_light = 1;
+            if (t >= 2)
+                local_pos = 1;
+        }
+        if (cfg->light_ctl & 0x10000u)
+            local_pos = 1;
+    }
+    for (st = 0; texgen && st < 4; st++)
+        for (c = 0; c < 4; c++) {
+            uint32_t m = texgen[st][c];
+            /* The sphere map makes S and T only [verified: xemu
+             * vsh-ff.c asserts j < 2]; on R or Q it keeps the
+             * vertex's own, as before. */
+            int sm = m == 0x2402u && c < 2;
+            if (m == 0x2400u || m == 0x8512u || sm)
+                eye = 1;
+            if (m == 0x8511u || m == 0x8512u || sm)
+                nrm = 1;
+            if (m == 0x8512u || sm)
+                refl = 1;
+            if (sm)
+                sph = 1;
+        }
+    if ((flags & NV2A_FFP_EYE_DIST) || count || local_pos)
+        eye = 1;
+    if (any_light)
+        nrm = 1;
+
+    /* R6: the eye-space position, tPosition. Skinned, the sum over the
+     * matrices of (v0 * MODELVIEW_i) * weight_i; the weights are v1's
+     * components, the "G" modes' last one 1 minus the rest, made in R3.x
+     * (the 1 is EXP's w, as for the sphere map). R0: one matrix's result. */
+    if (count) {
+        if (mix) {
+            e_ilu(&f, ILU_EXP, 3, 1, fV(1, S1(0)));           /* expp R3.w: 1 */
+            e_mac(&f, MAC_ADD, 3, 8, fR(3, S1(3)), f0, fneg(fV(1, S1(0))));
+            for (i = 1; i < count - 1; i++)
+                e_mac(&f, MAC_ADD, 3, 8, fR(3, S1(0)), f0, fneg(fV(1, S1(i))));
+        }
+        for (i = 0; i < count; i++) {
+            FfpSrc wt = (mix && i == count - 1) ? fR(3, S1(0)) : fV(1, S1(i));
+            for (c = 0; c < 4; c++)
+                e_mac(&f, MAC_DP4, i ? 0 : 6, mask_of[c], fV(0, XYZW),
+                      fC(8u + 8u * (uint32_t)i + (uint32_t)c, XYZW), f0);
+            if (!i)
+                e_mac(&f, MAC_MUL, 6, 0xF, fR(6, XYZW), wt, f0);
+            else
+                e_mac(&f, MAC_MAD, 6, 0xF, fR(0, XYZW), wt, fR(6, XYZW));
+        }
+    } else if (eye) {
+        for (c = 0; c < 4; c++)                               /* dp4 R6.c, v0, c[8 + c] */
+            e_mac(&f, MAC_DP4, 6, mask_of[c], fV(0, XYZW), fC(8u + (uint32_t)c, XYZW), f0);
+    }
+    /* R7: the eye-space normal, (normal, 0) times the inverse modelview,
+     * each component its row dotted with the normal (IMMAT0, c[12..14])
+     * [verified: xemu vsh-ff.c, vec4(normal, 0.0) * invModelViewMat0,
+     * GLSL_C_MAT4 the rows as columns]; skinned, blended by the same
+     * weights through INVERSE_MODELVIEW_i; then normalised when
+     * SET_NORMALIZATION_ENABLE is on. */
+    if (nrm && count) {
+        for (i = 0; i < count; i++) {
+            FfpSrc wt = (mix && i == count - 1) ? fR(3, S1(0)) : fV(1, S1(i));
+            for (c = 0; c < 3; c++)
+                e_mac(&f, MAC_DP3, i ? 0 : 7, mask_of[c], fV(2, XYZW),
+                      fC(12u + 8u * (uint32_t)i + (uint32_t)c, XYZW), f0);
+            if (!i)
+                e_mac(&f, MAC_MUL, 7, 0xE, fR(7, XYZW), wt, f0);
+            else
+                e_mac(&f, MAC_MAD, 7, 0xE, fR(0, XYZW), wt, fR(7, XYZW));
+        }
+    } else if (nrm) {
+        for (c = 0; c < 3; c++)                               /* dp3 R7.c, v2, c[12 + c] */
+            e_mac(&f, MAC_DP3, 7, mask_of[c], fV(2, XYZW), fC(12u + (uint32_t)c, XYZW), f0);
+    }
+    if (nrm && cfg->normalize) {
+        e_mac(&f, MAC_DP3, 8, 8, fR(7, XYZW), fR(7, XYZW), f0);
+        e_ilu(&f, ILU_RSQ, 1, 8, fR(8, SWZ_X));
+        e_mac(&f, MAC_MUL, 7, 0xE, fR(7, XYZW), fR(1, SWZ_X), f0);
+    }
+
+    /* dp4 oPos.{x,y,z,w}, v0, c[0..3]; skinned, the eye-space position
+     * through them (xemu: oPos = tPosition * compositeMat, tPosition the
+     * position itself when skinning is off) */
+    for (k = 0; k < 4; k++)
+        e_out(&f, MAC_DP4, NV2A_VSH_O_POS, 8u >> k,
+              count ? fR(6, XYZW) : fV(0, XYZW), fC(k, XYZW), f0);
+    /* rcc R1.x, R12.w */
+    e_ilu(&f, ILU_RCC, 1, 8, fR(12, SWZ_W));
+    /* mad oPos.xy, R12, R1.x, c[59]; mul oPos.z, R12, R1.x: x and y over w
+     * plus the viewport offset (SET_VIEWPORT_OFFSET, XFCTX_VPOFF = c[59]),
+     * z over w [verified: xemu pgraph/glsl/vsh-ff.c, oPos.xy /= oPos.w;
+     * oPos.xy += c[VPOFF].xy]. Without the offset Maximum Chase's world sat
+     * its letterbox's 64 pixels high. */
+    e_out(&f, MAC_MAD, NV2A_VSH_O_POS, 0xC, fR(12, XYZW), fR(1, SWZ_X), fC(59, XYZW));
+    e_out(&f, MAC_MUL, NV2A_VSH_O_POS, 0x2, fR(12, XYZW), fR(1, SWZ_X), f0);
+    /* mov oFog.x, R12.w: the clip w, the eye depth of a perspective
+     * projection [guess at what the fixed-function fog reads] */
+    e_out(&f, MAC_MOV, NV2A_VSH_O_FOG, 8, fR(12, SWZ_W), f0, f0);
+
+    /* Colours: lit, or the vertex's own; the back colours passed through
+     * either way (xemu has no two-sided lighting: "TODO"). */
+    if (lit)
+        ffp_lighting(&f, cfg);
+    else {
+        e_out(&f, MAC_MOV, NV2A_VSH_O_D0, 0xF, fV(3, XYZW), f0, f0);
+        e_out(&f, MAC_MOV, NV2A_VSH_O_D1, 0xF, fV(4, XYZW), f0, f0);
+    }
+    e_out(&f, MAC_MOV, NV2A_VSH_O_B0, 0xF, fV(7, XYZW), f0, f0);
+    e_out(&f, MAC_MOV, NV2A_VSH_O_B1, 0xF, fV(8, XYZW), f0, f0);
+
+    /* Texture coordinates, stage by stage. R2: a stage's coordinate in the
+     * making. The matrices' rows as for the composite: out.j = row j dotted
+     * with the input [guess: the composite's convention, which is verified,
+     * carried over]. */
+    if (flags & NV2A_FFP_EYE_DIST) {
+        /* oPts.x: the eye-space position's length, w included, as xemu's
+         * d_e = length(position * modelViewMat0) [verified:
+         * pgraph/glsl/vsh-ff.c]: MODELVIEW0's even when skinned (R9 then);
+         * the renderer applies the point parameters to it. */
+        uint32_t e = 6;
+        if (count) {
+            e = 9;
+            for (c = 0; c < 4; c++)
+                e_mac(&f, MAC_DP4, 9, mask_of[c], fV(0, XYZW), fC(8u + (uint32_t)c, XYZW), f0);
+        }
+        e_mac(&f, MAC_DP4, 8, 8, fR(e, XYZW), fR(e, XYZW), f0);
+        e_ilu(&f, ILU_RSQ, 1, 8, fR(8, SWZ_X));
+        e_out(&f, MAC_MUL, NV2A_VSH_O_PTS, 8, fR(8, SWZ_X), fR(1, SWZ_X), f0);
+    }
+    if (refl) {
+        /* R11: the reflection vector, u - 2 (n.u) n, u the eye-space
+         * position normalised (R9), n the normal (R7). */
+        e_mac(&f, MAC_DP3, 8, 8, fR(6, XYZW), fR(6, XYZW), f0);
+        e_ilu(&f, ILU_RSQ, 1, 8, fR(8, SWZ_X));
+        e_mac(&f, MAC_MUL, 9, 0xE, fR(6, XYZW), fR(1, SWZ_X), f0);
+        e_mac(&f, MAC_DP3, 8, 8, fR(7, XYZW), fR(9, XYZW), f0);
+        e_mac(&f, MAC_MUL, 10, 0xE, fR(7, XYZW), fR(8, SWZ_X), f0);
+        e_mac(&f, MAC_ADD, 10, 0xE, fR(10, XYZW), f0, fR(10, XYZW));
+        e_mac(&f, MAC_ADD, 11, 0xE, fR(9, XYZW), f0, fneg(fR(10, XYZW)));
+    }
+    if (sph) {
+        /* R3.xy: the sphere map's S and T, r.xy / (2 |r + (0, 0, 1)|)
+         * + 0.5, r the reflection vector (R11) [verified: xemu
+         * pgraph/glsl/vsh-ff.c TEXGEN_SPHERE_MAP, here with the
+         * reflection map's local viewer]. No constant slot is free, so
+         * the 1 is EXP's w (always 1.0) and the 0.5 the reciprocal of
+         * 1 + 1. */
+        e_ilu(&f, ILU_EXP, 1, 1, fR(11, SWZ_X));                  /* expp R1.w, R11.x */
+        e_mac(&f, MAC_ADD, 5, 8, fR(1, SWZ_W), f0, fR(1, SWZ_W)); /* add R5.x, R1.w, R1.w */
+        e_ilu(&f, ILU_RCP, 1, 4, fR(5, SWZ_X));                   /* rcp R1.y, R5.x */
+        e_mac(&f, MAC_MOV, 3, 0xE, fR(11, XYZW), f0, f0);
+        e_mac(&f, MAC_ADD, 3, 2, fR(11, XYZW), f0, fR(1, SWZ_W)); /* add R3.z, R11, R1.w */
+        e_mac(&f, MAC_DP3, 8, 8, fR(3, XYZW), fR(3, XYZW), f0);
+        for (k = 0; k < 2; k++)                                   /* x4 */
+            e_mac(&f, MAC_ADD, 8, 8, fR(8, SWZ_X), f0, fR(8, SWZ_X));
+        e_ilu(&f, ILU_RSQ, 1, 8, fR(8, SWZ_X));                   /* 1 / (2 |.|) */
+        e_mac(&f, MAC_MAD, 3, 0xC, fR(11, XYZW), fR(1, SWZ_X), fR(1, 0x55u));
+    }
+    for (st = 0; st < 4; st++) {
+        uint32_t out = 9u + (uint32_t)st, in = 9u + (uint32_t)st;
+        int gen = 0, mat = texmat_en && texmat_en[st];
+        for (c = 0; texgen && c < 4; c++)
+            if (texgen[st][c] == 0x2400u || texgen[st][c] == 0x2401u
+                    || texgen[st][c] == 0x8511u || texgen[st][c] == 0x8512u
+                    || (texgen[st][c] == 0x2402u && c < 2))
+                gen = 1;
+        if (!gen && !mat) {                                       /* mov oTn, v(9+n) */
+            e_out(&f, MAC_MOV, out, 0xF, fV(in, XYZW), f0, f0);
+            continue;
+        }
+        /* R2 = the vertex's own, then the generated components over it */
+        e_mac(&f, MAC_MOV, 2, 0xF, fV(in, XYZW), f0, f0);
+        for (c = 0; texgen && c < 4; c++) {
+            uint32_t m = texgen[st][c];
+            if (m == 0x8511u || m == 0x8512u || (m == 0x2402u && c < 2)) {
+                /* mov R2.c, R7 (normal), R11 (reflection) or R3 (sphere) */
+                e_mac(&f, MAC_MOV, 2, mask_of[c],
+                      fR(m == 0x8512u ? 11u : m == 0x2402u ? 3u : 7u, XYZW), f0, f0);
+                continue;
+            }
+            if (m != 0x2400u && m != 0x2401u)
+                continue;
+            /* eye linear: the eye-space position (tPosition: skinned when
+             * skinning is on, as xemu); object linear: v0 */
+            e_mac(&f, MAC_DP4, 2, mask_of[c],
+                  m == 0x2400u ? fR(6, XYZW) : fV(0, XYZW),
+                  fC(0x40u + 8u * (uint32_t)st + (uint32_t)c, XYZW), f0);
+        }
+        if (mat) {                                                /* dp4 oTn.c, R2, c[0x44 + 8n + c] */
+            for (c = 0; c < 4; c++)
+                e_out(&f, MAC_DP4, out, mask_of[c], fR(2, XYZW),
+                      fC(0x44u + 8u * (uint32_t)st + (uint32_t)c, XYZW), f0);
+        } else {
+            e_out(&f, MAC_MOV, out, 0xF, fR(2, XYZW), f0, f0);
+        }
+    }
+    if (f.over || f.bad || !f.n)
+        return 0;
+    ffp_put(prog[f.n - 1], 3, 0, 1, 1);                           /* final */
+    return f.n;
+}
+
+/* ---- the light block (nv2a_vsh_ff_light_rows) ------------------------- */
+
+void nv2a_vsh_ff_lights_reset(Nv2aFfpLights *l)
+{
+    int i;
+    memset(l, 0, sizeof *l);
+    /* [verified: xemu pgraph.c pgraph_init: pf_1_l/m/n] */
+    for (i = 0; i < 8; i++) {
+        l->falloff[i][0] = 0.0f;
+        l->falloff[i][1] = -0.494592f;
+        l->falloff[i][2] = 1.494592f;
+    }
+    l->spec_params[0] = 0.0f;
+    l->spec_params[1] = -0.494592f;
+    l->spec_params[2] = 1.494592f;
+}
+
+static void row4(float *r, float x, float y, float z, float w)
+{
+    r[0] = x; r[1] = y; r[2] = z; r[3] = w;
+}
+
+void nv2a_vsh_ff_light_rows(const Nv2aFfpLights *l, float rows[][4])
+{
+    int i;
+    row4(rows[0], 0.0f, 1.0f, 10000.0f, 0.0f);
+    row4(rows[1], l->spec_params[1], 1.0f, l->spec_params[2], l->spec_params[0]);
+    row4(rows[2], l->scene_amb[0], l->scene_amb[1], l->scene_amb[2], l->mat_alpha);
+    row4(rows[3], l->emission[0], l->emission[1], l->emission[2], 0.0f);
+    for (i = 0; i < 8; i++) {
+        float (*r)[4] = &rows[4 + 9 * i];
+        const float *d = l->dir[i];
+        float len2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+        /* xemu normalises the infinite direction in the shader
+         * (normalize(lightInfiniteDirection[i])); once here is the same */
+        float s = len2 > 0.0f ? 1.0f / sqrtf(len2) : 0.0f;
+        row4(r[0], d[0] * s, d[1] * s, d[2] * s, 0.0f);
+        row4(r[1], l->half[i][0], l->half[i][1], l->half[i][2], 0.0f);
+        row4(r[2], l->pos[i][0], l->pos[i][1], l->pos[i][2], 1.0f);
+        row4(r[3], l->atten[i][0], l->atten[i][1], l->atten[i][2], l->range[i]);
+        row4(r[4], l->amb[i][0], l->amb[i][1], l->amb[i][2], 0.0f);
+        row4(r[5], l->dif[i][0], l->dif[i][1], l->dif[i][2], 0.0f);
+        row4(r[6], l->spc[i][0], l->spc[i][1], l->spc[i][2], 0.0f);
+        row4(r[7], l->spot_dir[i][0], l->spot_dir[i][1], l->spot_dir[i][2], l->spot_dir[i][3]);
+        row4(r[8], l->falloff[i][1], 1.0f, l->falloff[i][2], l->falloff[i][0]);
+    }
 }

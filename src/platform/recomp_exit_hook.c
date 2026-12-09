@@ -15,7 +15,7 @@ void recomp_exit_hook_set(recomp_exit_hook_fn fn)
     s_hook = fn;
 }
 
-#define EXIT_HOOKS_MAX 4
+#define EXIT_HOOKS_MAX 8
 static recomp_exit_hook_fn volatile s_more[EXIT_HOOKS_MAX];
 
 void recomp_exit_hook_add(recomp_exit_hook_fn fn)

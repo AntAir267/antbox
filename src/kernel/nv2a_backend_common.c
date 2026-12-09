@@ -447,13 +447,8 @@ uint32_t nv2a_tex_decode_level(const uint8_t *mem, uint32_t fmt, uint32_t w,
 {
     uint32_t x, y, bb = d3d8_format_dxt_block_bytes(fmt);
     if (bb) {
-        for (y = 0; y < h; y++)
-            for (x = 0; x < w; x++) {
-                uint32_t argb = 0;
-                d3d8_dxt_decode_texel(mem, fmt, x, y, w, &argb);
-                out[(size_t)y * w + x] = argb;
-            }
-        return ((w + 3u) / 4u) * ((h + 3u) / 4u) * bb;
+        /* A block at a time: each block decoded once, not once per texel. */
+        return d3d8_dxt_decode_image(mem, fmt, w, h, out);
     } else {
         uint32_t mx, my, lin = nv2a_tex_linear_twin(fmt);
         xbox_swizzle_masks(w, h, &mx, &my);
@@ -493,6 +488,91 @@ void nv2a_tex_decode(const uint8_t *mem, uint32_t fmt, uint32_t w, uint32_t h,
     }
 }
 
+uint32_t nv2a_tex_volume_level_bytes(uint32_t fmt, uint32_t w, uint32_t h, uint32_t d)
+{
+    uint32_t bb = d3d8_format_dxt_block_bytes(fmt);
+    if (bb)
+        return ((w + 3u) / 4u) * ((h + 3u) / 4u) * d * bb;
+    if (!d3d8_format_is_swizzled(fmt))
+        return 0;
+    return w * h * d * nv2a_tex_texel_bytes(nv2a_tex_linear_twin(fmt));
+}
+
+uint32_t nv2a_tex_volume_extent(uint32_t fmt, uint32_t w, uint32_t h, uint32_t d,
+                                uint32_t levels)
+{
+    uint32_t n = 0, l;
+    for (l = 0; l < levels; l++)
+        n += nv2a_tex_volume_level_bytes(fmt, nv2a_tex_level_dim(w, l),
+                                         nv2a_tex_level_dim(h, l), nv2a_tex_level_dim(d, l));
+    return n;
+}
+
+size_t nv2a_tex_volume_texels(uint32_t w, uint32_t h, uint32_t d, uint32_t levels)
+{
+    size_t n = 0;
+    uint32_t l;
+    for (l = 0; l < levels; l++)
+        n += (size_t)nv2a_tex_level_dim(w, l) * nv2a_tex_level_dim(h, l)
+           * nv2a_tex_level_dim(d, l);
+    return n;
+}
+
+uint32_t nv2a_tex_decode_volume_level(const uint8_t *mem, uint32_t fmt, uint32_t w,
+                                      uint32_t h, uint32_t d, const uint32_t *pal,
+                                      uint32_t pal_len, uint32_t *out)
+{
+    uint32_t bb = d3d8_format_dxt_block_bytes(fmt), bytes;
+    uint32_t x, y, z;
+
+    bytes = nv2a_tex_volume_level_bytes(fmt, w, h, d);
+    if (!bytes)
+        return 0;
+    if (bb) {
+        uint32_t bw = (w + 3u) / 4u, bh = (h + 3u) / 4u, z0, bx, by, s, blk[16];
+        const uint8_t *b = mem;
+        for (z0 = 0; z0 < d; z0 += 4)
+            for (by = 0; by < bh; by++)
+                for (bx = 0; bx < bw; bx++)
+                    for (s = 0; s < 4 && z0 + s < d; s++, b += bb) {
+                        uint32_t *dst = out + ((size_t)(z0 + s) * h + by * 4u) * w + bx * 4u;
+                        d3d8_dxt_decode_block(b, fmt, blk);
+                        for (y = 0; y < 4 && by * 4u + y < h; y++)
+                            for (x = 0; x < 4 && bx * 4u + x < w; x++)
+                                dst[(size_t)y * w + x] = blk[y * 4u + x];
+                    }
+    } else {
+        uint32_t mx, my, mz, lin = nv2a_tex_linear_twin(fmt);
+        xbox_swizzle_masks_3d(w, h, d, &mx, &my, &mz);
+        for (z = 0; z < d; z++) {
+            uint32_t oz = swizzle_deposit(z, mz);
+            for (y = 0; y < h; y++) {
+                uint32_t oy = swizzle_deposit(y, my) | oz;
+                for (x = 0; x < w; x++) {
+                    uint32_t argb = 0;
+                    nv2a_tex_decode_texel(lin, mem, swizzle_deposit(x, mx) | oy,
+                                          pal, pal_len, &argb);
+                    out[((size_t)z * h + y) * w + x] = argb;
+                }
+            }
+        }
+    }
+    return bytes;
+}
+
+void nv2a_tex_decode_volume(const uint8_t *mem, uint32_t fmt, uint32_t w, uint32_t h,
+                            uint32_t d, uint32_t levels, const uint32_t *pal,
+                            uint32_t pal_len, uint32_t *out)
+{
+    uint32_t l;
+    for (l = 0; l < levels; l++) {
+        uint32_t lw = nv2a_tex_level_dim(w, l), lh = nv2a_tex_level_dim(h, l);
+        uint32_t ld = nv2a_tex_level_dim(d, l);
+        mem += nv2a_tex_decode_volume_level(mem, fmt, lw, lh, ld, pal, pal_len, out);
+        out += (size_t)lw * lh * ld;
+    }
+}
+
 void nv2a_stage_decode(int n, const uint32_t *r, const uint8_t *set,
                        int shader_set, uint32_t shader_prog,
                        nv2a_dma_resolve_fn resolve, unsigned flags,
@@ -521,6 +601,8 @@ void nv2a_stage_decode(int n, const uint32_t *r, const uint8_t *set,
     t->filter = r[0x14 / 4];
     t->cube = (int)((fmt >> 2) & 1u);
     t->dims = (fmt >> 4) & 0xFu;
+    t->depth = (from_fmt && t->dims == 3) ? 1u << ((fmt >> 28) & 0xF) : 1u;
+    t->addr_p = (r[0x08 / 4] >> 16) & 0xF;
     t->fmt_levels = (fmt >> 16) & 0xFu;
     if (!t->fmt_levels)
         t->fmt_levels = 1;
@@ -544,6 +626,12 @@ void nv2a_stage_decode(int n, const uint32_t *r, const uint8_t *set,
         if (lv_n > lmax + 1u) lv_n = lmax + 1u;
         if (lv_n > (lu > lv ? lu : lv) + 1u) lv_n = (lu > lv ? lu : lv) + 1u;
         t->levels = lv_n ? lv_n : 1u;
+        /* A volume: as xemu's pgraph_get_texture_shape (marked FIXME
+         * there), no level below 4x4, none at all from a smaller base. */
+        if (t->dims == 3) {
+            uint32_t m = lu < lv ? lu : lv;
+            t->levels = m < 2 ? 1u : t->levels < m - 1u ? t->levels : m - 1u;
+        }
         t->lod_min = lmin < t->levels - 1u ? lmin : t->levels - 1u;
         t->lod_max = lmax < t->levels - 1u ? lmax : t->levels - 1u;
     }
@@ -725,10 +813,13 @@ void nv2a_ps_consts_fill(const struct nv2a_pb_vsh *v,
 void nv2a_vp_consts_fill(const struct nv2a_pb_vsh *v, uint32_t surface_format,
                          uint32_t w, uint32_t h, struct nv2a_vp_consts *o)
 {
-    uint32_t func, abs_, edge_one;
+    uint32_t func, abs_, edge_one, fx, fy;
 
-    o->c[0] = 2.0f / (float)w;
-    o->c[1] = -2.0f / (float)h;
+    /* Positions arrive in 1x pixels; an anti-aliased surface is stored at
+     * fx x fy of that (nv2a_aa_factor), w x h being the stored size. */
+    nv2a_aa_factor(surface_format, &fx, &fy);
+    o->c[0] = 2.0f * (float)fx / (float)w;
+    o->c[1] = -2.0f * (float)fy / (float)h;
     o->c[2] = 1.0f / nv2a_zmax(surface_format);
     /* Polygon offset's constant part (SET_POLYGON_OFFSET_BIAS, depth units)
      * as normalised depth, added to every vertex's z by the GPU backends
@@ -772,6 +863,22 @@ void nv2a_vp_consts_fill(const struct nv2a_pb_vsh *v, uint32_t surface_format,
     if ((v->control0 & (1u << 16)) && v->clip_max > 0.0f) {
         o->u[7] = 1u;
         o->c[11] = 1.0f / v->clip_max;
+    }
+    /* Point size [verified: xemu glsl/vsh.c and vsh-ff.c]: SET_POINT_SIZE
+     * is in 1/8 pixels. A vertex program's own oPts under
+     * POINT_PARAMS_ENABLE, else the register (0 as 1); the fixed-function
+     * transform's formula under POINT_PARAMS_ENABLE, else the register,
+     * at least 1. The pass-through (pre-transformed) draws take pt.x. */
+    {
+        float size = (float)v->point_size / 8.0f;
+        int prog = (v->mode & 3u) != 0 && !v->ff_prog;
+        memset(o->pt, 0, sizeof o->pt);
+        memset(o->pt_ctl, 0, sizeof o->pt_ctl);
+        memcpy(o->pp, v->point_params, sizeof o->pp);
+        o->pt[0] = prog ? (size <= 0.0f ? 1.0f : size) : (size < 1.0f ? 1.0f : size);
+        o->pt[2] = 1.0f;
+        if (v->point_params_en)
+            o->pt_ctl[0] = prog ? 1u : v->ff_prog ? 2u : 0u;
     }
 }
 

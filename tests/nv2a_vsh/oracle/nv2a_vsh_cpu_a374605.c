@@ -1,7 +1,8 @@
 /* Frozen oracle for nv2a_vsh_fuzz: src/kernel/nv2a_vsh_cpu.c as of a374605,
  * before the vec4 hot loop and nv2a_vsh_fields.h. Its own field decoder,
  * scalar per component: the fuzz requires the current interpreter to match
- * it bit for bit. Not built into any library. */
+ * it bit for bit. Its arithmetic is the interpreter's own (nv2a_vsh_alu.h)
+ * since the interpreter took the hardware's. Not built into any library. */
 #define nv2a_vsh_run    oracle_vsh_run
 #define nv2a_vsh_disasm oracle_vsh_disasm
 /**
@@ -29,6 +30,7 @@
  *  - Masks are xyzw = bits 3..0.
  */
 #include "nv2a_vsh_cpu.h"
+#include "nv2a_vsh_alu.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -125,16 +127,6 @@ static void read_src(State *st, const uint32_t *w, int which,
         out[i] = s.neg ? -p[s.swz[i]] : p[s.swz[i]];
 }
 
-static void splat(float d[4], float x) { d[0] = d[1] = d[2] = d[3] = x; }
-
-static float rcc(float x)
-{
-    float r = 1.0f / x, m = fabsf(r);
-    if (m < 5.42101e-20f) m = 5.42101e-20f;
-    else if (!(m <= 1.84467e+19f)) m = 1.84467e+19f;   /* also catches inf/NaN */
-    return signbit(x) ? -m : m;
-}
-
 static void write_masked(float *d, const float s[4], uint32_t mask)
 {
     if (mask & 8) d[0] = s[0];
@@ -175,65 +167,15 @@ void nv2a_vsh_run(const uint32_t prog[NV2A_VSH_SLOTS][4], uint32_t start,
         read_src(&st, w, 1, (const float (*)[4])c, v, b);
         read_src(&st, w, 2, (const float (*)[4])c, v, cc);
 
-        switch (mac) {
-        case MAC_NOP: break;
-        case MAC_MOV: memcpy(mr, a, sizeof mr); mac_wr = 1; break;
-        case MAC_MUL: for (i = 0; i < 4; i++) mr[i] = a[i] * b[i]; mac_wr = 1; break;
-        case MAC_ADD: for (i = 0; i < 4; i++) mr[i] = a[i] + cc[i]; mac_wr = 1; break;
-        case MAC_MAD: for (i = 0; i < 4; i++) mr[i] = a[i] * b[i] + cc[i]; mac_wr = 1; break;
-        case MAC_DP3: splat(mr, a[0]*b[0] + a[1]*b[1] + a[2]*b[2]); mac_wr = 1; break;
-        case MAC_DPH: splat(mr, a[0]*b[0] + a[1]*b[1] + a[2]*b[2] + b[3]); mac_wr = 1; break;
-        case MAC_DP4: splat(mr, a[0]*b[0] + a[1]*b[1] + a[2]*b[2] + a[3]*b[3]); mac_wr = 1; break;
-        case MAC_DST: mr[0] = 1.0f; mr[1] = a[1] * b[1]; mr[2] = a[2]; mr[3] = b[3]; mac_wr = 1; break;
-        case MAC_MIN: for (i = 0; i < 4; i++) mr[i] = a[i] < b[i] ? a[i] : b[i]; mac_wr = 1; break;
-        case MAC_MAX: for (i = 0; i < 4; i++) mr[i] = a[i] > b[i] ? a[i] : b[i]; mac_wr = 1; break;
-        case MAC_SLT: for (i = 0; i < 4; i++) mr[i] = a[i] <  b[i] ? 1.0f : 0.0f; mac_wr = 1; break;
-        case MAC_SGE: for (i = 0; i < 4; i++) mr[i] = a[i] >= b[i] ? 1.0f : 0.0f; mac_wr = 1; break;
-        case MAC_ARL: break;                          /* applied after reads */
-        default: break;
-        }
-
-        switch (ilu) {
-        case ILU_NOP: break;
-        case ILU_MOV: memcpy(ir, cc, sizeof ir); ilu_wr = 1; break;
-        case ILU_RCP: splat(ir, 1.0f / cc[0]); ilu_wr = 1; break;
-        case ILU_RCC: splat(ir, rcc(cc[0])); ilu_wr = 1; break;
-        case ILU_RSQ: splat(ir, 1.0f / sqrtf(fabsf(cc[0]))); ilu_wr = 1; break;
-        case ILU_EXP: {
-            float f = floorf(cc[0]);
-            ir[0] = exp2f(f); ir[1] = cc[0] - f; ir[2] = exp2f(cc[0]); ir[3] = 1.0f;
-            ilu_wr = 1;
-            break;
-        }
-        case ILU_LOG: {
-            float t = fabsf(cc[0]);
-            if (t == 0.0f) {
-                ir[0] = -INFINITY; ir[1] = 1.0f; ir[2] = -INFINITY;
-            } else {
-                float e = floorf(log2f(t));
-                ir[0] = e; ir[1] = t / exp2f(e); ir[2] = log2f(t);
-            }
-            ir[3] = 1.0f;
-            ilu_wr = 1;
-            break;
-        }
-        case ILU_LIT: {
-            float p = cc[3];
-            if (p < -127.9961f) p = -127.9961f;
-            if (p >  127.9961f) p =  127.9961f;
-            ir[0] = 1.0f;
-            ir[1] = cc[0] > 0.0f ? cc[0] : 0.0f;
-            ir[2] = cc[0] > 0.0f ? powf(cc[1] > 0.0f ? cc[1] : 0.0f, p) : 0.0f;
-            ir[3] = 1.0f;
-            ilu_wr = 1;
-            break;
-        }
-        default: break;
-        }
+        /* The arithmetic is not frozen: since nv2a-vsh-hw it is the
+         * hardware's, shared with the interpreter (nv2a_vsh_alu.h), so this
+         * oracle keeps checking the decode only. */
+        mac_wr = nv2a_vsh_alu_mac(mac, a, b, cc, mr);
+        ilu_wr = nv2a_vsh_alu_ilu(ilu, cc, ir);
 
         /* Writes, after every read. */
         if (mac == MAC_ARL)
-            st.a0 = (int)floorf(a[0] + 0.001f);
+            st.a0 = nv2a_vsh_arl(a[0]);
         if (mac_wr) {
             if (mac_mask && out_r <= 12)
                 write_masked(out_r == 12 ? st.o[NV2A_VSH_O_POS] : st.r[out_r],

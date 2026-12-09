@@ -4,17 +4,20 @@
  * or INLINE_ARRAY parameters handed to the executor in one call (BO-282,
  * nv2a_pb_exec_run; RECOMP_DEBUG=pb_block=0 turns it off) and a run of
  * immediate-mode vertex methods (BO-282.12, nv2a_pb_exec_imm;
- * RECOMP_DEBUG=pb_imm=0).
+ * RECOMP_DEBUG=pb_imm=0) and a run of SET_TRANSFORM_CONSTANT words
+ * (nv2a_pb_exec_const; RECOMP_DEBUG=pb_const=0).
  *
  * Each stream is walked three times, each time in a fresh process (the
  * walker and the executor keep their state in statics): a word at a time,
- * with the index block path only (int029), and with both. A backend of this
+ * with the index block path only (int029), and with all of them. A backend of this
  * test hashes every draw the executor hands it -- the primitive, the index
  * list, the inline payload, the stream tag -- and the three lists of hashes
  * must be the same, as must the index counters (largest batch, batches cut
  * at NV_MAX_INDICES, indices past 0xFFFF), the walks that stopped, and a
  * hash of the inline attribute values (SET_VERTEX_DATA*'s, which a draw
- * without an array for an attribute reads) at every draw and at the end.
+ * without an array for an attribute reads) and of the transform constants
+ * (c[], the load slot) at every draw and at the end, with the constant
+ * words counted.
  *
  * Streams:
  *   split     a batch of ARRAY_ELEMENT16 words cut into two walks at every
@@ -35,6 +38,11 @@
  *             over two walks at every word, stream marks on a header and
  *             inside a run, subchannel 1, non-incrementing headers, words
  *             outside BEGIN/END, a batch past NV_MAX_INLINE
+ *   const     SET_TRANSFORM_CONSTANT runs: from every component, headers
+ *             that run past 0x0BFC into the light methods, load slots near
+ *             and past the 192 constants, non-incrementing headers,
+ *             subchannel 1, a run split over two walks at every word,
+ *             stream marks on a header and inside a run
  *   recorded  walks recorded in a race (RECOMP_DEBUG=pb_record): the files
  *             named on the command line, else <NV2A_TEST_RECORDINGS>/race.pbrec
  *             and, when it is there, race-crash.pbrec (the release gate: the
@@ -56,6 +64,7 @@
 
 #include "kernel.h"
 #include "nv2a_pb_state.h"
+#include "nv2a_pb_api.h"
 #include "xbox_memory_layout.h"
 #include "recomp_env.h"
 
@@ -73,7 +82,7 @@ recomp_func_t recomp_lookup_manual(unsigned int va) { (void)va; return 0; }
 
 static FILE *s_out;
 static uint64_t s_draws;
-static uint64_t s_inl = 1469598103934665603ull;   /* the inline values at every draw */
+static uint64_t s_inl = 1469598103934665603ull;   /* the inline values and constants at every draw */
 static int s_bench;             /* timing: the draws are not hashed */
 
 static uint64_t fnv(uint64_t h, const void *p, size_t n)
@@ -83,6 +92,16 @@ static uint64_t fnv(uint64_t h, const void *p, size_t n)
     for (i = 0; i < n; i++)
         h = (h ^ b[i]) * 1099511628211ull;
     return h;
+}
+
+/* The vertex state the block paths write: the inline attribute values, the
+ * transform constants and their load slot. */
+static uint64_t vsh_hash(uint64_t h)
+{
+    const struct nv2a_pb_vsh *v = nv2a_pb_vsh_state();
+    h = fnv(h, v->inl, sizeof v->inl);
+    h = fnv(h, v->c, sizeof v->c);
+    return fnv(h, &v->cload, sizeof v->cload);
 }
 
 static void t_on_draw(const struct nv2a_pb_draw *d)
@@ -98,7 +117,7 @@ static void t_on_draw(const struct nv2a_pb_draw *d)
     if (d->inline_data)
         h = fnv(h, d->inline_buf, d->inline_bytes);
     fwrite(&h, 8, 1, s_out);
-    s_inl = fnv(s_inl, nv2a_pb_vsh_state()->inl, sizeof nv2a_pb_vsh_state()->inl);
+    s_inl = vsh_hash(s_inl);
 }
 
 static const struct nv2a_pb_backend s_tb = { .on_draw = t_on_draw };
@@ -425,6 +444,133 @@ static void stream_imm(void)
     }
 }
 
+/* SET_TRANSFORM_CONSTANT (nv2a_pb_exec_const). */
+#define XCONST 0x0B80u
+#define XCLOAD 0x1EA4u      /* SET_TRANSFORM_CONSTANT_LOAD */
+
+/* A draw, so the constants are hashed here as well as at the end. */
+static void const_draw(uint32_t v)
+{
+    m1(0x17FC, 5);
+    ae16(3, v);
+    m1(0x17FC, 0);
+}
+
+/* count words from method, values from seed. */
+static void const_run(uint32_t method, uint32_t count, uint32_t subch, int noninc, uint32_t seed)
+{
+    uint32_t i;
+    hdr(method, count, subch, noninc);
+    for (i = 0; i < count; i++)
+        put(fbits((float)(seed + i) * 0.5f - 7.0f));
+}
+
+static void stream_const(void)
+{
+    static const uint32_t loads[] = { 0, 5, 96, 185, 188, 190, 191, 192, 200, 0xFFFFFFFEu };
+    uint32_t start, i, k, mid, cut;
+    /* From every component, and lengths that end inside a constant, at the
+     * range's end and past it (into the light methods at 0x0C00), at every
+     * load slot above: near and past the 192 constants, and one that wraps. */
+    start = s_wp = BASE;
+    for (i = 0; i < sizeof loads / sizeof loads[0]; i++)
+        for (k = 0; k < 32; k += 3) {
+            m1(XCLOAD, loads[i]);
+            const_run(XCONST + 4u * k, (k * 7u) % 45u + 1u, 0, 0, i * 100u + k);
+            const_draw(k);
+        }
+    nv2a_pb_scan(start, s_wp);
+    /* Non-incrementing headers: one component again and again (component
+     * 3 moves the slot on at each word), and subchannel 1 (not the 3D
+     * class: nothing is stored). */
+    start = s_wp = BASE;
+    for (k = 0; k < 4; k++) {
+        m1(XCLOAD, 10u + k);
+        const_run(XCONST + 4u * k + 16u * k, 9, 0, 1, 50u * k);
+        const_draw(k);
+        const_run(XCONST, 8, 1, 0, 70u * k);
+        const_draw(k);
+    }
+    m1(XCLOAD, 189);
+    const_run(XCONST + 12u, 7, 0, 1, 3);
+    const_draw(1);
+    nv2a_pb_scan(start, s_wp);
+    /* Eight constants in one header, the run split over two walks at every
+     * word (the run's words carried over a walk's end). */
+    for (k = 0; k < 1 + 34; k++) {
+        start = s_wp = BASE;
+        m1(XCLOAD, 40);
+        const_run(XCONST, 32, 0, 0, 900u + k);
+        const_draw(k);
+        cut = start + 8u + 4u * k;
+        walk_cut(start, s_wp, k ? &cut : NULL, k ? 1 : 0);
+    }
+    /* Stream marks: one on a constant header, one on a word inside a run. */
+    start = s_wp = BASE;
+    m1(XCLOAD, 60);
+    const_run(XCONST, 32, 0, 0, 300);
+    mid = s_wp;
+    const_run(XCONST, 32, 0, 0, 400);
+    const_draw(5);
+    const_run(XCONST + 8u, 30, 0, 0, 500);
+    const_draw(6);
+    nv2a_pb_stream_mark(mid, 7);                    /* the second header */
+    nv2a_pb_stream_mark(mid + 4u + 4u * 13u, 8);    /* its 14th parameter */
+    nv2a_pb_scan(start, s_wp);
+    nv2a_pb_stream_tag_set(0);
+}
+
+/* The API fast path (nv2a_pb_api.h): SetVertexShaderConstant as the
+ * methods XDK 4361 writes (CONSTANT_LOAD, then runs of 32 constant words,
+ * a header each) or as one record and its marker word. Both must draw the
+ * same, in every mode, with the walk cut right at a marker, and a stray
+ * marker (no record for it) is nothing. */
+static void api_vsconst(int records, uint32_t slot, uint32_t n, uint32_t seed)
+{
+    uint32_t w[768], i, left, at;
+    for (i = 0; i < n; i++)
+        w[i] = fbits((float)(seed + i) * 0.25f - 3.0f);
+    if (records) {
+        uint32_t saved = n ? 1u + (n + 31u) / 32u + n : 2u;
+        nv2a_api_queue_vsconst(s_wp, slot, w, n, saved);
+        put(NV2A_API_MARK);
+        return;
+    }
+    m1(XCLOAD, slot);
+    if (!n)
+        hdr(XCONST, 0, 0, 0);
+    for (at = 0, left = n; left; ) {
+        uint32_t run = left < 32u ? left : 32u;
+        hdr(XCONST, run, 0, 0);
+        for (i = 0; i < run; i++)
+            put(w[at + i]);
+        at += run;
+        left -= run;
+    }
+}
+
+static void stream_api(int records)
+{
+    static const uint32_t counts[] = { 1, 8, 9, 0, 48, 3, 2 };
+    uint32_t start, cut[2], k;
+    nv2a_api_fast_set(records ? "vsconst" : "none");
+    start = s_wp = BASE;
+    cut[0] = cut[1] = 0;
+    for (k = 0; k < sizeof counts / sizeof counts[0]; k++) {
+        api_vsconst(records, 96u + 5u * k - 20u, counts[k] * 4u, 100u * k);
+        const_draw(k);
+        if (k == 2)
+            put(NV2A_API_MARK);                     /* stray: no record */
+        if (k == 3)
+            cut[0] = s_wp;                          /* the next marker ends a walk */
+    }
+    api_vsconst(records, 120, 16, 7);               /* two in a row */
+    api_vsconst(records, 140, 4, 9);
+    cut[1] = s_wp - 4u;
+    const_draw(9);
+    walk_cut(start, s_wp, cut, 2);
+}
+
 /* ---- recorded walks -------------------------------------------------- */
 
 static uint8_t *slurp(const char *path, size_t *len)
@@ -505,7 +651,7 @@ static void build_xbe(uint8_t *xbe, size_t n)
 /* The stream `what` a word at a time (mode 0), with the index block path
  * (1, int029) or with both block paths (2); the draws' hashes, then a
  * trailer of counters, to `out`. Runs in a child. */
-static const char *const s_mode[3] = { "word at a time", "index block path", "both block paths" };
+static const char *const s_mode[3] = { "word at a time", "index block path", "all block paths" };
 
 static int pass(const char *what, int mode, const char *out, int reps)
 {
@@ -521,6 +667,7 @@ static int pass(const char *what, int mode, const char *out, int reps)
     recomp_env_set(RENV_PB_EXEC, "1");
     recomp_env_set(RENV_PB_BLOCK, mode ? "1" : "0");
     recomp_env_set(RENV_PB_IMM, mode == 2 ? "1" : "0");
+    recomp_env_set(RENV_PB_CONST, mode == 2 ? "1" : "0");
     nv2a_pb_set_backend(&s_tb);
     s_out = fopen(out, "wb");
     if (!s_out)
@@ -540,6 +687,12 @@ static int pass(const char *what, int mode, const char *out, int reps)
         stream_limit();
     else if (!strcmp(what, "imm"))
         stream_imm();
+    else if (!strcmp(what, "const"))
+        stream_const();
+    else if (!strcmp(what, "api_methods"))
+        stream_api(0);
+    else if (!strcmp(what, "api_records"))
+        stream_api(1);
     else
         for (rep = 0; rep < (reps > 0 ? reps : 1); rep++)
             if (replay_file(what, &t) < 0)
@@ -547,7 +700,8 @@ static int pass(const char *what, int mode, const char *out, int reps)
     nv2a_pb_exec_idx_stats(&tr[0], &tr[1], &tr[2]);
     tr[3] = nv2a_pb_scan_stops();
     tr[4] = (uint32_t)s_draws;
-    s_inl = fnv(s_inl, nv2a_pb_vsh_state()->inl, sizeof nv2a_pb_vsh_state()->inl);
+    s_inl = vsh_hash(s_inl);
+    s_inl = fnv(s_inl, &nv2a_pb_vsh_state()->const_dwords, 4);
     tr[5] = (uint32_t)s_inl;
     tr[6] = (uint32_t)(s_inl >> 32);
     tr[7] = 0xFFFFFFFFu;
@@ -603,7 +757,7 @@ static int compare(const char *self, const char *what)
         uint64_t dig = fnv(1469598103934665603ull, b[2], l[2] - 32);
         memcpy(tr, b[2] + l[2] - 32, 32);
         printf("%s %s: %u draws, largest batch %u, cut %u, past 0xFFFF %u, walks stopped %u,"
-               " draws fnv1a %016llx, inline values %08x%08x\n", same ? "ok  " : "FAIL", what,
+               " draws fnv1a %016llx, vertex state %08x%08x\n", same ? "ok  " : "FAIL", what,
                tr[4], tr[0], tr[1], tr[2], tr[3], (unsigned long long)dig, tr[6], tr[5]);
     }
     if (!same)
@@ -619,9 +773,36 @@ static int compare(const char *self, const char *what)
     return same;
 }
 
+/* Two streams that must draw the same, in every mode (the API fast path's
+ * records against the methods they stand for). */
+static int compare_pair(const char *self, const char *a, const char *b)
+{
+    char f[2][64];
+    uint8_t *buf[2];
+    size_t l[2];
+    int m, k, same = 1;
+    for (m = 0; m < 3; m++) {
+        for (k = 0; k < 2; k++) {
+            snprintf(f[k], sizeof f[k], "/tmp/nv2a_pb_walk.%d.p%d", (int)getpid(), k);
+            if (run_pass(self, k ? b : a, m, f[k], 0))
+                same = 0;
+            l[k] = 0;
+            buf[k] = slurp(f[k], &l[k]);
+            unlink(f[k]);
+        }
+        if (!buf[0] || !buf[1] || l[0] != l[1] || memcmp(buf[0], buf[1], l[0]))
+            same = 0;
+        free(buf[0]);
+        free(buf[1]);
+    }
+    printf("%s %s = %s in all three modes\n", same ? "ok  " : "FAIL", b, a);
+    return same;
+}
+
 int main(int argc, char **argv)
 {
-    static const char *synth[] = { "split", "overflow", "inline", "other", "limit", "imm" };
+    static const char *synth[] = { "split", "overflow", "inline", "other", "limit", "imm", "const",
+                                   "api_records" };
     int i, fails = 0;
 
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -637,6 +818,7 @@ int main(int argc, char **argv)
     }
     for (i = 0; i < (int)(sizeof synth / sizeof synth[0]); i++)
         fails += !compare(argv[0], synth[i]);
+    fails += !compare_pair(argv[0], "api_methods", "api_records");
     if (argc > 1)
         for (i = 1; i < argc; i++)
             fails += !compare(argv[0], argv[i]);

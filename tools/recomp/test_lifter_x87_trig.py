@@ -58,11 +58,10 @@ class TrigEmitTest(unittest.TestCase):
                       out)
 
     def test_fprem_and_fprem1_clear_c2(self):
-        for mnemonic, fn in (("fprem", "fmod"), ("fprem1", "remainder")):
+        for mnemonic, ieee in (("fprem", 0), ("fprem1", 1)):
             with self.subTest(mnemonic=mnemonic):
                 out = _lift(mnemonic)
-                self.assertIn(f"fp_top() = {fn}(fp_top(), fp_st1());", out)
-                self.assertIn("g_fp_cc &= (uint16_t)~0x0400u;", out)
+                self.assertIn(f"recomp_x87_fprem(&fp_top(), fp_st1(), {ieee}, &g_fp_cc);", out)
 
 
 class SahfTest(unittest.TestCase):

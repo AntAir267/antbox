@@ -631,7 +631,7 @@ def test_jump_table_case_can_recover_register_continuation():
             + b"\xbb" + continuation.to_bytes(4, "little")
             + bytes.fromhex("ffe3c3"))
     subject = translator(body, [])
-    subject.lifter._analyze_switch_table = lambda operands: (
+    subject.lifter._analyze_switch_table = lambda operands, insn_address=None: (
         [case] if operands and operands[0].type == "mem" else [])
 
     _, blocks = subject.decode_function(BASE, BASE + len(body))

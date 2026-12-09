@@ -185,7 +185,12 @@ static void print_guest_context(void *rip)
              * recomp_types.h, and recomp_manual.c spells it the same way. */
             extern volatile uint32_t g_icall_trace[16];
             extern volatile uint32_t g_icall_trace_idx;
+            /* The ring is per thread: this copies the faulting thread's
+             * into the two above (xbox_VehMmioFault has already, for a
+             * fault no device took; saying it again costs nothing). */
+            extern void recomp_icall_trace_publish(void);
 
+            recomp_icall_trace_publish();
             fprintf(stderr, "  recent ICALL targets:");
             for (k = 0; k < 16; k++)
                 fprintf(stderr, " %08X",

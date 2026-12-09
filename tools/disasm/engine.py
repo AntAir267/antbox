@@ -12,6 +12,7 @@ from typing import Dict, List, Optional, Set, Tuple
 
 from capstone import Cs, CS_ARCH_X86, CS_MODE_32, CsInsn
 from capstone import CS_OP_IMM, CS_OP_MEM, CS_OP_REG
+from capstone import x86_const
 
 from . import config
 from .loader import BinaryImage, SectionInfo
@@ -192,6 +193,16 @@ class DisasmEngine:
 
         return insn
 
+    def _decode_data(self, section: SectionInfo):
+        """(bytes to decode, length of the section's raw data).
+
+        The bytes carry a little of the zero fill so an instruction that ends
+        in it decodes whole (loader.get_decode_data); nothing may start at or
+        past the raw length.
+        """
+        return (self.image.get_decode_data(section),
+                len(self.image.get_section_data(section)))
+
     def linear_sweep(self, section: SectionInfo,
                      progress_callback=None) -> int:
         """
@@ -202,12 +213,14 @@ class DisasmEngine:
 
         Returns number of instructions decoded.
         """
-        data = self.image.get_section_data(section)
+        # Decoded with a little of the zero fill, so an instruction that ends
+        # in it is whole; nothing starts in the fill (loader.get_decode_data).
+        data, code_len = self._decode_data(section)
         if not data:
             return 0
 
         va_start = section.virtual_addr
-        total = len(data)
+        total = code_len
         count = 0
         offset = 0
 
@@ -218,6 +231,8 @@ class DisasmEngine:
             last_end_offset = offset
 
             for cs_insn in self._cs.disasm(chunk, chunk_va):
+                if cs_insn.address >= va_start + total:
+                    break
                 insn = self._classify_instruction(cs_insn)
                 self.instructions[insn.address] = insn
                 count += 1
@@ -458,18 +473,20 @@ class DisasmEngine:
         section = self.image.get_section_at_va(addr)
         if section is None or not section.executable:
             return 0
-        data = self.image.get_section_data(section)
+        data, code_len = self._decode_data(section)
         if not data:
             return 0
 
         offset = addr - section.virtual_addr
-        if offset < 0 or offset >= len(data):
+        if offset < 0 or offset >= code_len:
             return 0
 
         added = 0
         for cs_insn in self._cs.disasm(data[offset:], addr):
             if cs_insn.address != addr and cs_insn.address in self.instructions:
                 break  # resynced with the existing stream
+            if cs_insn.address >= section.virtual_addr + code_len:
+                break  # the zero fill is not code
             if cs_insn.address not in self.instructions:
                 self.instructions[cs_insn.address] = \
                     self._classify_instruction(cs_insn)
@@ -524,6 +541,65 @@ class DisasmEngine:
                     return None             # indirect: nothing to name
                 return ops[0].imm & 0xFFFFFFFF
         return None
+
+    # Arithmetic flags a function can never be handed by its caller. DF is
+    # not here: the ABI fixes it clear, and string ops read it.
+    _ENTRY_FLAGS = ("AF", "CF", "OF", "PF", "SF", "ZF")
+
+    def reads_flags_on_entry(self, addr: int, max_insns: int = 64) -> bool:
+        """Does code entered at addr read an arithmetic flag before setting it?
+
+        No caller hands a function its flags, so such an address is the rest
+        of another body -- the jcc after its cmp, an adc after its add --
+        never an entry. Walks straight-line code to the first call, jmp or
+        ret (a jcc reads flags, so the walk never passes one). A writer
+        defines only the flags it writes: inc and dec leave CF.
+
+        pushfd/pushf read every flag but are how a function saves them, so
+        they do not count.
+
+        Adapted from spriteice/xboxrecomp 3d838fd (MIT, Copyright (c) 2026
+        sp00nz), engine.reads_flags_on_entry.
+        """
+        section = self.image.get_section_at_va(addr)
+        if section is None:
+            return False
+        data, code_len = self._decode_data(section)
+        offset = addr - section.virtual_addr
+        if not data or offset < 0 or offset >= code_len:
+            return False
+        flag = lambda kind, name: getattr(  # noqa: E731
+            x86_const, f"X86_EFLAGS_{kind}_{name}")
+        eflags = x86_const.X86_REG_EFLAGS
+        pending = set(self._ENTRY_FLAGS)
+        count = 0
+        for insn in self._cs.disasm(data[offset:offset + max_insns * 15],
+                                    addr):
+            count += 1
+            if count > max_insns:
+                break
+            mnemonic = insn.mnemonic.lower()
+            if mnemonic in ("pushfd", "pushf"):
+                break
+            regs_read, regs_write = insn.regs_access()
+            if (eflags in regs_read
+                    and (not insn.eflags or any(
+                        insn.eflags & flag("TEST", f) for f in pending))):
+                return True
+            if eflags in regs_write and mnemonic.startswith("f"):
+                # fcomi and friends set ZF, PF and CF and clear the rest, but
+                # capstone reports an x87 instruction's FPU flags in the same
+                # field, which would read as the wrong EFLAGS bits.
+                pending = set()
+            elif eflags in regs_write:
+                pending = {f for f in pending if insn.eflags and not any(
+                    insn.eflags & flag(kind, f)
+                    for kind in ("MODIFY", "SET", "RESET", "UNDEFINED"))}
+            if (not pending or mnemonic in config.RET_MNEMONICS
+                    or mnemonic in config.JMP_MNEMONICS
+                    or mnemonic in ("call", "int3")):
+                break
+        return False
 
     def probes_as_returning_body(self, addr: int,
                                  max_insns: int = 64) -> bool:
@@ -715,11 +791,11 @@ class DisasmEngine:
         section = self.image.get_section_at_va(addr)
         if section is None or not section.executable:
             return False
-        data = self.image.get_section_data(section)
+        data, code_len = self._decode_data(section)
         if not data:
             return False
         offset = addr - section.virtual_addr
-        if offset < 0 or offset >= len(data):
+        if offset < 0 or offset >= code_len:
             return False
 
         insns = list(self._cs.disasm(data[offset:offset + 16], addr, count=2))
@@ -794,11 +870,11 @@ class DisasmEngine:
         section = self.image.get_section_at_va(addr)
         if section is None or not section.executable:
             return False
-        data = self.image.get_section_data(section)
+        data, code_len = self._decode_data(section)
         if not data:
             return False
         offset = addr - section.virtual_addr
-        if offset < 0 or offset >= len(data):
+        if offset < 0 or offset >= code_len:
             return False
 
         insns = list(self._cs.disasm(data[offset:offset + 12], addr, count=2))
@@ -842,7 +918,7 @@ class DisasmEngine:
         section = self.image.get_section_at_va(addr)
         if section is None or not section.executable:
             return False
-        data = self.image.get_section_data(section)
+        data, code_len = self._decode_data(section)
         if not data:
             return False
 
@@ -854,7 +930,7 @@ class DisasmEngine:
                 addr = insn.end_address
             else:
                 offset = addr - section.virtual_addr
-                if offset < 0 or offset >= len(data):
+                if offset < 0 or offset >= code_len:
                     return False
                 decoded = next(self._cs.disasm(data[offset:], addr, count=1),
                                None)

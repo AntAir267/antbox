@@ -28,6 +28,23 @@ static void input_src(const NV2ACombinerInput *in, int alpha_portion,
         snprintf(out, n, "x%d.%s", reg, in->alpha_rep ? "aaa" : "rgb");
 }
 
+/* NV2A_TEXMODE_CUBE_2D (d3d8_combiners_parse.h): a direction's coordinates
+ * on its major axis's face, in [-1, 1], with the faces turned as xemu turns
+ * them (glsl/psh.c remapCubeTo2D: the cube face's s, and its t negated);
+ * with no strictly largest axis, the z face, as there. A zero direction
+ * reads (0, 0), the texel (0, 0) the hardware shows for one [measured:
+ * nxdk_pgraph_tests_golden_results Texture_2D_as_cubemap/
+ * CubemapZeroVector_Bad2D, all three squares texel (0, 0)'s magenta]; xemu
+ * divides by 0 there. */
+static const char s_cube_2d[] =
+    "vec2 rc_cube_2d(vec3 d) {\n"
+    "    vec3 a = abs(d), f;\n"
+    "    if (a.x > a.y && a.x > a.z) f = vec3(d.x > 0.0 ? -d.z : d.z, d.y, a.x);\n"
+    "    else if (a.y > a.x && a.y > a.z) f = vec3(d.x, d.y > 0.0 ? -d.z : d.z, a.y);\n"
+    "    else f = vec3(d.z > 0.0 ? d.x : -d.x, d.y, a.z);\n"
+    "    return f.z > 0.0 ? f.xy / f.z : vec2(0.0);\n"
+    "}\n";
+
 static const char s_rc_helpers[] =
     "float rc_map(float x, int m) {\n"
     "    if (m == 0) return max(x, 0.0);\n"
@@ -99,7 +116,8 @@ static const char s_rc_helpers_hdr[] =
     "    uvec4 atest; uvec4 alpha_only; vec4 tex_scale[4]; uvec4 tex_mode;\n" \
     "    vec4 tex_bias;\n" \
     "    vec4 bump_mat[4]; vec4 bump_lum[4];\n" \
-    "    vec4 hdr;\n" \
+    "    vec4 hdr; uvec4 sprite;\n" \
+    "    vec4 win[8]; uvec4 win_ctl;\n" \
     "} pc;\n"
 
 static int generate(const NV2ACombinerState *state, char *buf, int bufsize, int hdr);
@@ -129,6 +147,19 @@ static int generate(const NV2ACombinerState *state, char *buf, int bufsize, int 
     EMIT("%s", D3D8_GLSL_SATURATE);
     EMIT("%s", hdr ? D3D8_GLSL_PSCONSTS_HDR : D3D8_GLSL_PSCONSTS);
     EMIT("%s", D3D8_GLSL_FS_IN);
+    /* A point sprite (SET_POINT_SMOOTH_ENABLE on a point list, pc.sprite.x):
+     * stage 3 reads the point coordinate [verified: xemu glsl/psh.c, pT3 =
+     * vec4(gl_PointCoord, 1.0, 1.0)]. A uniform branch, so one shader
+     * serves both. Vulkan's gl_PointCoord has t 0 at framebuffer row 0, the
+     * guest surface's top, as in xemu's Vulkan renderer. xemu #3092 (open,
+     * no fix) reports xemu's sprites mirrored against the hardware on both
+     * its renderers, though its GL one gets the opposite t (lower-left
+     * framebuffer origin, origin UPPER_LEFT): which way the hardware runs is
+     * not settled, so this is left as xemu has it. */
+    EMIT("vec4 i_t3_sprite() {\n"
+         "    return pc.sprite.x != 0u ? vec4(gl_PointCoord, 1.0, 1.0) : i_t3;\n"
+         "}\n"
+         "#define i_t3 i_t3_sprite()\n");
     EMIT("layout(location = 0) out vec4 o_color;\n");
     for (i = 0; i < NV2A_MAX_TEXTURES; i++) {
         int m = (int)state->tex_mode[i];
@@ -141,6 +172,11 @@ static int generate(const NV2ACombinerState *state, char *buf, int bufsize, int 
     }
     EMIT("%s", hdr ? s_rc_helpers_hdr : s_rc_helpers);
     for (i = 0; i < NV2A_MAX_TEXTURES; i++)
+        if (state->tex_mode[i] == NV2A_TEXMODE_CUBE_2D) {
+            EMIT("%s", s_cube_2d);
+            break;
+        }
+    for (i = 0; i < NV2A_MAX_TEXTURES; i++)
         if (state->tex_mode[i] == NV2A_TEXMODE_DOTPRODUCT || state->tex_mode[i] == NV2A_TEXMODE_DOT_ST)
             break;
     if (i < NV2A_MAX_TEXTURES)
@@ -152,10 +188,16 @@ static int generate(const NV2ACombinerState *state, char *buf, int bufsize, int 
              "    if (m == 1u) return vec3(dm_s1(c.r), dm_s1(c.g), dm_s1(c.b));\n"
              "    if (m == 2u) return vec3(dm_s2(c.r), dm_s2(c.g), dm_s2(c.b));\n"
              "    if (m == 3u) return vec3(dm_s3(c.r), dm_s3(c.g), dm_s3(c.b));\n"
+             /* HILO_1 (xemu psh.c dotmap_hilo_1): two 16-bit values, a:r and
+              * g:b, as 0..1, and 1. The HILO hemisphere forms (5-7) are rgb
+              * in xemu too (marked FIXME there). */
+             "    if (m == 4u) return vec3(float((uint(c.a * 255.0) << 8) | uint(c.r * 255.0)) / 65535.0,\n"
+             "                             float((uint(c.g * 255.0) << 8) | uint(c.b * 255.0)) / 65535.0, 1.0);\n"
              "    return c.rgb;\n"
              "}\n");
 
     EMIT("void main() {\n");
+    EMIT("%s", D3D8_GLSL_WINCLIP);           /* the window clip, before anything */
     if (state->wbuffer)
         EMIT("    gl_FragDepth = clamp(i_wz, 0.0, 1.0);\n");
     if (hdr)
@@ -197,7 +239,7 @@ static int generate(const NV2ACombinerState *state, char *buf, int bufsize, int 
              * DOT_ST after it, which samples at (that dot, its own). */
             int in = i == 1 ? 0 : state->input_tex[i] < i ? state->input_tex[i] : i - 1;
             EMIT("    float dot%d = dot(i_t%d.xyz, dotmap(x%d, %uu));\n", i, i, 8 + in,
-                 (unsigned)(state->dot_map[i] & 3u));
+                 (unsigned)(state->dot_map[i] & 7u));   /* all eight; & 3 sent HILO to the signed forms */
             if (m == NV2A_TEXMODE_DOTPRODUCT)
                 EMIT("    x%d = vec4(0.0);\n", 8 + i);
             else if (i > 0 && state->tex_mode[i - 1] == NV2A_TEXMODE_DOTPRODUCT)
@@ -266,7 +308,16 @@ static int generate(const NV2ACombinerState *state, char *buf, int bufsize, int 
                 EMIT("        x%d = vec4(lit);\n", 8 + i);
                 EMIT("    }\n");
             }
-        } else if (m == NV2A_TEXMODE_3D || m == NV2A_TEXMODE_CUBEMAP) {
+        } else if (m == NV2A_TEXMODE_3D) {
+            /* PROJECT3D: (s, t, r) / q into the volume [verified: xemu
+             * glsl/psh.c, textureProj(texSamp, pT.xyzw)]; q 0 or 1 left as
+             * the 2D stages leave it. */
+            EMIT("    {\n");
+            EMIT("        vec3 uvw = i_t%d.xyz;\n", i);
+            EMIT("        if (i_t%d.w != 0.0 && i_t%d.w != 1.0) uvw /= i_t%d.w;\n", i, i, i);
+            EMIT("        x%d = texture(tex%d, uvw, pc.tex_bias[%d]);\n", 8 + i, i, i);
+            EMIT("    }\n");
+        } else if (m == NV2A_TEXMODE_CUBEMAP) {
             EMIT("    x%d = texture(tex%d, i_t%d.xyz, pc.tex_bias[%d]);\n", 8 + i, i, i, i);
         } else if ((m == NV2A_TEXMODE_BUMPENVMAP || m == NV2A_TEXMODE_BUMPENVMAP_LUM)
                    && i > 0) {
@@ -303,6 +354,8 @@ static int generate(const NV2ACombinerState *state, char *buf, int bufsize, int 
                 /* As the MSL: only true 2D stages divide by q. */
                 EMIT("        if (pc.tex_mode[%d] == 1u && i_t%d.w != 0.0 && i_t%d.w != 1.0)"
                      " uv /= i_t%d.w;\n", i, i, i, i);
+            else if (m == NV2A_TEXMODE_CUBE_2D)
+                EMIT("        uv = rc_cube_2d(i_t%d.xyz);\n", i);
             EMIT("        x%d = texture(tex%d, uv * pc.tex_scale[%d].xy, pc.tex_bias[%d]);\n",
                  8 + i, i, i, i);
             if (hdr && i == 0 && m == NV2A_TEXMODE_2D)

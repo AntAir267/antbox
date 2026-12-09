@@ -117,6 +117,63 @@ int main(int argc, char **argv)
         return failures ? 1 : 0;
     }
 
+#if !defined(_WIN32)
+    /* Another program, and entries on top of the environment as given
+     * (recomp_restart_set_program / recomp_restart_setenv): what the exec
+     * would start. RESTART_TEST_GIVEN comes from CMakeLists.txt. */
+    if (argc >= 3 && !strcmp(argv[1], "program")) {
+        const char *exe;
+        char **av, **ev;
+        int i, added = 0, replaced = 0, old = 0, gone = 0;
+        recomp_restart_set_program(argv[2]);
+        recomp_restart_setenv("RESTART_TEST_ADDED=1");
+        recomp_restart_setenv("RESTART_TEST_GIVEN=replaced");
+        recomp_restart_setenv("RESTART_TEST_GIVEN=replaced again");  /* the last one wins */
+        recomp_restart_setenv("HOME=");                              /* taken out */
+        recomp_restart_target(&exe, &av, &ev);
+        CHECK("the other program is started", exe && !strcmp(exe, argv[2]));
+        CHECK("named as itself", av && !strcmp(av[0], argv[2]));
+        CHECK("this run's arguments", av[1] && !strcmp(av[1], "program") && av[3] && !strcmp(av[3], "x y"));
+        for (i = 0; ev && ev[i]; i++) {
+            added    |= !strcmp(ev[i], "RESTART_TEST_ADDED=1");
+            replaced |= !strcmp(ev[i], "RESTART_TEST_GIVEN=replaced again");
+            old      |= !strcmp(ev[i], "RESTART_TEST_GIVEN=given");
+            gone     |= !strncmp(ev[i], "HOME=", 5);
+        }
+        CHECK("an added variable", added);
+        CHECK("a given one replaced", replaced && !old);
+        CHECK("an emptied one taken out", !gone);
+        recomp_restart_set_program(NULL);
+        recomp_restart_target(&exe, &av, &ev);
+        CHECK("back to this program", exe && strcmp(exe, argv[2]) != 0);
+        printf(failures ? "%d FAILED\n" : "ok (program)\n", failures);
+        return failures ? 1 : 0;
+    }
+
+    /* The same, done: the first life restarts into the program named (this
+     * test, by its full path) with a variable added; the second sees it. */
+    if (argc == 4 && !strcmp(argv[1], "program-real")) {
+        const char *seen = getenv("RESTART_TEST_ADDED");
+        FILE *f = fopen(argv[2], "r");
+        if (!f) {
+            f = fopen(argv[2], "w");
+            if (!f)
+                return 2;
+            fclose(f);
+            recomp_restart_set_program(argv[3]);
+            recomp_restart_setenv("RESTART_TEST_ADDED=from the first life");
+            recomp_restart_request("the program test's first life");
+            return 0;
+        }
+        fclose(f);
+        remove(argv[2]);
+        CHECK("second life: the added variable", seen && !strcmp(seen, "from the first life"));
+        CHECK("second life: started as the program named", !strcmp(argv[0], argv[3]));
+        printf(failures ? "%d FAILED\n" : "ok (program, restarted once)\n", failures);
+        return failures ? 1 : 0;
+    }
+#endif
+
     if (argc == 3 && !strcmp(argv[1], "probe"))
         /* Another copy: 0 when it finds the lock held, as it should. */
         return recomp_instance_lock(argv[2], 0) == 0 ? 0 : 1;
@@ -142,6 +199,10 @@ int main(int argc, char **argv)
             remove("restart_order.txt");
             set_env("RESTART_TEST_GIVEN", "changed by the first life");
             set_env("RESTART_TEST_LATER", "1");
+            /* The window's display goes to the next run (the video layer
+             * says it as the window closes). */
+            CHECK("no display before a restart", recomp_restart_display() == -1);
+            recomp_restart_set_display(1);
             recomp_restart_request("the test's first life");
             return 0;                   /* the ordinary exit: the restart follows */
         } else {
@@ -156,6 +217,8 @@ int main(int argc, char **argv)
             CHECK("the argument came along", !strcmp(argv[3], "an argument"));
             CHECK("the environment as it was given", given && !strcmp(given, "given"));
             CHECK("not what the first life added", getenv("RESTART_TEST_LATER") == NULL);
+            CHECK("the last window's display", recomp_restart_display() == 1);
+            CHECK("and its variable taken out", getenv("RECOMP_RESTART_DISPLAY") == NULL);
 #if !defined(_WIN32)
             CHECK("the same process", first == (long)getpid());
 #else

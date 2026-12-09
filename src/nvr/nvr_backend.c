@@ -53,6 +53,7 @@
 #include "nv2a_pcache.h"
 #include "nvr/nvr_backend.h"
 #include "platform/recomp_env.h"
+#include "platform/timeline_trace.h"   /* RECOMP_TRACE=timeline */
 
 extern int   xbox_FramebufferWindowRunning(void);
 extern int   xbox_FramebufferWindowVulkan(void);
@@ -219,6 +220,10 @@ static int init(void)
 static VkQueryPool s_tq;
 static int         s_tq_on = -1;
 static uint32_t    s_tq_flip, s_tq_begun, s_tq_wrote[NVR_GPU_T];
+/* A slot whose start was written but whose end never was (a flip with no
+ * last submit): reset before it is written again, or the next start hits an
+ * unreset query (VUID-vkCmdWriteTimestamp-None-00830, DS2 on an RTX 4070). */
+static uint8_t     s_tq_started[NVR_GPU_T];
 
 void xbox_FrametimeGpu(double gpu_ms, double tu_ms, double tu_pred);
 
@@ -239,9 +244,10 @@ static void gpu_time_begin(VkCommandBuffer cb)
     if (!s_tq_on || s_tq_begun == s_tq_flip + 1u)
         return;
     s_tq_begun = s_tq_flip + 1u;
-    if (s_tq_wrote[s_tq_flip % NVR_GPU_T])
+    if (s_tq_wrote[s_tq_flip % NVR_GPU_T] || s_tq_started[s_tq_flip % NVR_GPU_T])
         return;                                     /* not read back yet: skipped */
     vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s_tq, q);
+    s_tq_started[s_tq_flip % NVR_GPU_T] = 1;
 }
 
 /* Before the flip's last submit (outside a pass): its end. */
@@ -274,6 +280,12 @@ static void gpu_time_flip(void)
         xbox_FrametimeGpu(ms, 0.0, 0.0);
         vkResetQueryPool(s_dev, s_tq, old * 2u, 2);
         s_tq_wrote[old] = 0;
+        s_tq_started[old] = 0;
+    } else if (s_tq_started[old] && !s_tq_wrote[old]) {
+        /* Started, never ended: NVR_GPU_T flips on, with two frames in
+         * flight, its command buffer has finished [inference]. */
+        vkResetQueryPool(s_dev, s_tq, old * 2u, 2);
+        s_tq_started[old] = 0;
     }
 }
 
@@ -346,11 +358,14 @@ static int frame_submit(int wait, const char *what)
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &fr->cb;
+    uint64_t tl0 = xbox_TlNow();        /* RECOMP_TRACE=timeline */
     nvk_queue_lock();
     r = vkQueueSubmit(C->queue, 1, &si, fr->fence);
     if (r == VK_SUCCESS)
         nvk_submit_note(what);
     nvk_queue_unlock();
+    if (tl0)                            /* the queue lock's wait included */
+        xbox_TlSpan("vk submit", tl0, xbox_HostNowNs(), (uint32_t)s_next_serial);
     s_rec = 0;
     s_report_defer = 0;
     fr->serial = s_next_serial++;
@@ -416,9 +431,11 @@ static uint32_t bpp_of(uint32_t cfmt)
     }
 }
 
-/* Guest bytes (w x h, pitch, bpp) into BGRA8 at n x, rows of w*n*4. */
+/* Guest bytes (w x h, pitch, bpp, colour code cfmt) into BGRA8 at n x, rows
+ * of w*n*4; 16-bit as the surface keeps them (nv2a_px16_unpack: G8B8 and
+ * X1R5G5B5 used to read as R5G6B5). */
 static void guest_to_bgra(const uint8_t *src, uint32_t pitch, uint32_t w, uint32_t h,
-                          uint32_t bpp, unsigned n, uint8_t *dst)
+                          uint32_t bpp, uint32_t cfmt, unsigned n, uint8_t *dst)
 {
     uint32_t x, y;
     if (bpp == 4 && n == 1) {
@@ -434,11 +451,8 @@ static void guest_to_bgra(const uint8_t *src, uint32_t pitch, uint32_t w, uint32
         const uint16_t *s = (const uint16_t *)(src + (size_t)(y / n) * pitch);
         uint8_t *d = dst + (size_t)y * w * n * 4u;
         for (x = 0; x < w * n; x++) {
-            uint16_t c = s[x / n];
-            d[x * 4 + 0] = (uint8_t)(((c & 0x1F) * 527u + 23u) >> 6);
-            d[x * 4 + 1] = (uint8_t)((((c >> 5) & 0x3F) * 259u + 33u) >> 6);
-            d[x * 4 + 2] = (uint8_t)((((c >> 11) & 0x1F) * 527u + 23u) >> 6);
-            d[x * 4 + 3] = 0xFF;
+            uint32_t c = nv2a_px16_unpack(cfmt, s[x / n]);
+            memcpy(d + x * 4, &c, 4);       /* BGRA8 is A8R8G8B8 in memory */
         }
     }
 }
@@ -465,10 +479,10 @@ static void target_seed(NvrTarget *t)
         if (!lin)
             return;
         xbox_unswizzle_rect(lin, mem + t->addr, t->w, t->h, t->bpp);
-        guest_to_bgra(lin, t->w * t->bpp, t->w, t->h, t->bpp, t->scale, p);
+        guest_to_bgra(lin, t->w * t->bpp, t->w, t->h, t->bpp, t->cfmt, t->scale, p);
         free(lin);
     } else {
-        guest_to_bgra(mem + t->addr, t->pitch, t->w, t->h, t->bpp, t->scale, p);
+        guest_to_bgra(mem + t->addr, t->pitch, t->w, t->h, t->bpp, t->cfmt, t->scale, p);
     }
     nvk_image_to(cb, &t->im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     memset(&r, 0, sizeof r);
@@ -814,10 +828,13 @@ static NvrTarget *surface(void)
     if (pitch < w * bpp && swz)
         pitch = w * bpp;
     s_tick++;
+    /* Same bytes per pixel too: a 16-bit surface where a 32-bit one was (or
+     * the other way) lays its pixels out differently, so it is a new target
+     * and the old one is retired below, as an overlap. */
     for (i = 0; i < NVR_TARGETS; i++) {
         t = &s_rt[i];
         if (t->im.img && !t->scratch && t->offset == g->color_offset && t->w == w && t->h == h
-                && t->scale == n) {
+                && t->scale == n && t->bpp == bpp) {
             if (target_stale(t))
                 break;
             t->last_use = s_tick;
@@ -829,7 +846,7 @@ static NvrTarget *surface(void)
     for (i = 0; i < NVR_TARGETS; i++) {
         t = &s_rt[i];
         if (!t->im.img || t->scratch || t->offset != g->color_offset || t->pitch != pitch
-                || t->scale != n)
+                || t->scale != n || t->bpp != bpp)
             continue;
         if (target_stale(t))
             break;
@@ -1051,10 +1068,7 @@ static void nvr_sync_target(NvrTarget *t)
             uint16_t *o = (uint16_t *)lin;   /* in place: each texel shrinks */
             size_t k;
             for (k = 0; k < texels; k++) {
-                uint32_t c = lin[k];
-                o[k] = t->cfmt == 0xA ? (uint16_t)(c & 0xFFFFu)   /* G high, B low */
-                     : (uint16_t)(((c >> 8) & 0xF800) | ((c >> 5) & 0x07E0)
-                                  | ((c >> 3) & 0x001F));
+                o[k] = nv2a_px16_pack(t->cfmt, lin[k]);   /* as the surface keeps it */
             }
         }
         if (swizzled) {
@@ -1072,6 +1086,9 @@ static void nvr_sync_target(NvrTarget *t)
 
 /* ---- the backend --------------------------------------------------------- */
 
+static int clear_masked(VkCommandBuffer cb, NvrTarget *t, uint32_t param, const float c[4],
+                        const VkRect2D *r);
+
 static void nvr_on_clear(uint32_t param)
 {
     const struct nv2a_pb_gpu *g = nv2a_pb_gpu_state();
@@ -1080,21 +1097,14 @@ static void nvr_on_clear(uint32_t param)
     uint32_t b[4];
     VkClearAttachment ca;
     VkClearRect cr;
-    static int said_mask;
 
     if (!(param & 0xF0) || !init() || !(t = surface()) || !nv2a_clear_box(g, t->w, t->h, b))
         return;
-    if ((param & 0xF0) != 0xF0 && !said_mask++)
-        fprintf(stderr, LOGP "clear of some colour channels (0x%02X): all cleared for now\n",
-                param & 0xF0);
     if (!(cb = frame_cb()) || !pass_begin(t))
         return;
     memset(&ca, 0, sizeof ca);
     ca.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    ca.clearValue.color.float32[0] = (float)((g->clear_color >> 16) & 0xFF) / 255.0f;
-    ca.clearValue.color.float32[1] = (float)((g->clear_color >> 8) & 0xFF) / 255.0f;
-    ca.clearValue.color.float32[2] = (float)(g->clear_color & 0xFF) / 255.0f;
-    ca.clearValue.color.float32[3] = (float)(g->clear_color >> 24) / 255.0f;
+    nv2a_clear_rgba(g->format, g->clear_color, ca.clearValue.color.float32);
     memset(&cr, 0, sizeof cr);
     cr.rect.offset.x = (int32_t)(b[0] * t->scale);
     cr.rect.offset.y = (int32_t)(b[1] * t->scale);
@@ -1105,7 +1115,10 @@ static void nvr_on_clear(uint32_t param)
         int counting = s_occ_slot >= 0;
         if (counting)
             occ_pass_end();
-        vkCmdClearAttachments(cb, 1, &ca, 1, &cr);
+        /* Some of R/G/B/A: only those channels (clear_masked). */
+        if (nv2a_clear_all_channels(param)
+                || !clear_masked(cb, t, param, ca.clearValue.color.float32, &cr.rect))
+            vkCmdClearAttachments(cb, 1, &ca, 1, &cr);
         if (counting)
             occ_query_begin();
     }
@@ -1230,8 +1243,11 @@ typedef struct {
     float bump_mat[4][4];
     float bump_lum[4][4];
     float hdr[4];
+    uint32_t sprite[4];     /* x: a point sprite (d3d8_combiners_glsl.c) */
+    float win[8][4];        /* the window clip in host pixels (D3D8_GLSL_WINCLIP) */
+    uint32_t win_ctl[4];    /* x its mode (0 off), y the windows */
 } NvrPsConsts;
-_Static_assert(sizeof(NvrPsConsts) == 576, "D3D8_GLSL_PSCONSTS is 576 bytes");
+_Static_assert(sizeof(NvrPsConsts) == 736, "D3D8_GLSL_PSCONSTS is 736 bytes");
 
 #define NVR_VS_C_BYTES (NV2A_VS_MAX_CONSTANTS * 16)
 #define NVR_VP_C_BYTES ((uint32_t)sizeof(struct nv2a_vp_consts))
@@ -1243,7 +1259,7 @@ static const int s_pass_attr[NVR_PASS_F4] = { 0, 3, 4, 9, 10, 11, 12 };
 
 static const char s_vs_pass_glsl[] =
     "#version 450\n"
-    "layout(set = 0, binding = 1, std140) uniform VpC { vec4 c[3]; uvec4 u[2]; } vp;\n"
+    "layout(set = 0, binding = 1, std140) uniform VpC { vec4 c[3]; uvec4 u[2]; vec4 pt; } vp;\n"
     "layout(location = 0) in vec4 a_pos;\n"
     "layout(location = 1) in vec4 a_d0;\n"
     "layout(location = 2) in vec4 a_d1;\n"
@@ -1259,7 +1275,9 @@ static const char s_vs_pass_glsl[] =
     "    o_t0 = a_t0; o_t1 = a_t1; o_t2 = a_t2; o_t3 = a_t3;\n"
     "    o_fog = 1.0;\n"
     "    o_wz = gl_Position.z;\n"
-    "    gl_PointSize = 1.0;\n"
+    /* A pre-transformed point: SET_POINT_SIZE at the render scale
+     * (nv2a_vp_consts_fill's pt). */
+    "    gl_PointSize = max(vp.pt.x * vp.pt.z, 1.0);\n"
     "}\n";
 
 static const char s_fs_basic_glsl[] =
@@ -1269,6 +1287,7 @@ static const char s_fs_basic_glsl[] =
     "layout(set = 1, binding = 0) uniform sampler2D tex0;\n"
     "layout(location = 0) out vec4 o_color;\n"
     "void main() {\n"
+    D3D8_GLSL_WINCLIP
     "    vec4 c = i_d0;\n"
     "    if (pc.tex_mode.x == 4u) {\n"
     "        c *= clamp(i_t0, 0.0, 1.0);\n"
@@ -1566,7 +1585,8 @@ static VkShaderModule vs_build(const uint32_t *slots, uint32_t len, uint32_t has
 
     d3d8_vsh_parse(slots, (int)len, parsed);
     snprintf(what, sizeof what, "program %08X", hash);
-    if (d3d8_vsh_generate_glsl(parsed, D3D8_GLSL_SCREEN_SPACE | (clip_range_on() ? D3D8_GLSL_CLIP_RANGE : 0u),
+    if (d3d8_vsh_generate_glsl(parsed, D3D8_GLSL_SCREEN_SPACE | nvk_vsh_glsl_flags()
+                               | (clip_range_on() ? D3D8_GLSL_CLIP_RANGE : 0u),
                                glsl, 65536) <= 0)
         return VK_NULL_HANDLE;
     if (!(m = module_from_glsl(NVK_STAGE_VERTEX, glsl, what)))
@@ -1624,6 +1644,7 @@ static VkShaderModule vs_program(const struct nv2a_pb_vsh *v, uint16_t *inputs)
 }
 
 static struct nv2a_stage s_stage[4];
+static int stage_vol(const struct nv2a_stage *t);
 
 static void build_stages(void)
 {
@@ -1773,6 +1794,8 @@ static VkShaderModule fs_select(const struct nv2a_pb_vsh *v)
             m = 5;
         else if (m == 3 && s_stage[n].cube)
             m = 3;
+        else if (m == 3)
+            m = NV2A_TEXMODE_CUBE_2D;   /* CUBEMAP with a 2D texture (xemu #1622) */
         else if ((m == 6 || m == 7) && n > 0)
             ;
         else if ((s_stage[n].raw_mode == 15 || s_stage[n].raw_mode == 16) && n > 0)
@@ -1781,10 +1804,13 @@ static VkShaderModule fs_select(const struct nv2a_pb_vsh *v)
             m = 17;
         else if (s_stage[n].raw_mode == 9 && n >= 2)
             m = 9;
+        else if (stage_vol(&s_stage[n]))
+            m = 2;          /* PROJECT3D of a volume: a sampler3D (vol_bind) */
         else if (m && m != 4)
             m = 1;
         modes |= m << (5 * n);
-        if (m == 1 || m == 6 || m == 7 || m == 9 || m == 15 || m == 16)
+        if (m == 1 || m == 6 || m == 7 || m == 9 || m == 15 || m == 16
+                || m == NV2A_TEXMODE_CUBE_2D)
             signs |= (uint32_t)nv2a_tex_signed_mask(s_stage[n].filter) << (4 * n);
         if (m == 1 && (s_stage[n].raw_mode == 1 || s_stage[n].raw_mode == 2)) {
             int kind = nv2a_tex_depth_kind(s_stage[n].color);
@@ -2521,6 +2547,7 @@ typedef struct {
     uint32_t checked;           /* the flip its hash was last checked at */
     uint32_t rep;               /* nv2a_texrep_apply's generation; 0: nothing replaced */
     uint32_t up_scale;          /* its image is this many times the title's size; 0: the same */
+    uint8_t  bc;                /* its image is the guest's DXT as BC1/2/3 (tex_bc_want) */
     uint64_t last_use;
     struct nvk_image im;
 } NvrTex;
@@ -2538,6 +2565,69 @@ static uint64_t tex_hash(const uint8_t *mem, const struct nv2a_stage *t, uint32_
     return h;
 }
 
+/* Guest DXT1/3/5 as BC1/2/3 (RECOMP_DEBUG=tex_bc), as the Vulkan backend's
+ * tex_upload_bc: the guest's blocks copied as they are, its levels one
+ * after another in whole blocks. Only when nothing here needs the texels: no
+ * replacement (nv2a_texrep), no alpha-test levels, no signed channels. */
+static VkFormat dxt_bc_format(uint32_t color)
+{
+    return color == 0x0C ? VK_FORMAT_BC1_RGBA_UNORM_BLOCK
+         : color == 0x0E ? VK_FORMAT_BC2_UNORM_BLOCK
+         : color == 0x0F ? VK_FORMAT_BC3_UNORM_BLOCK : VK_FORMAT_UNDEFINED;
+}
+
+static int tex_bc_want(const struct nv2a_stage *t, uint8_t sgn, uint32_t cut)
+{
+    const char *e;
+    if (dxt_bc_format(t->color) == VK_FORMAT_UNDEFINED || sgn || cut || !C->bc_dxt)
+        return 0;
+    e = recomp_env(RENV_TEX_BC);
+    return !(e && *e == '0') && !nv2a_texrep_candidate(t->color, t->width, t->height);
+}
+
+static int tex_upload_bc(const struct nv2a_stage *t, NvrTex *e)
+{
+    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
+    uint32_t bb = d3d8_format_dxt_block_bytes(t->color), l;
+    VkBufferImageCopy r[16];
+    VkDeviceSize off;
+    VkCommandBuffer cb;
+    uint8_t *p;
+    size_t n = 0, at = 0;
+
+    for (l = 0; l < t->levels && l < 16; l++) {
+        uint32_t w = nv2a_tex_level_dim(t->width, l), h = nv2a_tex_level_dim(t->height, l);
+        n += (size_t)((w + 3u) / 4u) * ((h + 3u) / 4u) * bb;
+    }
+    pass_end();
+    if (!frame_cb() || !(p = stage((VkDeviceSize)n, &off)) || !(cb = frame_cb()))
+        return 0;
+    memcpy(p, mem + t->offset, n);
+    if (!nvk_image_new(&e->im, dxt_bc_format(t->color), t->width, t->height, t->levels,
+                       VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                       VK_IMAGE_ASPECT_COLOR_BIT))
+        return 0;
+    memset(r, 0, sizeof r);
+    for (l = 0; l < t->levels && l < 16; l++) {
+        uint32_t w = nv2a_tex_level_dim(t->width, l), h = nv2a_tex_level_dim(t->height, l);
+        r[l].bufferOffset = off + at;
+        r[l].imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        r[l].imageSubresource.mipLevel = l;
+        r[l].imageSubresource.layerCount = 1;
+        r[l].imageExtent.width = w;
+        r[l].imageExtent.height = h;
+        r[l].imageExtent.depth = 1;
+        at += (size_t)((w + 3u) / 4u) * ((h + 3u) / 4u) * bb;
+    }
+    nvk_image_to(cb, &e->im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    vkCmdCopyBufferToImage(cb, s_frame[s_slot].stage.buf, e->im.img,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, l, r);
+    nvk_image_to(cb, &e->im, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    e->bc = 1;
+    s_tex_uploads++;
+    return 1;
+}
+
 /* Texels of every level into a new image (stage, copy, readable). */
 static int tex_upload(const struct nv2a_stage *t, uint8_t sgn, uint32_t cut, NvrTex *e)
 {
@@ -2551,6 +2641,12 @@ static int tex_upload(const struct nv2a_stage *t, uint8_t sgn, uint32_t cut, Nvr
     uint32_t l, iw = t->width, ih = t->height, levels = t->levels;
     size_t at = 0;
 
+    if (tex_bc_want(t, sgn, cut) && tex_upload_bc(t, e))
+        return 1;
+    if (e->im.img) {           /* a BC image made, its copy not: decoded instead */
+        retire_image(&e->im);
+        e->bc = 0;
+    }
     if (n > s_texels_cap) {
         uint32_t *q = (uint32_t *)realloc(s_texels, n * 4);
         if (!q)
@@ -2703,7 +2799,8 @@ static VkImageView tex_bind(const struct nv2a_stage *t, uint8_t sgn, uint32_t cu
         int stale;
         if (e->cut)
             cut = e->cut;
-        stale = e->cut != cut || (e->rep && e->rep != nv2a_texrep_generation());
+        stale = e->cut != cut || (e->rep && e->rep != nv2a_texrep_generation())
+             || e->bc != (uint8_t)tex_bc_want(t, sgn, cut);   /* tex_bc switched */
         e->last_use = s_tick;
         if (e->checked == tex_check_stamp() && !stale) {
             s_bind_scale = e->up_scale;
@@ -2779,6 +2876,144 @@ static void to_sampled(struct nvk_image *im)
     pass_end();
     if ((cb = frame_cb()) != VK_NULL_HANDLE)
         nvk_image_to(cb, im, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+}
+
+/* ---- volume textures: vol_bind in the Vulkan backend ------------------------
+ *
+ * A stage whose program samples PROJECT3D a texture of DIMENSIONALITY 3: a 3D
+ * image of its levels, decoded from guest memory (nv2a_tex_decode_volume),
+ * sampled by the combiners' sampler3D. Cached by layout, re-hashed when
+ * tex_check_stamp moves; a change makes a new image. */
+#define NVR_VOLS 16
+typedef struct {
+    uint32_t offset, color, w, h, d, levels, palette, checked;
+    uint64_t hash, last_use;
+    struct nvk_image im;
+} NvrVol;
+static NvrVol s_vol[NVR_VOLS];
+static struct nvk_image s_black_vol;
+
+static int stage_vol(const struct nv2a_stage *t)
+{
+    return t->mode && t->raw_mode == 2 && t->dims == 3 && !t->cube
+        && nv2a_tex_size_from_format(t->color) && !nv2a_tex_depth_kind(t->color);
+}
+
+/* Every level of texels (packed, nv2a_tex_volume_texels) into im. */
+static int vol_upload(struct nvk_image *im, uint32_t w, uint32_t h, uint32_t d,
+                      uint32_t levels, const uint32_t *px)
+{
+    VkBufferImageCopy r[16];
+    VkDeviceSize off;
+    VkCommandBuffer cb;
+    size_t n = nv2a_tex_volume_texels(w, h, d, levels), at = 0;
+    uint8_t *p;
+    uint32_t l;
+
+    pass_end();
+    if (!frame_cb() || !(p = stage((VkDeviceSize)n * 4u, &off)) || !(cb = frame_cb()))
+        return 0;
+    memcpy(p, px, n * 4u);
+    memset(r, 0, sizeof r);
+    for (l = 0; l < levels && l < 16; l++) {
+        uint32_t lw = nv2a_tex_level_dim(w, l), lh = nv2a_tex_level_dim(h, l);
+        uint32_t ld = nv2a_tex_level_dim(d, l);
+        r[l].bufferOffset = off + at * 4u;
+        r[l].imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        r[l].imageSubresource.mipLevel = l;
+        r[l].imageSubresource.layerCount = 1;
+        r[l].imageExtent.width = lw;
+        r[l].imageExtent.height = lh;
+        r[l].imageExtent.depth = ld;
+        at += (size_t)lw * lh * ld;
+    }
+    nvk_image_to(cb, im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    vkCmdCopyBufferToImage(cb, s_frame[s_slot].stage.buf, im->img,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, l, r);
+    nvk_image_to(cb, im, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    return 1;
+}
+
+static VkImageView black_vol(void)
+{
+    if (!s_black_vol.img) {
+        static const uint32_t px = 0xFF000000u;
+        if (!nvk_image_new_3d(&s_black_vol, VK_FORMAT_B8G8R8A8_UNORM, 1, 1, 1, 1,
+                              VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT))
+            return s_black.view;        /* a 2D view: invalid there, but never NULL */
+        if (!vol_upload(&s_black_vol, 1, 1, 1, 1, &px))
+            return s_black.view;
+    }
+    return s_black_vol.view;
+}
+
+static VkImageView vol_bind(const struct nv2a_stage *t)
+{
+    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
+    const uint32_t *pal = t->color == NV2A_TEX_P8 ? (const uint32_t *)(mem + t->palette) : NULL;
+    uint32_t w = t->width, h = t->height, d = t->depth, levels = t->levels, bytes, i;
+    NvrVol *e = NULL, *victim = &s_vol[0];
+    size_t n = nv2a_tex_volume_texels(w, h, d, levels);
+    uint64_t hh;
+
+    bytes = nv2a_tex_volume_extent(t->color, w, h, d, levels);
+    if (!bytes || n > (1u << 24))
+        return black_vol();
+    for (i = 0; i < NVR_VOLS; i++) {
+        NvrVol *c = &s_vol[i];
+        if (c->im.img && c->offset == t->offset && c->color == t->color && c->w == w
+                && c->h == h && c->d == d && c->levels == levels && c->palette == t->palette) {
+            e = c;
+            break;
+        }
+        if (!c->im.img || (victim->im.img && c->last_use < victim->last_use))
+            victim = c;
+    }
+    if (e && e->checked == tex_check_stamp()) {
+        e->last_use = s_tick;
+        return e->im.view;
+    }
+    hh = tex_hash(mem, t, bytes);
+    if (e) {
+        e->checked = tex_check_stamp();
+        e->last_use = s_tick;
+        if (hh == e->hash)
+            return e->im.view;
+        retire_image(&e->im);
+    } else {
+        e = victim;
+        retire_image(&e->im);
+    }
+    memset(e, 0, sizeof *e);
+    if (n > s_texels_cap) {
+        uint32_t *q = (uint32_t *)realloc(s_texels, n * 4);
+        if (!q)
+            return black_vol();
+        s_texels = q;
+        s_texels_cap = n;
+    }
+    nv2a_tex_decode_volume(mem + t->offset, t->color, w, h, d, levels, pal,
+                           pal ? t->pal_len : 0, s_texels);
+    if (!nvk_image_new_3d(&e->im, VK_FORMAT_B8G8R8A8_UNORM, w, h, d, levels,
+                          VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT))
+        return black_vol();
+    if (!vol_upload(&e->im, w, h, d, levels, s_texels)) {
+        retire_image(&e->im);
+        memset(e, 0, sizeof *e);
+        return black_vol();
+    }
+    e->offset = t->offset;
+    e->color = t->color;
+    e->w = w;
+    e->h = h;
+    e->d = d;
+    e->levels = levels;
+    e->palette = t->palette;
+    e->hash = hh;
+    e->checked = tex_check_stamp();
+    e->last_use = s_tick;
+    s_tex_uploads++;
+    return e->im.view;
 }
 
 /* ---- cube maps: cube_bind in the old backend -------------------------------
@@ -3266,6 +3501,183 @@ static int reduce_pipeline(void)
     return !failed;
 }
 
+/* ---- A clear of some colour channels (CLEAR_SURFACE R/G/B/A) ---------------
+ *
+ * vkCmdClearAttachments clears every channel; a CLEAR_SURFACE with some of
+ * R/G/B/A clears only those [verified: xemu pgraph/vk/draw.c, a full-screen
+ * triangle with the bits as its colour write mask and the clear colour as
+ * the blend constant; gl/draw.c glColorMask]. The same here, in the open
+ * pass: the fragment is 1, blended by CONSTANT_COLOR/ALPHA against ZERO.
+ * The draws' layout and dynamic states (pipeline_new), so their descriptor
+ * sets stay bound and s_dyn_valid has them set again. One pipeline per mask
+ * and depth attachment, made on first use. */
+static const char s_fs_one_glsl[] =
+    "#version 450\n"
+    "layout(location = 0) out vec4 o_color;\n"
+    "void main() { o_color = vec4(1.0); }\n";
+static VkPipeline s_clrm_pso[2][16];
+static uint64_t   s_masked_clears;
+
+static VkPipeline clear_masked_pipeline(unsigned depth, unsigned wmask)
+{
+    static int failed;
+    VkShaderModule vs, fs;
+    VkPipelineShaderStageCreateInfo ss[2];
+    VkPipelineVertexInputStateCreateInfo vi;
+    VkPipelineInputAssemblyStateCreateInfo ia;
+    VkPipelineViewportStateCreateInfo vp;
+    VkPipelineRasterizationStateCreateInfo rs;
+    VkPipelineMultisampleStateCreateInfo ms;
+    VkPipelineDepthStencilStateCreateInfo ds;
+    VkPipelineColorBlendAttachmentState cba;
+    VkPipelineColorBlendStateCreateInfo cb;
+    VkPipelineDynamicStateCreateInfo dy;
+    VkPipelineRenderingCreateInfo pr;
+    VkGraphicsPipelineCreateInfo gp;
+    VkFormat cf = VK_FORMAT_B8G8R8A8_UNORM;
+    VkPipeline p = VK_NULL_HANDLE;
+    static const VkDynamicState dyn[] = {
+        VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_BLEND_CONSTANTS,
+        VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
+        VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_CULL_MODE,
+        VK_DYNAMIC_STATE_FRONT_FACE, VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE,
+        VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,
+        VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP,
+        VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE,
+    };
+
+    if (s_clrm_pso[depth][wmask] || failed)
+        return s_clrm_pso[depth][wmask];
+    vs = module_from_glsl(NVK_STAGE_VERTEX, s_vs_reduce_glsl, "vs_clear");
+    fs = module_from_glsl(NVK_STAGE_FRAGMENT, s_fs_one_glsl, "fs_clear");
+    if (!vs || !fs)
+        goto out;
+    memset(ss, 0, sizeof ss);
+    ss[0].sType = ss[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    ss[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    ss[0].module = vs;
+    ss[0].pName = "main";
+    ss[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    ss[1].module = fs;
+    ss[1].pName = "main";
+    memset(&vi, 0, sizeof vi);
+    vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    memset(&ia, 0, sizeof ia);
+    ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    memset(&vp, 0, sizeof vp);
+    vp.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    vp.viewportCount = 1;
+    vp.scissorCount = 1;
+    memset(&rs, 0, sizeof rs);
+    rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.lineWidth = 1.0f;
+    memset(&ms, 0, sizeof ms);
+    ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    memset(&ds, 0, sizeof ds);
+    ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    memset(&cba, 0, sizeof cba);
+    cba.blendEnable = VK_TRUE;
+    cba.srcColorBlendFactor = VK_BLEND_FACTOR_CONSTANT_COLOR;
+    cba.dstColorBlendFactor = VK_BLEND_FACTOR_ZERO;
+    cba.colorBlendOp = VK_BLEND_OP_ADD;
+    cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_CONSTANT_ALPHA;
+    cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+    cba.alphaBlendOp = VK_BLEND_OP_ADD;
+    cba.colorWriteMask = wmask;
+    memset(&cb, 0, sizeof cb);
+    cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    cb.attachmentCount = 1;
+    cb.pAttachments = &cba;
+    memset(&dy, 0, sizeof dy);
+    dy.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    dy.dynamicStateCount = (uint32_t)(sizeof dyn / sizeof dyn[0]);
+    dy.pDynamicStates = dyn;
+    memset(&pr, 0, sizeof pr);
+    pr.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+    pr.colorAttachmentCount = 1;
+    pr.pColorAttachmentFormats = &cf;
+    pr.depthAttachmentFormat = depth ? C->depth_format : VK_FORMAT_UNDEFINED;
+    pr.stencilAttachmentFormat = depth ? C->depth_format : VK_FORMAT_UNDEFINED;
+    memset(&gp, 0, sizeof gp);
+    gp.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    gp.pNext = &pr;
+    gp.stageCount = 2;
+    gp.pStages = ss;
+    gp.pVertexInputState = &vi;
+    gp.pInputAssemblyState = &ia;
+    gp.pViewportState = &vp;
+    gp.pRasterizationState = &rs;
+    gp.pMultisampleState = &ms;
+    gp.pDepthStencilState = &ds;
+    gp.pColorBlendState = &cb;
+    gp.pDynamicState = &dy;
+    gp.layout = s_playout;
+    if (vkCreateGraphicsPipelines(s_dev, s_pcache, 1, &gp, NULL, &p) != VK_SUCCESS)
+        p = VK_NULL_HANDLE;
+out:
+    if (vs)
+        vkDestroyShaderModule(s_dev, vs, NULL);
+    if (fs)
+        vkDestroyShaderModule(s_dev, fs, NULL);
+    if (!p) {
+        failed = 1;
+        fprintf(stderr, LOGP "masked clear pipeline failed: such clears clear every channel\n");
+    }
+    s_clrm_pso[depth][wmask] = p;
+    return p;
+}
+
+/* Clear the channels of CLEAR_SURFACE `param` in host rect r of t (the open
+ * pass's target) to c, on cb. 0: no pipeline (the caller clears every
+ * channel, as before). */
+static int clear_masked(VkCommandBuffer cb, NvrTarget *t, uint32_t param, const float c[4],
+                        const VkRect2D *r)
+{
+    unsigned wm = ((param & 0x10u) ? VK_COLOR_COMPONENT_R_BIT : 0)
+                | ((param & 0x20u) ? VK_COLOR_COMPONENT_G_BIT : 0)
+                | ((param & 0x40u) ? VK_COLOR_COMPONENT_B_BIT : 0)
+                | ((param & 0x80u) ? VK_COLOR_COMPONENT_A_BIT : 0);
+    VkPipeline p = clear_masked_pipeline(s_pass_dt ? 1u : 0u, wm);
+    VkViewport vpt;
+
+    if (!p)
+        return 0;
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    memset(&vpt, 0, sizeof vpt);
+    vpt.width = (float)t->im.w;
+    vpt.height = (float)t->im.h;
+    vpt.maxDepth = 1.0f;
+    vkCmdSetViewport(cb, 0, 1, &vpt);
+    vkCmdSetScissor(cb, 0, 1, r);
+    vkCmdSetBlendConstants(cb, c);
+    vkCmdSetCullMode(cb, VK_CULL_MODE_NONE);
+    vkCmdSetFrontFace(cb, VK_FRONT_FACE_COUNTER_CLOCKWISE);
+    vkCmdSetDepthTestEnable(cb, VK_FALSE);
+    vkCmdSetDepthWriteEnable(cb, VK_FALSE);
+    vkCmdSetDepthCompareOp(cb, VK_COMPARE_OP_ALWAYS);
+    vkCmdSetDepthBiasEnable(cb, VK_FALSE);
+    vkCmdSetDepthBias(cb, 0.0f, 0.0f, 0.0f);
+    vkCmdSetStencilTestEnable(cb, VK_FALSE);
+    vkCmdSetStencilOp(cb, VK_STENCIL_FACE_FRONT_AND_BACK, VK_STENCIL_OP_KEEP,
+                      VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_ALWAYS);
+    vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0xFFu);
+    vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0);
+    vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0);
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    s_dyn_valid = 0;            /* another pipeline and its dynamic state bound */
+    s_masked_clears++;
+    {
+        static int said;
+        if (!said++)
+            fprintf(stderr, LOGP "clear of some colour channels (0x%02X): drawn with a"
+                            " write mask\n", param & 0xF0u);
+    }
+    return 1;
+}
+
 static VkImageView rt_reduced(NvrTarget *src, int opaque, VkSampler smp)
 {
     VkRenderingAttachmentInfo ca;
@@ -3361,6 +3773,7 @@ static VkSampler sampler(const struct nv2a_stage *t, uint32_t scale)
     VkSamplerCreateInfo sc;
     VkSampler st;
     uint32_t u = t->addr_u & 0xF, v = t->addr_v & 0xF;
+    uint32_t p = t->dims == 3 ? t->addr_p & 0xF : 0;   /* r: a volume's */
     int mn = nv2a_tex_filter_linear(t->filter, 0), mg = nv2a_tex_filter_linear(t->filter, 1);
     int mip = t->levels > 1 ? nv2a_tex_filter_mip(t->filter) : 0, aniso, i;
     uint64_t key;
@@ -3376,6 +3789,7 @@ static VkSampler sampler(const struct nv2a_stage *t, uint32_t scale)
         key |= (uint64_t)t->lod_min << 25 | (uint64_t)t->lod_max << 29;
     key |= (uint64_t)aniso << 33;
     key |= (uint64_t)scale << 40;
+    key |= (uint64_t)p << 48;
     for (i = 0; i < s_smp_n; i++)
         if (s_smp[i].key == key)
             return s_smp[i].s;
@@ -3388,7 +3802,7 @@ static VkSampler sampler(const struct nv2a_stage *t, uint32_t scale)
     sc.mipmapMode = mip == 2 ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
     sc.addressModeU = address_mode(u);
     sc.addressModeV = address_mode(v);
-    sc.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sc.addressModeW = address_mode(p);
     sc.minLod = scale ? 0.0f : mip ? (float)t->lod_min : 0.0f;
     sc.maxLod = scale ? (scale == 4 ? 2.0f : 1.0f) : mip ? (float)t->lod_max : 0.25f;
     if (vkCreateSampler(s_dev, &sc, NULL, &st) != VK_SUCCESS)
@@ -3415,6 +3829,12 @@ static VkDescriptorSet texture_set(const VkImageView view[4], const VkSampler sm
     VkDescriptorSet set;
     int i;
 
+    /* The slot's recording first: frame_cb resets its pool when it begins,
+     * so a set allocated before that (straight after a write-back submitted
+     * the frame) was freed by the next frame_cb and bound invalid
+     * (VUID-vkCmdBindDescriptorSets-pDescriptorSets-06563, DS2 on an RTX 4070). */
+    if (!frame_cb())
+        return VK_NULL_HANDLE;
     if (last && last_slot == s_slot && s_frame_id_set == s_frame_id
             && !memcmp(lv, view, sizeof lv) && !memcmp(ls, smp, sizeof ls))
         return last;
@@ -3536,9 +3956,12 @@ static int hud_squeeze(const struct nv2a_pb_draw *d, const int *slot, int nf4, u
 
 static int draw_scissor(const struct nv2a_pb_gpu *g, const NvrTarget *t, VkRect2D *sr)
 {
-    uint32_t x0 = g->clip_x, y0 = g->clip_y;
-    uint32_t x1 = g->clip_x + g->clip_w, y1 = g->clip_y + g->clip_h;
+    uint32_t dr[4], x0, y0, x1, y1;
     uint32_t hw = t->im.w, hh = t->im.h;
+
+    if (!nv2a_draw_rect(g, dr))     /* the surface clip and the window clip's box */
+        return 0;
+    x0 = dr[0]; y0 = dr[1]; x1 = dr[2]; y1 = dr[3];
 
     if (x1 > t->w) x1 = t->w;
     if (y1 > t->h) y1 = t->h;
@@ -3576,6 +3999,8 @@ static void nvr_on_draw(const struct nv2a_pb_draw *d)
     uint32_t *ip = NULL;
     VkRect2D sr;
     VkDescriptorSet tset;
+    VkImageView view[4];      /* the draw's textures, kept to retake tset */
+    VkSampler smp[4];
 
     if (!init())
         return;
@@ -3676,6 +4101,13 @@ static void nvr_on_draw(const struct nv2a_pb_draw *d)
     if (cull_all && topo == NV2A_TOPO_TRIANGLES)
         return;
     nv2a_vp_consts_fill(v, g->format, t->w, t->h, &vc);
+    vc.pt[2] = (float)t->scale;                /* point sizes are guest pixels */
+    pc.sprite[0] = topo == NV2A_TOPO_POINTS && v->point_smooth_en;   /* xemu psh.c */
+    {   /* what the scissor leaves of the window clip (draw_scissor) */
+        struct nv2a_win_clip wc;
+        nv2a_win_clip(g, &wc);
+        nv2a_win_clip_host(&wc, t->w, t->h, t->im.w, t->im.h, pc.win, pc.win_ctl);
+    }
     if (!(use_z && v->zeta_offset) && v->clip_max > nv2a_zmax(g->format)) {
         vc.c[2] = 1.0f / v->clip_max;
         vc.c[3] = v->poly_offset ? v->poly_bias / v->clip_max : 0.0f;
@@ -3698,8 +4130,6 @@ static void nvr_on_draw(const struct nv2a_pb_draw *d)
          * write-back submits the frame, so nothing of the draw is placed in
          * this frame's rings yet. The basic fragment shader has no signed
          * channels. */
-        VkImageView view[4];
-        VkSampler smp[4];
         uint32_t cut = 0;
         for (k = 0; k < 4; k++) {
             const struct nv2a_stage *st = &s_stage[k];
@@ -3711,6 +4141,10 @@ static void nvr_on_draw(const struct nv2a_pb_draw *d)
             if (st->mode == 3 && st->cube) {
                 if (fmod != s_fs_basic)
                     view[k] = cube_bind(st);
+                continue;
+            }
+            if (fmod != s_fs_basic && stage_vol(st)) {   /* sampler3D (fs_select's mode 2) */
+                view[k] = vol_bind(st);
                 continue;
             }
             cut = 0;
@@ -3788,9 +4222,16 @@ static void nvr_on_draw(const struct nv2a_pb_draw *d)
             break;
         }
         vf = NULL;
-        /* A ring is full: this frame's commands go, the next frame's rings. */
+        /* A ring is full: this frame's commands go, the next frame's rings.
+         * The texture set too: it came from the submitted slot's pool, which
+         * is reset when that slot comes round again, while this draw's
+         * commands in the new slot may still be running. */
         if (tries || !frame_submit(0, "nvr ring full") || !frame_cb())
             break;
+        if (!(tset = texture_set(view, smp))) {
+            vf = NULL;
+            break;
+        }
     }
     if (!vf) {
         s_draw_skips[SKIP_RING]++;
@@ -4442,11 +4883,13 @@ const struct nv2a_pb_backend *nvr_backend(void)
 
 void nvr_print_stats(void)
 {
-    fprintf(stderr, LOGP "%llu flips, %llu clears, %llu draws; skipped: %llu masked, %llu no"
-            " indices, %llu no target, %llu no program, %llu no primitive, %llu no pipeline,"
+    fprintf(stderr, LOGP "%llu flips, %llu clears (%llu masked), %llu draws;"
+            " skipped: %llu masked, %llu no indices, %llu no target, %llu no program,"
+            " %llu no primitive, %llu no pipeline,"
             " %llu ring, %llu empty scissor; %llu seeds, %llu read-backs, %llu texture uploads,"
             " %llu targets sampled, %llu textures over targets written back\n",
             (unsigned long long)s_flips, (unsigned long long)s_clears,
+            (unsigned long long)s_masked_clears,
             (unsigned long long)s_draws, (unsigned long long)s_draw_skips[SKIP_MASKED],
             (unsigned long long)s_draw_skips[SKIP_NO_IDX],
             (unsigned long long)s_draw_skips[SKIP_NO_RT],

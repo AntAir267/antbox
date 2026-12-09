@@ -1137,6 +1137,8 @@ static void print_notes(void)
 static void print_icalls(void)
 {
     uint32_t k;
+    /* The ring is per thread; this is the crashing (or bug-checking) one. */
+    recomp_icall_trace_publish();
     xbox_crash_printf("  indirect calls so far: %llu; recent targets:",
                       (unsigned long long)g_icall_count);
     for (k = 0; k < 16; k++)

@@ -24,6 +24,7 @@
 #include "apu_state.h"
 #include "apu_limit.h"
 #include "apu_level.h"
+#include "apu_binstat.h"
 #include "apu_speakers.h"
 #include "recomp_env.h"
 #include "fpconv.h"
@@ -456,6 +457,10 @@ void mcpx_apu_speaker_map_get(int8_t map[32])
  *   [AUDIO-CH] t=12s out FL=-29.0 FR=-28.7 FC=-90 LFE=-90 SL=-38.2 SR=-37.9
  *
  * Bins that stayed silent are left out. Off: one branch a frame. */
+/* apu_binstat.h counts the same frame */
+typedef char apu_binstat_shape_check[(APU_BINSTAT_BINS == NUM_MIXBINS &&
+                                      APU_BINSTAT_SAMPLES == NUM_SAMPLES_PER_FRAME) ? 1 : -1];
+
 static int s_ch_trace = -1;
 static double s_ch_bin_sq[NUM_MIXBINS];
 static double s_ch_out_sq[APU_SPK_CHANNELS];
@@ -538,6 +543,8 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
 
     if (apu_ocap_on())
         apu_ocap_bins(d, (const float (*)[NUM_SAMPLES_PER_FRAME])mixbins);
+    if (apu_binstat_on())               /* RECOMP_TRACE=apu_binstat (apu_binstat.h) */
+        apu_binstat_frame((const float (*)[NUM_SAMPLES_PER_FRAME])mixbins);
 
     if (s_ch_trace < 0)
         s_ch_trace = recomp_env_on(RENV_AUDIO_CHANNELS);

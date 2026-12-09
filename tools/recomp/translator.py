@@ -29,7 +29,7 @@ from .mmio_lower import lower_stmts as lower_mmio_stmts
 from .lifter import (Lifter, lift_basic_block, detect_seh_helpers,
                      _RESULT_SNAPSHOT_SETTERS, _as_addr_set,
                      detect_setjmp_helpers, _func_ident, _operand_width,
-                     publish_flags)
+                     publish_flags, switch_guard_counts)
 
 
 _FLOAT_COMPARES = ("comiss", "comisd", "ucomiss", "ucomisd")
@@ -213,6 +213,179 @@ def _edge_flag_plan(bb, sources, known):
     return m, conds
 
 
+# --join-flags: the state of a join whose edges disagree. It is AntBox's popfd
+# state, every condition read from g_eflags, and each edge into the join
+# writes the bits the join and the blocks after it read into g_eflags as it
+# leaves (_join_flag_plan). Equal to the popfd and after-call states, so it
+# merges with them: an edge that ends in a call or a popfd has g_eflags
+# already, which is what reading after one means everywhere else.
+_JOIN_STATE = ("popfd", [])
+
+# Rounds of _join_flag_plan before it gives up on a function and leaves it as
+# it was. Each round adds a join or refuses one, so this is a backstop.
+_JOIN_ROUNDS = 16
+
+
+def _passes_state(probe):
+    """True when a block hands its incoming state on unchanged (no setter of
+    its own), so what the blocks after it read comes from its incoming edges.
+    None in and None out also counts: it cannot be told from a block that
+    lost the flags, and the need check refuses a join that serves nothing."""
+    incoming, out = probe["in"], probe["out"]
+    if incoming is None or out is None:
+        return incoming is None and out is None
+    return out[0] is incoming[0] and out[1] is incoming[1]
+
+
+def _join_flag_needs(starts, preds, probes):
+    """{block: (exact bits, best-effort bits)} each block whose state is
+    g_eflags reads, its own and those of the blocks it hands that state on
+    to, so the edges into a join know everything they have to write."""
+    succs = {}
+    for b, ps in preds.items():
+        for p in ps:
+            succs.setdefault(p, set()).add(b)
+    carried = [b for b in starts
+               if probes[b]["in"] is not None and probes[b]["in"][0] == "popfd"]
+    need = {b: (probes[b]["reads"], probes[b]["soft"]) for b in carried}
+    changed = True
+    while changed:
+        changed = False
+        for b in carried:
+            if not _passes_state(probes[b]):
+                continue
+            hard, soft = need[b]
+            for s in succs.get(b, ()):
+                if s in need:
+                    hard |= need[s][0]
+                    soft |= need[s][1]
+            if (hard, soft) != need[b]:
+                need[b] = (hard, soft)
+                changed = True
+    return need
+
+
+def _join_edge_bits(state, bits, has_cf):
+    """The bits of `bits` a predecessor's own state can write."""
+    from .lifter import _make_condition, _READS_CF
+    got = 0
+    for jcc, bit in (("jb", 1), ("jp", 4), ("je", 0x40), ("js", 0x80),
+                     ("jo", 0x800)):
+        if bits & bit:
+            v = _make_condition(jcc, *state)
+            if v and (has_cf or not _READS_CF.search(v[0])):
+                got |= bit
+    return got
+
+
+def _join_flag_plan(blocks, preds, start, caller_flags, has_carry, unseen,
+                    probe_all, passes=None):
+    """Which joins read g_eflags, and what each edge into them writes.
+
+    _edge_flag_plan answers a join's first reader only. A second reader in
+    the join, or one in a block after it, still compiled against `_flags`,
+    which nothing assigns: the jcc was never taken and the setcc wrote 0.
+    Here such a join gets _JOIN_STATE instead and every predecessor writes,
+    from its own setter, the bits the join and the blocks it hands the state
+    on to read. Idea and need propagation from apexJCL/xboxrecomp 6a09f50 and
+    461defe (MIT); this keeps AntBox's popfd state rather than a new one.
+
+    probe_all(rejoin) lifts every block with those joins (statements thrown
+    away) and returns {start: {"in", "out", "reads", "soft", "fallbacks",
+    "fast"}}, "fast" True when _edge_flag_plan already answers the block's
+    only unanswered reader. passes(start) says whether a block with no state
+    in sets none either (lost flags look the same from the probe).
+
+    A join is taken only when every predecessor has a known state that can
+    write every exactly-read bit (or is g_eflags already: popfd, a call, a
+    join passing its state on), it is not entered from somewhere the CFG
+    does not show (a switch table, an address taken as an immediate), and,
+    at the function entry, only when the caller publishes its flags. Anything
+    else keeps the fallback. Returns (joins, {pred: bits}); ({}, {}) leaves
+    the function exactly as it was.
+    """
+    starts = [bb.start for bb in blocks]
+    ends = {bb.start: (bb.instructions[-1] if bb.instructions else None)
+            for bb in blocks}
+    rejoin, refused = set(), set()
+
+    def is_join(b):
+        if b in unseen:
+            return False
+        if b == start:
+            return caller_flags and bool(preds[b])
+        return len(preds[b]) > 1
+
+    def unanswered(probes):
+        return sum(len(pr["fallbacks"]) for pr in probes.values()
+                   if not pr["fast"])
+
+    if not any(is_join(b) for b in starts):
+        return set(), {}
+    before = None
+    for _ in range(_JOIN_ROUNDS):
+        probes = probe_all(frozenset(rejoin))
+        if before is None:
+            before = unanswered(probes)
+        need = _join_flag_needs(starts, preds, probes)
+        bad, publish = set(), {}
+        for j in rejoin:
+            hard, soft = need.get(j, (0, 0))
+            if not hard:
+                bad.add(j)
+                continue
+            for p in preds[j]:
+                o = probes[p]["out"]
+                last = ends[p]
+                if o is None or (last is not None and (
+                        last.mnemonic in ("loop", "loope", "loopne",
+                                          "loopz", "loopnz")
+                        or (last.mnemonic == "jmp" and not last.jump_target))):
+                    bad.add(j)
+                    break
+                if o[0] == "popfd":
+                    continue
+                if _join_edge_bits(o, hard, has_carry) != hard:
+                    bad.add(j)
+                    break
+                publish[p] = publish.get(p, 0) | hard | _join_edge_bits(
+                    o, soft, has_carry)
+        if bad:
+            refused |= bad
+            rejoin -= bad
+            continue
+        new = set()
+        for b in starts:
+            pr = probes[b]
+            if not pr["fallbacks"] or pr["fast"]:
+                continue
+            # Walk back to the join the unanswered state came from: through
+            # single-predecessor blocks that hand their state on unchanged.
+            m, seen = b, set()
+            while m not in seen:
+                seen.add(m)
+                if is_join(m):
+                    new.add(m)
+                    break
+                if m == start or len(preds[m]) != 1:
+                    break
+                (p,) = preds[m]
+                if not _passes_state(probes[p]) or (
+                        probes[p]["in"] is None and passes is not None
+                        and not passes(p)):
+                    break
+                m = p
+        new -= rejoin | refused
+        if not new:
+            # Only a plan that answers more readers than it started with
+            # changes the function.
+            if rejoin and unanswered(probes) < before:
+                return rejoin, publish
+            return set(), {}
+        rejoin |= new
+    return set(), {}
+
+
 def write_if_changed(path, text):
     """Write text to path only when it differs from what is already there.
 
@@ -360,6 +533,77 @@ def _fixup_icall_esp_save(lines):
 REG_LOCALS_DECL = ("    uint32_t eax = g_eax, ecx = g_ecx, edx = g_edx, ebx = g_ebx,"
                    " esi = g_esi, edi = g_edi, esp = g_esp;")
 
+
+# Plain guest memory (--plain-mem; off by default).
+#
+# MEM8 ... MEMD are volatile, and XBOX_PTR adds the global g_xbox_mem_offset,
+# so every guest access is a real load or store in program order and every
+# one re-reads the offset: a guest store "may alias" the global, so the
+# compiler reloads it after each. Correct for code that talks to hardware or
+# polls memory another thread writes; for the rest of a title it keeps the
+# compiler from holding anything in a register or dropping a redundant load.
+#
+# With the switch, a function in the title's own .text gets plain accesses
+# through may_alias, unaligned-safe types (recomp_types.h, RECOMP_PLAIN_MEM),
+# and reads the offset once into a local at entry, as REG_LOCALS_DECL does
+# for the registers. Three things keep what volatile guaranteed where it
+# matters, after almost-drowned-rat/xboxrecomp-option-c (MIT, C.2,
+# docs/option_c.md; translator.py and recomp_types.h there):
+# - functions in the XDK library sections (D3D, DSOUND, XGRPH, ... anything
+#   but .text) keep volatile accesses: they drive the "hardware" -- the
+#   pushbuffer PUT/GET, status registers -- that other host threads update;
+# - there, an access to the NV2A USER area (0xFD800000-0xFD8000FF, DMA_PUT)
+#   is release-ordered first (RECOMP_LIB_GPTR), so the plain pushbuffer
+#   stores before it are emitted before the kickoff;
+# - every backward goto gets a compiler barrier (RECOMP_BACKEDGE), so a
+#   polling loop in game code re-reads memory each round.
+PLAIN_MEM_DECL = "    const ptrdiff_t recomp_mbase = g_xbox_mem_offset; (void)recomp_mbase;"
+_PLAIN_MEM_LIB = ("#undef RECOMP_MEMQ", "#define RECOMP_MEMQ volatile",
+                  "#undef RECOMP_GPTR", "#define RECOMP_GPTR(addr) RECOMP_LIB_GPTR(addr)")
+_PLAIN_MEM_GAME = ("#undef RECOMP_MEMQ", "#define RECOMP_MEMQ",
+                   "#undef RECOMP_GPTR", "#define RECOMP_GPTR(addr) RECOMP_GAME_GPTR(addr)")
+_LABEL_RE = re.compile(r"^(loc_[0-9A-Fa-f]+):")
+_GOTO_RE = re.compile(r"\bgoto (loc_[0-9A-Fa-f]+);")
+
+
+def _library_section(start):
+    """The XDK library section holding `start`, or None for the title's own
+    code (.text, or anything the section table does not place)."""
+    for sec in _config._SECTIONS:
+        if sec.va <= start < sec.va + sec.va_size:
+            if sec.is_code and not sec.name.startswith(".text"):
+                return sec.name
+            return None
+    return None
+
+
+def _backedge_barriers(lines):
+    """RECOMP_BACKEDGE() before every goto to a label at or above it.
+
+    Backward in the text, not in guest addresses: every cycle in a C
+    function's control flow has at least one goto to a label that comes
+    earlier in the text (straight-line code and forward gotos only move
+    down), so this puts a barrier in every loop whatever order the blocks
+    were emitted in."""
+    out = []
+    seen = set()
+    in_define = False
+    for line in lines:
+        stripped = line.lstrip()
+        if in_define or stripped.startswith("#"):
+            in_define = line.rstrip().endswith("\\")
+            out.append(line)
+            continue
+        m = _LABEL_RE.match(line)
+        if m:
+            seen.add(m.group(1))
+        if "goto loc_" in line:
+            line = _GOTO_RE.sub(
+                lambda g: ("{ RECOMP_BACKEDGE(); " + g.group(0) + " }"
+                           if g.group(1) in seen else g.group(0)), line)
+        out.append(line)
+    return out
+
 # No-argument forms in generated statements that are not guest calls: the x87
 # stack accessors, value macros and the runtime's own sync macros.
 _REG_SYNC_NOT_CALLS = frozenset({
@@ -473,6 +717,31 @@ def _narrow_ebp_publishes(lines, verify=False):
                     pos = mm.end()
         pieces.append(line[pos:])
         out.append("".join(pieces))
+    return out
+
+
+_RETURN_RE = re.compile(r"(?<![A-Za-z0-9_])return;")
+
+
+def _verify_ebp_contract(lines):
+    """--reg-verify: check at every return that g_ebp and g_seh_ebp are as
+    the function found them (RECOMP_EBP_ENTRY / RECOMP_EBP_RET).
+
+    _narrow_ebp_publishes skips a publish after a call on that rule; a
+    RECOMP_REGS_SKIPPED(ebp) mismatch only says a caller saw it broken. This
+    names the callee that broke it. MM3's movie player, 2026-11-24.
+    """
+    out = list(lines)
+    try:
+        body = next(i for i, l in enumerate(out) if l.strip() == "{")
+    except StopIteration:
+        return out
+    for i in range(body + 1, len(out)):
+        line = out[i]
+        if line.lstrip().startswith("#"):
+            continue
+        out[i] = _RETURN_RE.sub("{ RECOMP_EBP_RET(); return; }", line)
+    out.insert(body + 1, "    RECOMP_EBP_ENTRY();")
     return out
 
 
@@ -803,6 +1072,9 @@ class FunctionTranslator:
         self.abi_db = abi_db or {}
         self.trace_functions = set(trace_functions or ())
         self.force_returns = dict(force_returns or {})
+        # --api-fast: start va -> tools.xdk.api_fast.Hook (a native handler
+        # tried first, nv2a_pb_api.h).
+        self.api_fast = {}
         self.disasm = Disassembler()
         self.lifter = Lifter(func_db=func_db, label_db=label_db, abi_db=abi_db,
                              xbe_data=xbe_data, seh_prolog=seh_prolog,
@@ -826,6 +1098,13 @@ class FunctionTranslator:
         # (_localize_registers). On from the command line unless
         # --no-reg-locals; off here, where they are the globals as before.
         self.reg_locals = False
+        # --plain-mem: plain guest accesses in the title's own code
+        # (PLAIN_MEM_DECL above). Off unless the command line asks.
+        self.plain_mem = False
+        # --join-flags: a join whose edges set the flags differently reads
+        # them from g_eflags, which each edge writes (_join_flag_plan). Off
+        # unless the command line asks.
+        self.join_flags = False
         # --reg-verify: each register a narrowed write-back skips is checked
         # against its global at run time (RECOMP_REGS_SKIPPED).
         self.reg_verify = False
@@ -1345,6 +1624,7 @@ class FunctionTranslator:
                 instructions = (
                     self.disasm.disassemble_function(raw_bytes, start, end)
                     if raw_bytes else [])
+            guards = switch_guard_counts(instructions)
             for insn in instructions:
                 if (insn.mnemonic != "jmp" or insn.jump_target
                         or not insn.operands
@@ -1352,14 +1632,16 @@ class FunctionTranslator:
                     continue
                 operand = insn.operands[0]
                 if operand.mem_index and not operand.mem_base:
-                    sites.append((start, end, operand.mem_disp))
+                    sites.append((start, end, operand.mem_disp,
+                                  guards.get(insn.address)))
 
         # A table ends where the next indexed jump's table begins.
-        tables = sorted({table for _, _, table in sites})
+        tables = sorted({table for _, _, table, _ in sites})
         arms = {}
-        for start, end, table in sites:
+        for start, end, table, guard in sites:
             following = bisect.bisect_right(tables, table)
-            limit = table + 4 * 256
+            # The bounds check, when there is one, says where it ends.
+            limit = table + 4 * (guard or 256)
             if following < len(tables):
                 limit = min(limit, tables[following])
             # MSVC places a switch table after the code it indexes.
@@ -1499,6 +1781,7 @@ class FunctionTranslator:
                 if slide_continuations - entry_points:
                     entry_points.update(slide_continuations)
                     changed = True
+            guards = switch_guard_counts(instructions)
             for insn in instructions:
                 if not insn.is_jump or insn.jump_target is not None:
                     continue
@@ -1544,7 +1827,8 @@ class FunctionTranslator:
                            if embedded else table_va)
                 targets = self._read_local_jump_table(
                     table_va, start, upper,
-                    min_entry_va=minimum if coalescing else None)
+                    min_entry_va=minimum if coalescing else None,
+                    guard=guards.get(insn.address))
                 if not targets:
                     continue
                 jump_tables[table_va] = targets
@@ -1600,8 +1884,18 @@ class FunctionTranslator:
         return 0
 
     def _read_local_jump_table(self, table_va, lower, upper,
-                               max_entries=256, min_entry_va=None):
-        """Read the contiguous pointer cluster around an indexed-jump base."""
+                               max_entries=256, min_entry_va=None,
+                               guard=None):
+        """Read the contiguous pointer cluster around an indexed-jump base.
+
+        guard is the entry count the jmp's bounds check proves
+        (switch_guard_counts): the index is then 0..guard-1, so the table is
+        read forward from the base for exactly that many entries and nothing
+        below the base is considered.
+        """
+        if guard:
+            max_entries = guard
+
         def scan(step, first):
             targets = []
             for index in range(first, max_entries + first):
@@ -1617,6 +1911,9 @@ class FunctionTranslator:
                 targets.append(target)
             return targets
 
+        if guard:
+            forward = scan(1, 0)
+            return forward if len(forward) >= 2 else []
         backward = scan(-1, 1)
         forward = scan(1, 0)
         if not forward and len(backward) < 2:
@@ -1632,11 +1929,26 @@ class FunctionTranslator:
         return backward + forward
 
     def _read_func_bytes(self, start_va, end_va):
-        """Read raw bytes for a function from the XBE."""
+        """Read raw bytes for a function from the XBE.
+
+        A function can end in an instruction whose last bytes lie in its
+        section's zero fill (the linker trims trailing zeros from the raw
+        data; the XBE loader maps zeros there). Those bytes are zeros, not
+        whatever the file holds next. See tools/disasm/loader.get_decode_data.
+        """
         offset = va_to_file_offset(start_va)
         if offset is None:
             return None
         size = end_va - start_va
+        section = next((s for s in _config._SECTIONS
+                        if s.va <= start_va < s.va + s.va_size), None)
+        if section is not None:
+            raw_left = section.raw_size - (start_va - section.va)
+            if (raw_left < size
+                    and end_va <= section.va + section.va_size
+                    and offset + raw_left <= len(self.xbe_data)):
+                return (self.xbe_data[offset:offset + raw_left]
+                        + b"\x00" * (size - raw_left))
         if offset + size > len(self.xbe_data):
             return None
         return self.xbe_data[offset:offset + size]
@@ -2440,13 +2752,17 @@ class FunctionTranslator:
         the normal lifter switch-table analysis is used.
         """
         edges = {}
+        # The lifter emits from these same instructions, so its bounds
+        # checks are set here too.
+        self.lifter.switch_guards = switch_guard_counts(instructions)
         for insn in instructions:
             if (insn.mnemonic != "jmp" or insn.jump_target is not None
                     or not insn.operands or insn.operands[0].type != "mem"):
                 continue
             operand = insn.operands[0]
             if jump_table_targets is None:
-                targets = self.lifter._analyze_switch_table(insn.operands)
+                targets = self.lifter._analyze_switch_table(
+                    insn.operands, insn.address)
             else:
                 targets = jump_table_targets.get(operand.mem_disp, ())
             local = {target for target in targets if start <= target < end}
@@ -2722,7 +3038,15 @@ class FunctionTranslator:
                                  else None))
         last_is_debug_slide = (coalesced
                                and last_insn.address in debug_slide_int3s)
-        continues_past_end = last_is_debug_slide or not (
+        # An int3 something jumps to is code, not padding: the lifter steps over
+        # every int3 (see the lifter's int3 case), as a debug kit continues past
+        # one, so a function the disassembler ended at it runs on into the next.
+        # Test Drive 2002's sub_00034DF0 jumps to a lone int3 for launch type 3
+        # (from the debugger's command line); lifted as a return, it skipped the
+        # title's memory-pool setup at 0x34E7C. [verified: TD2002 gdb watch]
+        targeted_end_int3 = last_insn.mnemonic == "int3" and any(
+            insn.jump_target == last_insn.address for insn in instructions)
+        continues_past_end = last_is_debug_slide or targeted_end_int3 or not (
             last_insn.is_terminator
             or last_insn.mnemonic in ("int3", "ud2", "hlt", "iret", "iretd"))
         fallthrough_target = None
@@ -2799,6 +3123,25 @@ class FunctionTranslator:
         lines.append(f"{{")
         if self.reg_locals:
             lines.append(REG_LOCALS_DECL)
+        library = _library_section(start) if self.plain_mem else None
+        if self.plain_mem:
+            lines.append(PLAIN_MEM_DECL)
+            if library:
+                # Before the signature, so the body expands with them.
+                at = next(i for i, l in enumerate(lines) if l == f"{ret_type} {name}({param_str})")
+                lines[at:at] = list(_PLAIN_MEM_LIB[:1]) + [
+                    _PLAIN_MEM_LIB[1] + f"   /* {library}: XDK library code */"
+                ] + list(_PLAIN_MEM_LIB[2:])
+
+        # --api-fast (ANTBOX.md "API fast-path pilot"): an XDK function
+        # AntBox can run natively tries its handler first; the handler pops
+        # the frame and returns 1 when it took the call, else the body runs.
+        # Inert unless the fast path is switched on at run time.
+        hook = self.api_fast.get(start)
+        if hook is not None and ret_type == "void":
+            at = next(i for i, l in enumerate(lines) if l == f"{ret_type} {name}({param_str})")
+            lines.insert(at, hook.c_decl())
+            lines.append(hook.c_line())
 
         # Optional entry trace. Bring-up is mostly "which of these ten init
         # calls does it not come back from", and answering that by overriding
@@ -3058,34 +3401,102 @@ class FunctionTranslator:
         # settled_state onto the dict that pass fills is what makes the two
         # cases one loop: it then reads exactly the states it has computed
         # itself, which is what this function did before the probe existed.
-        out_state = {}
-        settled_state = out_state
-        if any(p >= bb.start for bb in blocks for p in preds[bb.start]):
-            saved_unimplemented = {
-                k: list(v) for k, v in self.lifter.unimplemented.items()
-            }
-            for _ in range(3):
-                changed = False
-                for bb in blocks:
-                    incoming = _incoming_flag_state(
-                        preds[bb.start], out_state, bb.start == start,
-                        caller_flags)
-                    _, new_out = lift_basic_block(
-                        self.lifter, bb, flag_state=incoming)
-                    if out_state.get(bb.start) != new_out:
-                        out_state[bb.start] = new_out
-                        changed = True
-                if not changed:
-                    break
-            self.lifter.unimplemented.clear()
-            self.lifter.unimplemented.update(saved_unimplemented)
-            settled_state = out_state
-            out_state = {}
-
         unseen_entries = set(self.lifter.imm_code_refs)
         for insn in instructions:
             if insn.mnemonic == "jmp" and not insn.jump_target and insn.operands:
                 unseen_entries.update(self.lifter._analyze_switch_table(insn.operands))
+        back_edge = any(p >= bb.start for bb in blocks for p in preds[bb.start])
+        # --join-flags: the joins that read g_eflags (_join_flag_plan); empty
+        # otherwise, and then every block's state is what it always was.
+        rejoin = frozenset()
+
+        def incoming_of(bb, known):
+            if bb.start in rejoin:
+                return _JOIN_STATE
+            return _incoming_flag_state(preds[bb.start], known,
+                                        bb.start == start, caller_flags)
+
+        def settle():
+            out = {}
+            for _ in range(3):
+                changed = False
+                for bb in blocks:
+                    _, new_out = lift_basic_block(
+                        self.lifter, bb, flag_state=incoming_of(bb, out))
+                    if out.get(bb.start) != new_out:
+                        out[bb.start] = new_out
+                        changed = True
+                if not changed:
+                    break
+            return out
+
+        join_publish = {}
+        probed = {}
+        if self.join_flags:
+            def probe_all(joins):
+                """Every block lifted as the emit pass below will lift it,
+                with `joins` reading g_eflags; the statements are dropped."""
+                nonlocal rejoin
+                rejoin = joins
+                saved = {k: list(v) for k, v in self.lifter.unimplemented.items()}
+                known = settle() if back_edge else {}
+                # The emit pass below settles the same states again for the
+                # joins taken last; keep them rather than lift twice.
+                probed.clear()
+                probed[joins] = known
+                outs, probes = {}, {}
+                for bb in blocks:
+                    states = known if back_edge else outs
+                    inc = incoming_of(bb, states)
+                    _, outs[bb.start] = lift_basic_block(
+                        self.lifter, bb, flag_state=inc)
+                    fallbacks = list(self.lifter.incoming_fallbacks)
+                    fast = False
+                    entry = bb.start == start
+                    if (len(fallbacks) == 1 and bb.start not in unseen_entries
+                            and (not entry or caller_flags)):
+                        plan = _edge_flag_plan(
+                            bb, [*preds[bb.start], None] if entry else preds[bb.start],
+                            {**states, None: ("popfd", [])} if entry else states)
+                        fast = bool(plan) and plan[0] == fallbacks[0]
+                    probes[bb.start] = {
+                        "in": inc, "out": outs[bb.start],
+                        "reads": self.lifter.incoming_reads,
+                        "soft": self.lifter.incoming_soft,
+                        "fallbacks": fallbacks, "fast": fast}
+                self.lifter.unimplemented.clear()
+                self.lifter.unimplemented.update(saved)
+                return probes
+
+            sentinel = ("popfd", [])
+
+            def passes(b):
+                saved = {k: list(v) for k, v in self.lifter.unimplemented.items()}
+                _, out = lift_basic_block(self.lifter, by_start[b],
+                                          flag_state=sentinel)
+                self.lifter.unimplemented.clear()
+                self.lifter.unimplemented.update(saved)
+                return out is not None and out[1] is sentinel[1]
+
+            by_start = {bb.start: bb for bb in blocks}
+            joins, join_publish = _join_flag_plan(
+                blocks, preds, start, caller_flags, has_carry, unseen_entries,
+                probe_all, passes)
+            rejoin = frozenset(joins)
+            self.flag_fallbacks.note_joins(len(rejoin), len(join_publish))
+
+        out_state = {}
+        settled_state = out_state
+        if back_edge and rejoin in probed:
+            settled_state = probed[rejoin]
+        elif back_edge:
+            saved_unimplemented = {
+                k: list(v) for k, v in self.lifter.unimplemented.items()
+            }
+            settled_state = settle()
+            self.lifter.unimplemented.clear()
+            self.lifter.unimplemented.update(saved_unimplemented)
+
         edge_vars, edge_sets, block_lines, edge_inits = [], [], {}, {}
 
         for bb in blocks:
@@ -3103,8 +3514,7 @@ class FunctionTranslator:
             # states come from the pre-pass above, so a back edge's
             # predecessor is known here even though it sits later in address
             # order.
-            incoming = _incoming_flag_state(preds[bb.start], settled_state,
-                                            bb.start == start, caller_flags)
+            incoming = incoming_of(bb, settled_state)
 
             stmts, out_state[bb.start] = lift_basic_block(
                 self.lifter, bb, flag_state=incoming)
@@ -3181,6 +3591,13 @@ class FunctionTranslator:
             if stop > first:
                 inserts.append((stop - 1 if transfers else stop,
                                 f"    {var} = ({cond}) ? 1 : 0; /* flags of this edge */"))
+        # --join-flags: the edges into a join that reads g_eflags write the
+        # bits it needs there, at the same place (_join_flag_plan).
+        for p, want in sorted(join_publish.items()):
+            first, stop, transfers = block_lines[p]
+            for text in publish_flags(out_state.get(p), note="flags for the join",
+                                      want=want, has_cf=has_carry):
+                inserts.append((stop - 1 if transfers else stop, f"    {text}"))
         for at, text in sorted(inserts, key=lambda t: -t[0]):
             lines.insert(at, text)
         if edge_vars:
@@ -3250,12 +3667,20 @@ class FunctionTranslator:
         if self.reg_locals:
             lines = _localize_registers(lines, verify=self.reg_verify)
             lines = _narrow_ebp_publishes(lines, verify=self.reg_verify)
+            if self.reg_verify:
+                lines = _verify_ebp_contract(lines)
+        if self.plain_mem:
+            # After the register pass: it would take RECOMP_BACKEDGE() for
+            # a guest call and write the registers back around it.
+            lines = _backedge_barriers(lines)
 
         # Undefine FPU macros
         if has_fpu:
             lines.extend(FP_STACK_UNDEFS)
 
         lines.append(f"}}")
+        if library:
+            lines.extend(_PLAIN_MEM_GAME)
         lines.append(f"")
 
         return "\n".join(lines)
@@ -3304,7 +3729,8 @@ class BatchTranslator:
                  trace_functions=None, force_returns=None,
                  coalesce_json_paths=None, protected_function_starts=None,
                  icall_sites_json_path=None, spin_waits=None, patches=None,
-                 mem_order=None, reg_locals=False):
+                 mem_order=None, reg_locals=False, plain_mem=False,
+                 join_flags=False):
         """spin_waits: a spin_waits.SpinWaitConfig (--spin-waits), or None.
         patches: a patches.PatchConfig (--patches), or None.
         mem_order: a mem_order.MemOrderConfig (--mem-order), or None."""
@@ -3381,6 +3807,8 @@ class BatchTranslator:
             from .mem_order import MemOrderReport
             self.translator.lifter.mem_order = MemOrderReport(mem_order)
         self.translator.reg_locals = bool(reg_locals)
+        self.translator.plain_mem = bool(plain_mem)
+        self.translator.join_flags = bool(join_flags)
         self.translator.protected_function_starts = set(
             protected_function_starts or ())
         for explicit_helper in (seh_prolog, seh_epilog):
@@ -3501,6 +3929,8 @@ class BatchTranslator:
         c_chunks.append('#define RECOMP_GENERATED_CODE')
         if getattr(self.translator, "reg_locals", False):
             c_chunks.append('#define RECOMP_REG_LOCALS')
+        if getattr(self.translator, "plain_mem", False):
+            c_chunks.append('#define RECOMP_PLAIN_MEM')
         c_chunks.append('#include "recomp_types.h"')
         c_chunks.append('#include <math.h>')
         c_chunks.append("")
@@ -3808,7 +4238,9 @@ class BatchTranslator:
                 "",
                 "#define RECOMP_GENERATED_CODE",
             ] + (["#define RECOMP_REG_LOCALS"]
-                 if getattr(self.translator, "reg_locals", False) else []) + [
+                 if getattr(self.translator, "reg_locals", False) else []) + (
+                ["#define RECOMP_PLAIN_MEM"]
+                if getattr(self.translator, "plain_mem", False) else []) + [
                 f'#include "{header_name}"',
                 '#include <math.h>',
                 "",

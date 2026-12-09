@@ -124,6 +124,13 @@ typedef enum NV2ATextureMode {
     NV2A_TEXMODE_DPNDNT_GB = 16, /* 2D at the input stage's (g, b) */
     NV2A_TEXMODE_DOTPRODUCT = 17, /* no texture: the coordinate . the input
                                    * stage's mapped colour, for DOT_ST; reads 0 */
+    /* Not a hardware value (those end at 0x12): a CUBEMAP stage whose bound
+     * texture is 2D (no CUBEMAP_ENABLE). The hardware still samples it
+     * [verified: xemu #1622, fixed by PR #2472; glsl/psh.c remapCubeTo2D]:
+     * at the direction's major-axis face coordinates, each in [-1, 1] and
+     * not biased to [0, 1], so the texture's addressing mode decides what
+     * the negative half reads. The backends choose it in fs_select. */
+    NV2A_TEXMODE_CUBE_2D  = 19,
 } NV2ATextureMode;
 
 /* ================================================================

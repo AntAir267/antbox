@@ -35,3 +35,18 @@ target_include_directories(nvr_capture_test PRIVATE
     ${XBOXRECOMP_DIR}/src ${XBOXRECOMP_DIR}/src/kernel)
 enable_testing()
 add_test(NAME nvr_capture_test COMMAND nvr_capture_test)
+
+# Scenes against frames captured on a real Xbox (tools/hw_goldens, tests/hw_goldens): each
+# backend's frame compared with the golden; the failures known now are listed, not failed on.
+# Needs Python 3 with numpy and Pillow; skipped (77) without them, and the Vulkan backends (vulkan,
+# native) without a device.
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+    foreach(backend cpu vulkan native)
+        add_test(NAME hw_goldens_${backend}
+                 COMMAND ${Python3_EXECUTABLE} ${XBOXRECOMP_DIR}/tools/hw_goldens/run.py
+                         --replay $<TARGET_FILE:nvr_replay> --backend ${backend}
+                         --work ${CMAKE_BINARY_DIR}/hw_goldens)
+        set_tests_properties(hw_goldens_${backend} PROPERTIES SKIP_RETURN_CODE 77)
+    endforeach()
+endif()

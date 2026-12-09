@@ -150,6 +150,9 @@ class SehPrologueShapeTest(unittest.TestCase):
             def get_section_data(self, sec):
                 return bytes([0x90]) * 0x72B + code
 
+            def get_decode_data(self, sec):
+                return self.get_section_data(sec)
+
         eng = DisasmEngine.__new__(DisasmEngine)
         eng.image = _Img()
         eng._cs = Cs(CS_ARCH_X86, CS_MODE_32)

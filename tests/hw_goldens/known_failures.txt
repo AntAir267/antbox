@@ -1,0 +1,7 @@
+# Scenes that do not match the Xbox's frame yet (tools/hw_goldens/run.py --known). One line per
+# backend and scene, "backend scene  # why".
+#
+# None now. Found 2026-12-01 (branch hw-goldens) and fixed on winclip-cpuff: the CPU
+# rasteriser's fixed-function path had no stencil test, no culling and one colour per triangle
+# (stencil_*, frontface_* on cpu), and every path kept window clip 0 alone, as a scissor in the
+# inclusive mode and not at all in the exclusive one (window_* on cpu, vulkan, native).

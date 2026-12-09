@@ -88,7 +88,8 @@ size_t nv2a_pcache_scan_psdef(const void *image, size_t size,
             for (k = 0; k < 4; k++) {
                 uint32_t m = modes[k];
                 if (choices[k] > 1)
-                    m = pick[k] == 0 ? 0 : (m == 6 || m == 7) ? m : pick[k] == 1 ? 1 : 3;
+                    m = pick[k] == 0 ? 0 : (m == 6 || m == 7) ? m
+                      : pick[k] == 1 ? (m == 3 ? NV2A_TEXMODE_CUBE_2D : 1) : 3;
                 sm |= m << (5 * k);
             }
             /* As the backends' fs_select builds it. */

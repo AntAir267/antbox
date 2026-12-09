@@ -198,8 +198,13 @@ NTSTATUS __stdcall xbox_KeDelayExecutionThread(
     } else {
         /* Positive = absolute time. Calculate relative delay from now. */
         LARGE_INTEGER now;
-        GetSystemTimeAsFileTime((LPFILETIME)&now);
-        now.QuadPart += (LONGLONG)(xbox_GuestSkewNs() / 100u);  /* the guest's clock */
+        /* Lockstep: on the system time the title reads (kernel_sync.c). */
+        if (xbox_LockstepMode() > 0) {
+            xbox_KeQuerySystemTime(&now);
+        } else {
+            GetSystemTimeAsFileTime((LPFILETIME)&now);
+            now.QuadPart += (LONGLONG)(xbox_GuestSkewNs() / 100u);  /* the guest's clock */
+        }
         LONGLONG diff = Interval->QuadPart - now.QuadPart;
         if (diff <= 0)
             return STATUS_SUCCESS; /* Already past */
@@ -235,29 +240,34 @@ NTSTATUS __stdcall xbox_KeDelayExecutionThread(
 
 /*
  * Map Xbox priority increment to Win32 priority level.
- * Xbox base priorities typically range from -2 to +2 for game threads.
+ * Xbox base priorities typically range from -2 to +2 for game threads. An
+ * increment of +-16 ((HIGH_PRIORITY + 1) / 2) is the kernel's saturation:
+ * XAPI's SetThreadPriority passes it for THREAD_PRIORITY_TIME_CRITICAL and
+ * _IDLE, and KeQueryBasePriorityThread reports it back. Anything short of it
+ * only moves the base within the class, so it stops at HIGHEST or LOWEST.
+ * (Mapping from apexJCL/xboxrecomp dd73dd7, MIT.)
  */
 static int xbox_priority_to_win32(LONG increment)
 {
-    if (increment <= -15)       return THREAD_PRIORITY_IDLE;
+    if (increment <= -16)       return THREAD_PRIORITY_IDLE;
     else if (increment <= -2)   return THREAD_PRIORITY_LOWEST;
     else if (increment == -1)   return THREAD_PRIORITY_BELOW_NORMAL;
     else if (increment == 0)    return THREAD_PRIORITY_NORMAL;
     else if (increment == 1)    return THREAD_PRIORITY_ABOVE_NORMAL;
-    else if (increment <= 2)    return THREAD_PRIORITY_HIGHEST;
+    else if (increment < 16)    return THREAD_PRIORITY_HIGHEST;
     else                        return THREAD_PRIORITY_TIME_CRITICAL;
 }
 
 static LONG win32_priority_to_xbox(int priority)
 {
     switch (priority) {
-        case THREAD_PRIORITY_IDLE:          return -15;
+        case THREAD_PRIORITY_IDLE:          return -16;
         case THREAD_PRIORITY_LOWEST:        return -2;
         case THREAD_PRIORITY_BELOW_NORMAL:  return -1;
         case THREAD_PRIORITY_NORMAL:        return 0;
         case THREAD_PRIORITY_ABOVE_NORMAL:  return 1;
         case THREAD_PRIORITY_HIGHEST:       return 2;
-        case THREAD_PRIORITY_TIME_CRITICAL: return 15;
+        case THREAD_PRIORITY_TIME_CRITICAL: return 16;
         default:                            return 0;
     }
 }
@@ -501,7 +511,7 @@ void xbox_worker_stack_free(int slot)
  * does on Windows (BO-282.10): the Mac has run its guest threads on every
  * core since the start with no such bug; a lockstep race (BO3_LOCKSTEP,
  * HR off) gave the same step hashes over all 24705 steps pinned and
- * unpinned; and on a Ryzen 7 5800X the pin cost it pictures, the title's
+ * unpinned; and on an 8-core desktop CPU the pin cost it pictures, the title's
  * thread waiting for its idle core to wake after each hand-off sleep
  * (3 x 3 interleaved, 120 Hz drift corners: frames over 9 ms 560/609/550
  * pinned, 316/321/295 unpinned; late flips 56/72/47 against 5/2/2). The
@@ -567,7 +577,7 @@ DWORD_PTR xbox_GuestCpuMask(void)
      * and DPCs (GPU, audio, USB, NIC) and a good deal of other processes'
      * work at the first core, and a title thread pinned there stalled for
      * 20-90 ms at a time (the guest ran 1.6 % of 60 Hz race frames late on
-     * a Ryzen 7 5800X + RX 9060 XT, none in 20 000 on another core; BO-75).
+     * an 8-core desktop CPU with an AMD discrete GPU, none in 20 000 on another core; BO-75).
      * The first even-numbered logical processor from 2 on, the first thread
      * of the second physical core on an SMT part; a one- or two-thread host
      * has no choice. */
@@ -649,8 +659,8 @@ static BOOL CALLBACK guest_turn_setup(PINIT_ONCE once, PVOID param, PVOID *ctx)
  * highest-priority thread ready for it, and a thread that may use one core
  * waits in that core's queue while a thread of equal or higher priority
  * runs there, however many other cores are idle. The title's threads sleep
- * most of each frame (the guest core was idle 85 % of a race on a Ryzen 7
- * 5800X), so Windows keeps placing other threads on that core, and a title
+ * most of each frame (the guest core was idle 85 % of a race on an 8-core
+ * desktop CPU), so Windows keeps placing other threads on that core, and a title
  * thread that then wakes gets it at once only from a thread it outranks.
  *
  * Its rank was whatever the process was started with. From Explorer that is

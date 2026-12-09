@@ -188,6 +188,11 @@ def configure_from_xbe(xbe_path: str) -> None:
 # mask: 0xFF = must match, 0x00 = wildcard
 # max_func_size: upper bound on expected function size (0 = no check)
 
+# Removed 2026-12-07 (DS2 chat, checked by disassembly and Ghidra): strcmp,
+# strcpy, _ftol, fmod and sprintf. Their patterns were generic argument-loading
+# or frame prologues and named __add_12, a D3DX method, an XPP kernel wait and
+# a 5-byte fld helper. The XDK tables (--xdk-sigs, xdk/<build>) name the C
+# runtime reliably; this list is only a fallback for builds without tables.
 CRT_SIGNATURES = [
     # memcpy - push ebp; mov ebp,esp; push edi; push esi; mov esi,[ebp+0C]; mov edi,[ebp+08]; mov ecx,[ebp+10]
     ("memcpy",
@@ -204,26 +209,10 @@ CRT_SIGNATURES = [
      bytes([0x8B, 0x4C, 0x24, 0x04, 0xF7, 0xC1, 0x03, 0x00, 0x00, 0x00]),
      None, 256),
 
-    # strcmp - push esi; mov esi,[esp+08]; push edi; mov edi,[esp+10]
-    ("strcmp",
-     bytes([0x56, 0x8B, 0x74, 0x24, 0x08, 0x57, 0x8B, 0x7C, 0x24, 0x10]),
-     None, 256),
-
     # strncmp - push edi; push esi; mov edi,[esp+10]; mov esi,[esp+0C]; mov ecx,[esp+14]
     ("strncmp",
      bytes([0x57, 0x56, 0x8B, 0x7C, 0x24, 0x10, 0x8B, 0x74, 0x24, 0x0C, 0x8B, 0x4C, 0x24, 0x14]),
      None, 256),
-
-    # strcpy - push esi; mov esi,[esp+0C]; push edi; mov edi,[esp+0C]
-    ("strcpy",
-     bytes([0x56, 0x8B, 0x74, 0x24, 0x0C, 0x57, 0x8B, 0x7C, 0x24, 0x0C]),
-     None, 256),
-
-    # _ftol - MSVC float-to-long: fnstcw [esp-2]; ...
-    ("_ftol",
-     bytes([0xD9, 0x44, 0x24, 0x00]),
-     bytes([0xFF, 0xFF, 0xFF, 0x00]),
-     64),
 
     # _ftol2 - push ebp; mov ebp,esp; sub esp,20; and esp,F0
     ("_ftol2",
@@ -305,16 +294,6 @@ CRT_SIGNATURES = [
     ("_CIsqrt",
      bytes([0xD9, 0xFA, 0xC3]),
      None, 8),
-
-    # _fmod - MSVC fmod: push ebp; mov ebp,esp; sub esp,0C
-    ("fmod",
-     bytes([0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x0C]),
-     None, 256),
-
-    # sprintf / _sprintf - push ebp; mov ebp,esp; lea eax,[ebp+10]
-    ("sprintf",
-     bytes([0x55, 0x8B, 0xEC, 0x8D, 0x45, 0x10]),
-     None, 128),
 ]
 
 # ============================================================

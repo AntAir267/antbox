@@ -10,6 +10,7 @@ Usage:
     py -3 tools/doctor.py
     py -3 tools/doctor.py --runtime-log game.log --icall-feedback icall-feedback.txt
     py -3 tools/doctor.py --json doctor.json
+    py -3 tools/doctor.py --code-ptrs default.xbe   (static scan for missed icall targets)
 """
 
 from __future__ import annotations
@@ -185,8 +186,21 @@ def parse_runtime_log(path):
     return {name: dict(counter.most_common()) for name, counter in counters.items()}
 
 
+def scan_code_pointers(xbe_path, functions):
+    """tools/disasm/code_ptrs.py on the XBE: data words pointing at code
+    where the disassembler has no function (missed indirect-call targets)."""
+    import sys
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    from tools.disasm.code_ptrs import scan
+    from tools.xbe_parser.xbe_parser import XBEParser
+    r = scan(XBEParser(xbe_path).parse(), functions or [])
+    return dict(r["stats"], first_seeds=["0x%08X" % v for v in r["seeds"][:10]])
+
+
 def build_report(functions=None, identified=None, abi=None, recomp=None,
-                 icall_feedback=None, runtime_log=None):
+                 icall_feedback=None, runtime_log=None, code_ptrs_xbe=None):
     artifacts = {
         "functions": _load_json_with_status(functions, "functions"),
         "identified": _load_json_with_status(identified, "identified"),
@@ -214,6 +228,8 @@ def build_report(functions=None, identified=None, abi=None, recomp=None,
         "icalls": parse_icall_feedback(icall_feedback),
         "runtime": parse_runtime_log(runtime_log),
     }
+    if code_ptrs_xbe and isinstance(fns, list):
+        report["code_pointers"] = scan_code_pointers(code_ptrs_xbe, fns)
     report["priorities"] = rank_priorities(report)
     return report
 
@@ -234,6 +250,12 @@ def rank_priorities(report):
     if icalls["unresolved"]:
         priorities.append({"severity": "high", "area": "control-flow",
                            "reason": f"{icalls['unresolved']} observed indirect targets were unresolved"})
+    cp = report.get("code_pointers")
+    if cp and cp["seeds"]:
+        priorities.append({"severity": "medium", "area": "control-flow",
+                           "reason": f"{cp['seeds']} data words point at code with no function "
+                                     "(missed indirect-call targets?): python -m tools.disasm.code_ptrs "
+                                     "XBE functions.json --out seeds.json, then --seed-functions"})
     runtime_classes = (
         ("unresolved_icall", "control-flow", "high"),
         ("kernel_stub", "kernel", "medium"),
@@ -271,6 +293,10 @@ def _print_report(report):
     print(f"Translated functions : {r['translated']}/{r['total']} ({r['failed']} failed)")
     print(f"Unimplemented insns  : {sum(r['unimplemented'].values())}")
     print(f"ICALL targets        : {i['targets']} ({i['unresolved']} unresolved)")
+    if "code_pointers" in report:
+        cp = report["code_pointers"]
+        print(f"Code pointers        : {cp['seeds']} seeds, {cp['inside']} inside a function "
+              f"(of {cp['point_into_code']} data words into code)")
     if r["unimplemented"]:
         print("\nTop unimplemented instructions:")
         for mnemonic, count in list(r["unimplemented"].items())[:10]:
@@ -289,9 +315,12 @@ def main(argv=None):
     ap.add_argument("--icall-feedback")
     ap.add_argument("--runtime-log")
     ap.add_argument("--json", metavar="PATH", help="also write the full report as JSON")
+    ap.add_argument("--code-ptrs", metavar="XBE",
+                    help="also scan the XBE's data for code pointers no function starts at "
+                         "(tools/disasm/code_ptrs.py; needs --functions)")
     args = ap.parse_args(argv)
     report = build_report(args.functions, args.identified, args.abi, args.recomp,
-                          args.icall_feedback, args.runtime_log)
+                          args.icall_feedback, args.runtime_log, args.code_ptrs)
     _print_report(report)
     if args.json:
         with open(args.json, "w", encoding="utf-8") as fh:

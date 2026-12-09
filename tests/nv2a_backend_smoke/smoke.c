@@ -58,6 +58,12 @@
  * two buffers in turn, flips that do not wait, each buffer then read back
  * with its last frame's colour.
  *
+ * Then clears, on the CPU path before the backend check and on the backend
+ * after: a 16-bit surface takes COLOR_CLEAR_VALUE's low half as it is (not
+ * A8R8G8B8 reduced), and CLEAR_SURFACE's R/G/B/A bits clear only their own
+ * channels (xemu pgraph_get_clear_color, vk/draw.c). With Vulkan, the
+ * native renderer (nvr_backend) runs them too.
+ *
  * Then many surfaces (BO-49), CPU path: two back buffers in turn among 18
  * off-screen targets; the walker's pick stays the 640x480 buffer just
  * drawn (a 16-entry surface table flipped it between extents).
@@ -77,6 +83,9 @@
  * sampling, so the two paths compute the same bytes; the golden-limit
  * statistics (MAE per channel, share off by more than 8)
  * are printed alongside. The presented surface must also be the one drawn.
+ *
+ * With the argument "cube2d", only cube2d_case: a 2D texture on a CUBEMAP
+ * stage, on the CPU path, the backend and (Vulkan) the native renderer.
  *
  * Backend under test: RECOMP_SMOKE_BACKEND, default "metal" ("vulkan" for
  * the Vulkan backend, the default where there is no Metal; fb_guard is
@@ -108,7 +117,10 @@ int nv2a_pb_metal_shown(uint32_t offset, uint32_t *tw, uint32_t *th,
 #endif
 #ifdef XBOXRECOMP_HAVE_VULKAN
 const struct nv2a_pb_backend *nv2a_pb_vulkan_backend(void);
+const struct nv2a_pb_backend *nvr_backend(void);
 uint64_t nv2a_pb_vulkan_writebacks(void);
+int vsh_hw_gpu(int verbose);
+int vsh_hw_cost(void);
 const uint8_t *nv2a_pb_vulkan_host_pixels(uint32_t offset, uint32_t *hw, uint32_t *hh);
 int nv2a_pb_vulkan_shown(uint32_t offset, uint32_t *tw, uint32_t *th,
                          uint32_t *sw, uint32_t *sh);
@@ -948,6 +960,562 @@ static int swizzled_case(const struct nv2a_pb_backend *b)
     return diff != 0;
 }
 
+/* DXT as BC (RECOMP_DEBUG=tex_bc): a 64x64 DXT1, DXT3 and DXT5 texture of
+ * random blocks with its seven levels (down to 2x2 and 1x1, each one block),
+ * drawn by the backend with tex_bc=0 (decoded on the CPU, BGRA8) and
+ * tex_bc=1 (the guest's blocks as BC1/2/3): magnified x4 nearest and
+ * bilinear, and minified to 32..1 pixels nearest-of-nearest-level, so every
+ * level is sampled. The two frames must agree within the BC decode
+ * tolerance (D3D10's, which Vulkan's BC formats follow: the endpoints
+ * exact, the interpolated colours within a few steps of 255). Returns the
+ * frames' largest channel difference in *maxd. */
+#define TEX_DXT 0x02A00000u
+
+static void dxt_fill(uint32_t fmt, uint32_t seed)
+{
+    uint32_t bb = fmt == 0x0C ? 8u : 16u, n = 0, l, i, x = seed * 2654435761u + 1u;
+    uint8_t *p = guest(TEX_DXT);
+    for (l = 0; l < 7; l++) {
+        uint32_t d = 64u >> l;
+        n += ((d + 3u) / 4u) * ((d + 3u) / 4u) * bb;
+    }
+    for (i = 0; i < n; i++) {
+        x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+        p[i] = (uint8_t)x;
+    }
+}
+
+static void dxt_stream(uint32_t fmt, uint32_t buf)
+{
+    static const uint32_t white[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+    static const float uv[4][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+    static const float sz[6] = {32, 16, 8, 4, 2, 1};
+    float x = 0.0f;
+    int k;
+
+    surf(buf, W, H, 1, 0xFF603010u);
+    M(0x1B00, TEX_DXT);                     /* TEXTURE_OFFSET(0) */
+    M(0x1B04, (fmt << 8) | (6u << 20) | (6u << 24) | (7u << 16)
+              | (2u << 4) | (2u << 0));     /* 64x64, 7 levels, 2D */
+    M(0x1B08, 0x00000303u);                 /* clamp */
+    M(0x1B0C, 0x40000000u | (0xFFFu << 6)); /* enabled, LOD max 15.99 */
+    M(0x1760 + 4 * 9, 0x22u);               /* attr9: float2 */
+    M(0x1B14, 0x01010000u);                 /* MAG nearest, MIN nearest */
+    quad_uv(0.0f, 0.0f, 256.0f, 256.0f, white, uv);
+    M(0x1B14, 0x02020000u);                 /* MAG and MIN linear */
+    quad_uv(264.0f, 0.0f, 520.0f, 256.0f, white, uv);
+    M(0x1B14, 0x01030000u);                 /* MIN nearest of the nearest level */
+    for (k = 0; k < 6; k++) {
+        quad_uv(x, 300.0f, x + sz[k], 300.0f + sz[k], white, uv);
+        x += sz[k] + 8.0f;
+    }
+    M(0x1760 + 4 * 9, 0x02u);
+    M(0x1B0C, 0);
+    M(0x0210, buf == BUF0 ? BUF1 : BUF0);
+    M(0x0130, 0);                           /* FLIP_STALL */
+}
+
+static int dxt_case(const struct nv2a_pb_backend *b, const char *dump, uint32_t *maxd_out)
+{
+    static const uint32_t fmts[3] = {0x0C, 0x0E, 0x0F};
+    uint32_t *f0 = (uint32_t *)malloc(W * H * 4), *f1 = (uint32_t *)malloc(W * H * 4);
+    uint32_t maxd = 0, i, f;
+    int fails = 0, run_i;
+
+    if (!f0 || !f1)
+        return 1;
+    for (f = 0; f < 3; f++) {
+        uint32_t fm = 0, nd = 0, seed;
+        for (seed = 1; seed <= 4; seed++) {
+            dxt_fill(fmts[f], seed + 10u * f);
+            for (run_i = 0; run_i < 2; run_i++) {
+                uint32_t *dst = run_i ? f1 : f0;
+                recomp_env_set(RENV_TEX_BC, run_i ? "1" : "0");
+                for (i = 0; i < W * H; i++)
+                    ((uint32_t *)guest(BUF0))[i] = 0xFFFF00FFu;
+                nv2a_pb_set_backend(b);
+                dxt_stream(fmts[f], BUF0);
+                b->sync_guest(BUF0, W * 4u, W, H);
+                memcpy(dst, guest(BUF0), W * H * 4);
+            }
+            if (dump && seed == 1) {
+                char path[512];
+                snprintf(path, sizeof path, "%sdxt%02X_decoded.bmp", dump, fmts[f]);
+                write_bmp(path, f0);
+                snprintf(path, sizeof path, "%sdxt%02X_bc.bmp", dump, fmts[f]);
+                write_bmp(path, f1);
+            }
+            for (i = 0; i < W * H; i++) {
+                int c, any = 0;
+                for (c = 0; c < 4; c++) {
+                    int d = (int)((f0[i] >> (8 * c)) & 0xFF) - (int)((f1[i] >> (8 * c)) & 0xFF);
+                    if (d < 0) d = -d;
+                    if ((uint32_t)d > fm) fm = (uint32_t)d;
+                    any |= d != 0;
+                }
+                nd += (uint32_t)any;
+            }
+        }
+        /* Nothing drawn would pass as identical: the quad's corner must
+         * not be the clear colour nor the fill on both. */
+        if ((f0[W * 128 + 128] & 0xFFFFFFu) == 0x603010u && (f0[W * 129 + 128] & 0xFFFFFFu) == 0x603010u)
+            fails++;
+        fprintf(stderr, "[backend-smoke] dxt fmt %02X as BC: %u of %u pixels differ from the"
+                " decoded upload, by at most %u\n", fmts[f], nd, 4u * W * H, fm);
+        if (fm > maxd)
+            maxd = fm;
+    }
+    recomp_env_set(RENV_TEX_BC, NULL);
+    nv2a_pb_set_backend(NULL);
+    surf_clip(BUF0, 0, 0, W, H);
+    free(f0);
+    free(f1);
+    *maxd_out = maxd;
+    return fails;
+}
+
+/* Volume textures (PROJECT3D of a DIMENSIONALITY 3 texture): known boxes
+ * drawn through a one-stage combiner that outputs texture 0, nearest
+ * filtered, one quad per slice at r = the slice's centre; each texel's
+ * pixels must hold that texel. A 4x4x4 A8R8G8B8 (swizzled in 3D), an 8x8x8
+ * DXT1 whose blocks lie as xemu's s3tc_decompress_3d reads them (slices in
+ * groups of four: block row, block column, slice), and the second level of
+ * an 8x8x4 A8R8G8B8 (4x4x2) drawn minified. */
+#define TEX_VOL 0x02B00000u
+
+static uint32_t vol_a(uint32_t x, uint32_t y, uint32_t z)
+{
+    return 0xFF000000u | ((x * 64u + 32u) << 16) | ((y * 64u + 32u) << 8) | (z * 64u + 32u);
+}
+
+static uint16_t vol_dxt_c(uint32_t bx, uint32_t by, uint32_t z)
+{
+    return (uint16_t)(((bx * 20u + 4u) << 11) | ((by * 40u + 8u) << 5) | (z * 3u + 2u));
+}
+
+static uint32_t vol_dxt_argb(uint32_t bx, uint32_t by, uint32_t z)
+{
+    uint32_t c = vol_dxt_c(bx, by, z);
+    return 0xFF000000u | (d3d8_expand_channel(c >> 11, 5) << 16)
+         | (d3d8_expand_channel((c >> 5) & 0x3F, 6) << 8) | d3d8_expand_channel(c & 0x1F, 5);
+}
+
+static void vertex_uvw(float x, float y, float u, float v, float w)
+{
+    M(0x1818, f2u(x));
+    M(0x1818, f2u(y));
+    M(0x1818, f2u(0.0f));
+    M(0x1818, f2u(1.0f));
+    M(0x1818, 0xFFFFFFFFu);
+    M(0x1818, f2u(u));
+    M(0x1818, f2u(v));
+    M(0x1818, f2u(w));
+}
+
+static void quad_uvw(float x0, float y0, float x1, float y1, float r)
+{
+    M(0x17FC, 8);                          /* BEGIN_END: QUADS */
+    vertex_uvw(x0, y0, 0, 0, r);
+    vertex_uvw(x1, y0, 1, 0, r);
+    vertex_uvw(x1, y1, 1, 1, r);
+    vertex_uvw(x0, y1, 0, 1, r);
+    M(0x17FC, 0);
+}
+
+static void vol_stage(uint32_t off, uint32_t fmt, uint32_t lw, uint32_t ld, uint32_t levels,
+                      uint32_t filter)
+{
+    M(0x1B00, off);
+    M(0x1B04, (ld << 28) | (lw << 24) | (lw << 20) | (levels << 16) | (fmt << 8)
+              | (3u << 4) | (2u << 0));    /* square, DIMENSIONALITY 3 */
+    M(0x1B08, 0x00030303u);                /* clamp u, v and p */
+    M(0x1B0C, 0x40000000u | (0xFFFu << 6));
+    M(0x1B14, filter);
+}
+
+static void vol_stream(uint32_t buf)
+{
+    uint32_t x, y, z;
+    surf(buf, W, H, 1, 0xFF603010u);
+    /* One combiner stage: spare0 = texture 0 * 1, rgb and alpha; the final
+     * combiner D = spare0, G = spare0's alpha. Stage 0 samples PROJECT3D. */
+    M(0x1E60, 1);                          /* COMBINER_CONTROL: one stage */
+    M(0x0AC0, 0x08200000u);                /* COLOR_ICW 0: A t0.rgb, B 1 */
+    M(0x0260, 0x18200000u);                /* ALPHA_ICW 0: A t0.a, B 1 */
+    M(0x1E40, 0x000000C0u);                /* COLOR_OCW 0: AB to spare0 */
+    M(0x0AA0, 0x000000C0u);                /* ALPHA_OCW 0 */
+    M(0x0288, 0x0000000Cu);                /* final: D spare0 */
+    M(0x028C, 0x00001C00u);                /* final: G spare0.a */
+    M(0x1E70, 2u);                         /* SHADER_STAGE_PROGRAM: stage 0 PROJECT3D */
+    M(0x1760 + 4 * 9, 0x32u);              /* attr9: float3 */
+
+    /* 4x4x4 A8R8G8B8 at TEX_VOL, a 64x64 quad per slice. */
+    vol_stage(TEX_VOL, 0x06, 2, 2, 1, 0x01010000u);
+    for (z = 0; z < 4; z++)
+        quad_uvw(16.0f + z * 80.0f, 16.0f, 80.0f + z * 80.0f, 80.0f, (z + 0.5f) / 4.0f);
+    /* 8x8x8 DXT1 at TEX_VOL + 0x1000, a 32x32 quad per slice. */
+    vol_stage(TEX_VOL + 0x1000, 0x0C, 3, 3, 1, 0x01010000u);
+    for (z = 0; z < 8; z++)
+        quad_uvw(16.0f + z * 40.0f, 120.0f, 48.0f + z * 40.0f, 152.0f, (z + 0.5f) / 8.0f);
+    /* 8x8x4 A8R8G8B8, two levels, at TEX_VOL + 0x2000: a 4x4 quad (two
+     * texels a pixel: level 1, nearest of the nearest level) at r 0.25. */
+    vol_stage(TEX_VOL + 0x2000, 0x06, 3, 2, 2, 0x01030000u);
+    quad_uvw(16.0f, 200.0f, 20.0f, 204.0f, 0.25f);
+    (void)x; (void)y;
+    M(0x1E70, 0);
+    M(0x1E60, 0);
+    M(0x1760 + 4 * 9, 0x02u);
+    M(0x1B0C, 0);
+    M(0x0210, buf == BUF0 ? BUF1 : BUF0);
+    M(0x0130, 0);
+}
+
+static int vol_case(const struct nv2a_pb_backend *b, const char *who)
+{
+    uint32_t *m = (uint32_t *)guest(TEX_VOL), x, y, z, bad = 0, n = 0, i;
+    uint8_t *d = guest(TEX_VOL + 0x1000);
+    const uint32_t *px = (const uint32_t *)guest(BUF0);
+
+    for (z = 0; z < 4; z++)
+        for (y = 0; y < 4; y++)
+            for (x = 0; x < 4; x++)
+                m[xbox_swizzle_offset_3d(x, y, z, 4, 4, 4)] = vol_a(x, y, z);
+    {   /* DXT1, xemu's order: two groups of four slices */
+        uint32_t z0, bx, by, s2;
+        for (z0 = 0; z0 < 8; z0 += 4)
+            for (by = 0; by < 2; by++)
+                for (bx = 0; bx < 2; bx++)
+                    for (s2 = 0; s2 < 4; s2++, d += 8) {
+                        uint16_t c = vol_dxt_c(bx, by, z0 + s2);
+                        d[0] = (uint8_t)c; d[1] = (uint8_t)(c >> 8);
+                        d[2] = (uint8_t)c; d[3] = (uint8_t)(c >> 8);
+                        d[4] = d[5] = d[6] = d[7] = 0;
+                    }
+    }
+    {   /* 8x8x4 level 0 grey, level 1 (4x4x2) its own colours */
+        uint32_t *l0 = (uint32_t *)guest(TEX_VOL + 0x2000), *l1 = l0 + 8 * 8 * 4;
+        for (i = 0; i < 8 * 8 * 4; i++)
+            l0[i] = 0xFF808080u;
+        for (z = 0; z < 2; z++)
+            for (y = 0; y < 4; y++)
+                for (x = 0; x < 4; x++)
+                    l1[xbox_swizzle_offset_3d(x, y, z, 4, 4, 2)] = 0xFF000000u | (x << 20) | (y << 12) | (z << 4) | 0x0F0F0Fu;
+    }
+    for (i = 0; i < W * H; i++)
+        ((uint32_t *)guest(BUF0))[i] = 0xFFFF00FFu;
+    nv2a_pb_set_backend(b);
+    vol_stream(BUF0);
+    b->sync_guest(BUF0, W * 4u, W, H);
+
+#define VOL_PROBE(px_, py_, want_, what_) do { \
+        uint32_t got_ = px[(py_) * W + (px_)]; n++; \
+        if ((got_ & 0xFFFFFFu) != ((want_) & 0xFFFFFFu)) { \
+            if (bad++ < 6) \
+                fprintf(stderr, "[backend-smoke] volume %s: %s (%u,%u) 0x%08X want 0x%08X\n", \
+                        who, what_, (unsigned)(px_), (unsigned)(py_), got_, (want_)); } } while (0)
+    for (z = 0; z < 4; z++)
+        for (y = 0; y < 4; y++)
+            for (x = 0; x < 4; x++)
+                VOL_PROBE(16 + z * 80 + x * 16 + 8, 16 + y * 16 + 8, vol_a(x, y, z), "A8R8G8B8 4x4x4");
+    for (z = 0; z < 8; z++)
+        for (y = 0; y < 2; y++)
+            for (x = 0; x < 2; x++)
+                VOL_PROBE(16 + z * 40 + x * 16 + 8, 120 + y * 16 + 8, vol_dxt_argb(x, y, z), "DXT1 8x8x8");
+    /* Pixel (1, 1) of the 4x4 quad: s = t = 1.5 / 4 -> level 1 texel 1,
+     * r 0.25 of 2 slices -> slice 0. */
+    VOL_PROBE(17, 201, 0xFF000000u | (1u << 20) | (1u << 12) | 0x0F0F0Fu, "level 1");
+#undef VOL_PROBE
+    nv2a_pb_set_backend(NULL);
+    surf_clip(BUF0, 0, 0, W, H);
+    fprintf(stderr, "[backend-smoke] volume %s: %u of %u probes off %s\n", who, bad, n,
+            bad ? "FAIL" : "PASS");
+    return bad != 0;
+}
+
+/* A 2D texture on a CUBEMAP stage (xemu #1622, PR #2472): the hardware
+ * samples it at the direction's coordinates on its major axis's face, in
+ * [-1, 1] (no bias to [0, 1]), xemu's turn of the faces: +X (-z, y), -X
+ * (z, y), +Y (x, -z), -Y (x, z), +Z (x, y), -Z (-x, y), each over the
+ * major axis's length; a zero direction reads texel (0, 0). A 4x4 swizzled
+ * A8R8G8B8 texture, nearest, wrapped (so a negative coordinate reads from
+ * the far side); one 32x32 quad per direction, the same direction at every
+ * corner, each probed at its centre for the texel worked out by hand here.
+ * Before, every path sampled it as 2D at (s, t). */
+#define TEX_CUBE2D 0x02C00000u
+
+static uint32_t cube2d_texel(uint32_t x, uint32_t y)
+{
+    return 0xFF000080u | ((x * 60u + 20u) << 16) | ((y * 60u + 20u) << 8);
+}
+
+static int cube2d_case(const struct nv2a_pb_backend *b, const char *who)
+{
+    static const struct { float d[3]; uint32_t x, y; } c[8] = {
+        { {  1.0f,  0.3f, -0.55f }, 2, 1 },   /* +X: (0.55, 0.3) */
+        { { -1.0f,  0.6f,  0.3f  }, 1, 2 },   /* -X: (0.3, 0.6) */
+        { {  0.3f,  1.0f,  0.6f  }, 1, 1 },   /* +Y: (0.3, -0.6), t wraps */
+        { {  0.6f, -1.0f,  0.1f  }, 2, 0 },   /* -Y: (0.6, 0.1) */
+        { {  0.1f,  0.6f,  1.0f  }, 0, 2 },   /* +Z: (0.1, 0.6) */
+        { {  0.3f,  0.8f, -1.0f  }, 2, 3 },   /* -Z: (-0.3, 0.8), s wraps */
+        { {  0.4f,  1.2f, -2.0f  }, 3, 2 },   /* -Z over 2: (-0.2, 0.6) */
+        { {  0.0f,  0.0f,  0.0f  }, 0, 0 },   /* zero: (0, 0) */
+    };
+    uint32_t *tex = (uint32_t *)guest(TEX_CUBE2D), x, y, bad = 0, k;
+    const uint32_t *px = (const uint32_t *)guest(BUF0);
+
+    for (y = 0; y < 4; y++)
+        for (x = 0; x < 4; x++)
+            tex[swizzle_offset(x, y, 4, 4)] = cube2d_texel(x, y);
+    for (k = 0; k < W * H; k++)
+        ((uint32_t *)guest(BUF0))[k] = 0xFFFF00FFu;
+    nv2a_pb_set_backend(b);
+    surf(BUF0, W, H, 1, 0xFF603010u);
+    M(0x1E60, 1);                          /* as vol_stream: spare0 = t0 */
+    M(0x0AC0, 0x08200000u);
+    M(0x0260, 0x18200000u);
+    M(0x1E40, 0x000000C0u);
+    M(0x0AA0, 0x000000C0u);
+    M(0x0288, 0x0000000Cu);
+    M(0x028C, 0x00001C00u);
+    M(0x1E70, 3u);                         /* SHADER_STAGE_PROGRAM: stage 0 CUBEMAP */
+    for (k = 0; k < 16; k++)               /* position, colour, attr9 float3 */
+        M(0x1760 + 4 * k, k == 0 ? 0x42u : k == 3 ? 0x40u : k == 9 ? 0x32u : 0x02u);
+    M(0x1B00, TEX_CUBE2D);
+    M(0x1B04, (2u << 24) | (2u << 20) | (1u << 16) | (0x06u << 8)
+              | (2u << 4) | (2u << 0));    /* A8R8G8B8 4x4, one level, 2D, no CUBEMAP_ENABLE */
+    M(0x1B08, 0x00000101u);                /* wrap u, wrap v */
+    M(0x1B0C, 0x40000000u | (0xFFFu << 6));
+    M(0x1B14, 0x01010000u);                /* nearest */
+    /* A vertex program, as far_quad_case's (mov oPos, v0; mov oD0, v3) and
+     * mov oT0, v9: the CPU path's pre-transformed draws carry two texture
+     * coordinates, its programs all four. */
+    M(0x1E9C, 0);                          /* PROGRAM_LOAD: slot 0 */
+    for (k = 0; k < 3; k++) {
+        uint32_t o = k == 2 ? 9u : k ? 3u : 0u;
+        M(0x0B00 + 16 * k + 0, 0);
+        M(0x0B00 + 16 * k + 4, (1u << 21) | (o << 9) | 0x1Bu);
+        M(0x0B00 + 16 * k + 8, 2u << 26);
+        M(0x0B00 + 16 * k + 12, (0xFu << 12) | (1u << 11) | (o << 3) | (k == 2 ? 1u : 0u));
+    }
+    M(0x1EA0, 0);                          /* PROGRAM_START */
+    M(0x1E94, 2);                          /* EXECUTION_MODE: program */
+    for (k = 0; k < 8; k++) {
+        float x0 = 16.0f + 48.0f * (float)k, y0 = 16.0f;
+        const float *d = c[k].d;
+        M(0x17FC, 8);                      /* BEGIN_END: QUADS */
+        vertex_uvw(x0, y0, d[0], d[1], d[2]);
+        vertex_uvw(x0 + 32.0f, y0, d[0], d[1], d[2]);
+        vertex_uvw(x0 + 32.0f, y0 + 32.0f, d[0], d[1], d[2]);
+        vertex_uvw(x0, y0 + 32.0f, d[0], d[1], d[2]);
+        M(0x17FC, 0);
+    }
+    M(0x1E94, 0);                          /* fixed function again */
+    M(0x1E70, 0);
+    M(0x1E60, 0);
+    M(0x1760 + 4 * 9, 0x02u);
+    M(0x1B0C, 0);
+    if (b->sync_guest)
+        b->sync_guest(BUF0, W * 4u, W, H);
+    for (k = 0; k < 8; k++) {
+        uint32_t got = px[32u * W + 32u + 48u * k], want = cube2d_texel(c[k].x, c[k].y);
+        if ((got & 0xFFFFFFu) != (want & 0xFFFFFFu)) {
+            bad++;
+            fprintf(stderr, "[backend-smoke] cube2d %s: direction %u (%g, %g, %g) 0x%08X"
+                    " want texel (%u, %u) 0x%08X\n", who, k, c[k].d[0], c[k].d[1], c[k].d[2],
+                    got, c[k].x, c[k].y, want);
+        }
+    }
+    nv2a_pb_set_backend(NULL);
+    surf_clip(BUF0, 0, 0, W, H);
+    fprintf(stderr, "[backend-smoke] cube2d %s: %u of 8 probes off %s\n", who, bad,
+            bad ? "FAIL" : "PASS");
+    return bad != 0;
+}
+
+/* Clears (xemu pgraph_get_clear_color, vk/draw.c): COLOR_CLEAR_VALUE is in
+ * the surface's own format, so a 16-bit surface takes its low half as it is;
+ * and CLEAR_SURFACE's R/G/B/A bits each clear their own channel. A 64x64
+ * linear surface at RTT0, cleared whole first, then by the case's mask; every
+ * pixel must hold `want` (16 or 32 bits). */
+static const struct clear_case {
+    const char *name;
+    uint32_t colour;            /* SET_SURFACE_FORMAT colour code */
+    uint32_t first, value, mask, want;
+} s_clear_cases[] = {
+    {"R5G6B5 value as is",          0x3, 0x0000u,     0xF81Fu,     0xF0, 0xF81Fu},
+    {"X1R5G5B5 value as is",        0x1, 0x0000u,     0x7C00u,     0xF0, 0x7C00u},
+    {"A8R8G8B8 G and A only",       0x8, 0xFF102030u, 0x00AABBCCu, 0xA0, 0x0010BB30u},
+    {"A8R8G8B8 R only",             0x8, 0xFF102030u, 0x00AABBCCu, 0x10, 0xFFAA2030u},
+    {"R5G6B5 G only",               0x3, 0xF81Fu,     0x07E0u,     0x20, 0xFFFFu},
+};
+
+static void clear_case_stream(const struct clear_case *c)
+{
+    uint32_t bpp = c->colour <= 3 ? 2u : 4u;
+    identity_composite();
+    M(0x0200, 64u << 16);
+    M(0x0204, 64u << 16);
+    M(0x0208, 0x00000120u | c->colour);    /* linear, Z24S8 */
+    M(0x020C, 64u * bpp);
+    M(0x0210, RTT0);
+    M(0x0214, 0x02400000u);
+    M(0x0304, 0);
+    M(0x1B0C, 0);
+    clear_rect(0, 0, 63, 63);
+    M(0x1D90, c->first);
+    M(0x1D94, 0xF0);
+    M(0x1D90, c->value);
+    M(0x1D94, c->mask);
+}
+
+/* Vertex-program arithmetic (xemu glsl/vsh-prog.c _MUL, vsh.c NaNToOne): a
+ * quad whose oD0 is "mul oD0, c[100].x, c[100].y" with c[100] = (0, inf):
+ * 0 times inf is 0, so black; then "mov oD0, c[101]" with c[101] all NaN:
+ * a NaN colour reads 1, so white. Into RTT1 cleared blue, the backend's
+ * centre pixel read back. Returns the failures. */
+static int vp_arith_case(const struct nv2a_pb_backend *b, const char *who)
+{
+    static const struct { const char *name; uint32_t w1, w2, want; } cs[3] = {
+        /* the control: MOV, const 100, A .yyyy, inf clamps to 1 */
+        {"inf colour is 1", (1u << 21) | (100u << 13) | 0x55u, 3u << 26, 0xFFFFFFu},
+        /* MUL, const 100, A .xxxx; A and B from the constant, B .yyyy */
+        {"0 * inf is 0", (2u << 21) | (100u << 13) | 0x00u,
+         (3u << 26) | (0x55u << 17) | (3u << 11), 0x000000u},
+        /* MOV, const 101, A .xyzw */
+        {"NaN colour is 1", (1u << 21) | (101u << 13) | 0x1Bu, 3u << 26, 0xFFFFFFu},
+    };
+    const float inf = 1.0f / 0.0f;
+    float nan_ = inf - inf;
+    int f = 0, k, a, n;
+    for (n = 0; n < 3; n++) {
+        uint32_t got;
+        static const uint32_t w4[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+        nv2a_pb_set_backend(b);
+        identity_composite();
+        M(0x0200, 64u << 16);
+        M(0x0204, 64u << 16);
+        M(0x0208, 0x00000128u);
+        M(0x020C, 256u);
+        M(0x0210, RTT1);
+        M(0x0214, 0x02400000u);
+        M(0x0304, 0);
+        M(0x1B0C, 0);
+        clear_rect(0, 0, 63, 63);
+        M(0x1D90, 0xFF0000FFu);
+        M(0x1D94, 0xF0);
+        for (a = 0; a < 16; a++)
+            M(0x1760 + 4 * a, a == 0 ? 0x42u : a == 3 ? 0x40u : 0x02u);
+        M(0x1EA4, 100);                        /* CONSTANT_LOAD: c[100], c[101] */
+        {
+            const float cv[8] = {0.0f, inf, 0.0f, 0.0f, nan_, nan_, nan_, nan_};
+            for (a = 0; a < 8; a++)                /* SET_TRANSFORM_CONSTANT[a] */
+                M(0x0B80 + 4 * (uint32_t)a, f2u(cv[a]));
+        }
+        M(0x1E9C, 0);                          /* PROGRAM_LOAD: slot 0 */
+        for (k = 0; k < 2; k++) {              /* mov oPos, v0; the case into oD0 */
+            M(0x0B00 + 16 * k + 0, 0);
+            M(0x0B00 + 16 * k + 4, k ? cs[n].w1 : (1u << 21) | 0x1Bu);
+            M(0x0B00 + 16 * k + 8, k ? cs[n].w2 : 2u << 26);
+            M(0x0B00 + 16 * k + 12, (0xFu << 12) | (1u << 11) | ((k ? 3u : 0u) << 3)
+                                    | (k == 1 ? 1u : 0u));
+        }
+        M(0x1EA0, 0);                          /* PROGRAM_START */
+        M(0x1E94, 2);                          /* EXECUTION_MODE: program */
+        quad_uv(8.0f, 8.0f, 56.0f, 56.0f, w4, NULL);
+        M(0x1E94, 0);
+        b->sync_guest(RTT1, 256, 64, 64);
+        got = ((const uint32_t *)guest(RTT1))[32 * 64 + 32] & 0xFFFFFFu;
+        fprintf(stderr, "[backend-smoke] vertex program %s: %-16s 0x%06X (want 0x%06X) %s\n",
+                who, cs[n].name, got, cs[n].want, got == cs[n].want ? "PASS" : "FAIL");
+        f += got != cs[n].want;
+    }
+    nv2a_pb_set_backend(NULL);
+    surf_clip(BUF0, 0, 0, W, H);
+    clear_rect(0, 0, W - 1, H - 1);
+    return f;
+}
+
+/* Point size (xemu glsl/vsh.c, vsh-ff.c): a pre-transformed point list
+ * under SET_POINT_SIZE 8 (64 eighths) covers 8 x 8 pixels; under point
+ * smooth (a sprite) the same. The CPU path draws no points, so the backend
+ * only. Returns the failures. */
+static int point_case(const struct nv2a_pb_backend *b, const char *who)
+{
+    int f = 0, smooth;
+    for (smooth = 0; smooth < 2; smooth++) {
+        uint32_t i, lit = 0;
+        int a;
+        memset(guest(RTT1), 0x55, 64u * 64u * 4u);
+        nv2a_pb_set_backend(b);
+        identity_composite();
+        M(0x0200, 64u << 16);
+        M(0x0204, 64u << 16);
+        M(0x0208, 0x00000128u);
+        M(0x020C, 256u);
+        M(0x0210, RTT1);
+        M(0x0214, 0x02400000u);
+        M(0x0304, 0);
+        M(0x1B0C, 0);
+        clear_rect(0, 0, 63, 63);
+        M(0x1D90, 0xFF000000u);
+        M(0x1D94, 0xF0);
+        for (a = 0; a < 16; a++)
+            M(0x1760 + 4 * a, a == 0 ? 0x42u : a == 3 ? 0x40u : 0x02u);
+        M(0x043C, 64u);                        /* SET_POINT_SIZE: 8 pixels */
+        M(0x031C, (uint32_t)smooth);           /* SET_POINT_SMOOTH_ENABLE */
+        M(0x17FC, 1);                          /* BEGIN_END: POINTS */
+        vertex_uv(32.0f, 32.0f, 0xFFFFFFFFu, NULL);
+        M(0x17FC, 0);
+        M(0x031C, 0);
+        M(0x043C, 8u);
+        b->sync_guest(RTT1, 256, 64, 64);
+        for (i = 0; i < 64u * 64u; i++)
+            lit += (((const uint32_t *)guest(RTT1))[i] & 0xFFFFFFu) == 0xFFFFFFu;
+        fprintf(stderr, "[backend-smoke] point %s%s: %u pixels lit (want 64; centre 0x%08X) %s\n", who,
+                smooth ? " sprite" : "", lit, ((const uint32_t *)guest(RTT1))[32 * 64 + 32],
+                lit == 64 ? "PASS" : "FAIL");
+        f += lit != 64;
+    }
+    nv2a_pb_set_backend(NULL);
+    surf_clip(BUF0, 0, 0, W, H);
+    clear_rect(0, 0, W - 1, H - 1);
+    return f;
+}
+
+/* Each case on the CPU path, or with b on that backend (`who`), written
+ * back. Returns the failures. */
+static int clear_cases(const struct nv2a_pb_backend *b, const char *who)
+{
+    int f = 0;
+    size_t n;
+    for (n = 0; n < sizeof s_clear_cases / sizeof s_clear_cases[0]; n++) {
+        const struct clear_case *c = &s_clear_cases[n];
+        uint32_t bpp = c->colour <= 3 ? 2u : 4u, i, bad = 0, got = 0;
+        memset(guest(RTT0), 0x55, 64u * 64u * 4u);
+        nv2a_pb_set_backend(b ? b : nv2a_pb_cpu_backend());
+        clear_case_stream(c);
+        if (b)
+            b->sync_guest(RTT0, 64u * bpp, 64, 64);
+        for (i = 0; i < 64u * 64u; i++) {
+            uint32_t v = bpp == 2 ? ((const uint16_t *)guest(RTT0))[i]
+                                  : ((const uint32_t *)guest(RTT0))[i];
+            if (v != c->want) {
+                if (!bad)
+                    got = v;
+                bad++;
+            }
+        }
+        fprintf(stderr, "[backend-smoke] clear %s: %-24s %u of 4096 off (first 0x%08X,"
+                " want 0x%08X) %s\n", who, c->name, bad, got, c->want,
+                bad ? "FAIL" : "PASS");
+        f += bad != 0;
+    }
+    nv2a_pb_set_backend(NULL);
+    surf_clip(BUF0, 0, 0, W, H);
+    clear_rect(0, 0, W - 1, H - 1);
+    return f;
+}
+
 static int poly_offset_case(const struct nv2a_pb_backend *b)
 {
     static const uint32_t col[2] = {0xFFFF0000u, 0xFF0000FFu};
@@ -1451,6 +2019,9 @@ int main(int argc, char **argv)
     int guard = argc > 1 && !strcmp(argv[1], "guard");
     int noalias = argc > 1 && !strcmp(argv[1], "noalias");
     int hdrsw = argc > 1 && !strcmp(argv[1], "hdrswitch");
+    int dxt = argc > 1 && !strcmp(argv[1], "dxt");
+    int vol = argc > 1 && !strcmp(argv[1], "volume");
+    int cube2d = argc > 1 && !strcmp(argv[1], "cube2d");
 
     setvbuf(stderr, NULL, _IONBF, 0);
     {
@@ -1461,6 +2032,18 @@ int main(int argc, char **argv)
         o.shader_cache = "none";
         nv2a_host_opts_set(&o);
     }
+#ifdef XBOXRECOMP_HAVE_VULKAN
+    if (argc > 1 && !strcmp(argv[1], "vshhw")) {
+        /* The hardware records through the backends' GLSL (vsh_hw_gpu.c). */
+        int f = vsh_hw_gpu(argc > 2 && !strcmp(argv[2], "-v"));
+        return f < 0 ? 77 : f ? 1 : 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "vshcost")) {
+        /* Not a test: typical programs' shaders, for RADV_DEBUG=shaders. */
+        int f = vsh_hw_cost();
+        return f < 0 ? 77 : f;
+    }
+#endif
     if (!which)
 #ifdef __APPLE__
         which = "metal";
@@ -1489,6 +2072,9 @@ int main(int argc, char **argv)
         fprintf(stderr, "[backend-smoke] FAIL: CPU clip clear or clear rect\n");
         failures++;
     }
+    /* And clears: the value in the surface's format, a channel mask. */
+    if (!guard && !noalias)
+        failures += clear_cases(NULL, "cpu");
     /* And the depth of a quad at the far plane. */
     if (!guard && !noalias)
         failures += far_quad_case(nv2a_pb_cpu_backend(), "cpu");
@@ -1527,6 +2113,42 @@ int main(int argc, char **argv)
 #ifdef HAVE_GPU
     if (hdrsw) {
         failures = hdr_switch_case(gpu);
+        return failures ? 1 : 0;
+    }
+    if (vol) {
+        failures = vol_case(gpu, which);
+#ifdef XBOXRECOMP_HAVE_VULKAN
+        if (nvr_backend())
+            failures += vol_case(nvr_backend(), "nvr");
+#endif
+        return failures ? 1 : 0;
+    }
+    if (cube2d) {
+        failures = cube2d_case(nv2a_pb_cpu_backend(), "cpu");
+        failures += cube2d_case(gpu, which);
+#ifdef XBOXRECOMP_HAVE_VULKAN
+        if (nvr_backend())
+            failures += cube2d_case(nvr_backend(), "nvr");
+#endif
+        return failures ? 1 : 0;
+    }
+    if (dxt) {
+        /* Tolerance: BC1-3 decode per D3D10 (Vulkan's BC formats): the
+         * endpoints exact, the 1/3 and 2/3 colours and DXT5's alpha steps
+         * within 3% of the range, ~8 of 255. */
+        uint32_t maxd = 0;
+        failures = dxt_case(gpu, dump, &maxd);
+        fprintf(stderr, "[backend-smoke] %s: %s DXT as BC, largest difference %u (tolerance 8)\n",
+                failures || maxd > 8 ? "FAIL" : "done", which, maxd);
+        failures += maxd > 8;
+#ifdef XBOXRECOMP_HAVE_VULKAN
+        if (nvr_backend()) {
+            int f = dxt_case(nvr_backend(), NULL, &maxd);
+            fprintf(stderr, "[backend-smoke] %s: nvr DXT as BC, largest difference %u (tolerance 8)\n",
+                    f || maxd > 8 ? "FAIL" : "done", maxd);
+            failures += f + (maxd > 8);
+        }
+#endif
         return failures ? 1 : 0;
     }
     if (guard && !G.metal) {
@@ -1613,6 +2235,24 @@ int main(int argc, char **argv)
         failures += poly_offset_case(gpu);
     if (gpu)
         failures += swizzled_case(gpu);
+    if (gpu)
+        failures += clear_cases(gpu, which);
+    if (gpu)
+        failures += point_case(gpu, which);
+    if (gpu)
+        failures += vp_arith_case(gpu, which);
+#ifdef XBOXRECOMP_HAVE_VULKAN
+    {   /* The native renderer draws clears its own way (nvr_on_clear). */
+        const struct nv2a_pb_backend *nvr = nvr_backend();
+        if (nvr) {
+            failures += clear_cases(nvr, "nvr");
+            failures += point_case(nvr, "nvr");
+            failures += vp_arith_case(nvr, "nvr");
+        }
+        else
+            fprintf(stderr, "[backend-smoke] no native renderer: its clears skipped\n");
+    }
+#endif
 #endif
     if (failures) {
         fprintf(stderr, "[backend-smoke] FAIL: %d of %d scenes\n", failures, SC_COUNT);

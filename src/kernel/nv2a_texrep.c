@@ -128,6 +128,19 @@ uint64_t nv2a_texrep_hash(const uint8_t *guest, uint32_t color, uint32_t w,
     return n ? nv2a_tex_hash(guest, n, NV2A_TEX_HASH_SEED) : 0;
 }
 
+int nv2a_texrep_candidate(uint32_t color, uint32_t w, uint32_t h)
+{
+    const struct nv2a_texrep_tex *tex = s_tex, *ht = s_ht;
+    unsigned n = s_n, hn = s_hn, i;
+    for (i = 0; i < n; i++)
+        if (tex[i].color == color && tex[i].width == w && tex[i].height == h)
+            return 1;
+    for (i = 0; i < hn; i++)
+        if (ht[i].color == color && ht[i].width == w && ht[i].height == h)
+            return 1;
+    return 0;
+}
+
 const uint32_t *nv2a_texrep_hires(const uint8_t *guest, uint32_t color, uint32_t w,
                                   uint32_t h, uint32_t pitch, unsigned *scale)
 {

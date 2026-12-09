@@ -77,7 +77,7 @@ static const char k_log_lines[] =
 
 static int capture_stub(const char *path, unsigned timeout_ms)
 {
-    static const char bmp[] = "BM-FAKE-FRAME-0123456789-not-text-/home/untouched";
+    static const char bmp[] = "BM-FAKE-FRAME-0123456789-not-text-/home/untouched"; /* audit: example */
     (void)timeout_ms;
     write_file(path, bmp, sizeof bmp);
     return 1;
@@ -576,7 +576,7 @@ static void test_report(void)
     /* The frame: as the capture wrote it, untouched by the redaction. */
     m = find("frame.bmp");
     CHECK(m && m->size == 50 && !memcmp(m->data, "BM-FAKE-FRAME", 13)
-          && mem_has(m->data, m->size, "/home/untouched"));
+          && mem_has(m->data, m->size, "/home/untouched")); /* audit: example */
 
     /* Small: three quarters of a megabyte of log went in. */
     CHECK(s_zip_n < 200u * 1024u);

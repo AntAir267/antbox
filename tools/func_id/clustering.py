@@ -16,7 +16,7 @@ from . import config
 
 
 def propagate_labels(functions, rw_results, crt_results, imm_refs, strings,
-                     verbose=False, sections=None):
+                     verbose=False, sections=None, xdk_results=None):
     """
     Propagate category labels through the call graph and by proximity.
 
@@ -29,6 +29,8 @@ def propagate_labels(functions, rw_results, crt_results, imm_refs, strings,
         verbose: Print progress info.
         sections: XBE section list from _parse_xbe_sections, for XDK-caller
             classification. Without it that pass is skipped.
+        xdk_results: XDK seeds (xdk_seeds.py), func_addr -> seed. Never
+            relabelled; a call to one counts as a call into its library.
 
     Returns:
         dict: func_addr (int) -> {
@@ -61,6 +63,9 @@ def propagate_labels(functions, rw_results, crt_results, imm_refs, strings,
         labels[addr] = info["category"]
     for addr, info in crt_results.items():
         labels[addr] = "crt"
+    xdk_results = xdk_results or {}
+    for addr, info in xdk_results.items():
+        labels[addr] = info["category"]
 
     # Build string ref map for game sub-classification
     string_refs = _build_string_ref_map(imm_refs, strings)
@@ -160,7 +165,7 @@ def propagate_labels(functions, rw_results, crt_results, imm_refs, strings,
 
     # XDK library section caller detection
     xdk_caller_count = _classify_xdk_callers(
-        sorted_addrs, labels, propagated, callees, sections
+        sorted_addrs, labels, propagated, callees, sections, xdk_results
     )
     if verbose:
         print(f"  XDK section callers: {xdk_caller_count} functions")
@@ -349,19 +354,29 @@ def _xdk_ranges(sections):
             if (cat := config.XDK_SECTION_CATEGORIES.get(s.get("name")))]
 
 
-def _classify_xdk_callers(sorted_addrs, labels, propagated, callees, sections):
+def _classify_xdk_callers(sorted_addrs, labels, propagated, callees, sections,
+                          xdk_results=None):
     """
     Classify unlabeled functions by which XDK library sections they call.
 
     Functions that call into D3D → game_render, DSOUND/WMADEC → game_audio,
     XMV → game_video, XONLINE/XNET → game_network, XPP → game_input.
 
-    With no section table there is nothing trustworthy to match against, so
-    this classifies nothing rather than guessing.
+    A call to an XDK seed counts by the seed's library, wherever it sits
+    (a title linked with LTCG keeps D3D in .text, out of any D3D section).
+
+    With no section table and no seeds there is nothing trustworthy to match
+    against, so this classifies nothing rather than guessing.
     """
+    from .xdk_seeds import LIB_CALLER_CATEGORY
     count = 0
     xdk_ranges = _xdk_ranges(sections)
-    if not xdk_ranges:
+    seed_cat = {}
+    for va, sd in (xdk_results or {}).items():
+        cat = LIB_CALLER_CATEGORY.get(sd.get("library", "").upper())
+        if cat:
+            seed_cat[va] = cat
+    if not xdk_ranges and not seed_cat:
         return 0
 
     for addr in sorted_addrs:
@@ -374,7 +389,13 @@ def _classify_xdk_callers(sorted_addrs, labels, propagated, callees, sections):
 
         # Check which XDK sections this function calls
         xdk_cats = {}
+        via_seed = False
         for target in callee_set:
+            if target in seed_cat:
+                cat = seed_cat[target]
+                xdk_cats[cat] = xdk_cats.get(cat, 0) + 1
+                via_seed = True
+                continue
             for lo, hi, cat in xdk_ranges:
                 if lo <= target < hi:
                     xdk_cats[cat] = xdk_cats.get(cat, 0) + 1
@@ -387,7 +408,7 @@ def _classify_xdk_callers(sorted_addrs, labels, propagated, callees, sections):
                 "category": best_cat,
                 "subcategory": best_cat.replace("game_", ""),
                 "confidence": 0.70,
-                "method": "xdk_caller",
+                "method": "xdk_seed_caller" if via_seed else "xdk_caller",
             }
             count += 1
 

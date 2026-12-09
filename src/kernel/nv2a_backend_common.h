@@ -190,6 +190,27 @@ static inline uint32_t nv2a_cube_face(const float c[3], float *s, float *t)
     return face;
 }
 
+/* A CUBEMAP stage given a 2D texture samples it at the direction's face
+ * coordinates, in [-1, 1] and not biased [verified: xemu #1622, PR #2472,
+ * glsl/psh.c remapCubeTo2D]: the face's s, and its t negated (xemu's turn
+ * of the faces), the z face where no axis is strictly the largest, as
+ * there. A zero direction gives (0, 0) (NV2A_TEXMODE_CUBE_2D; the GPU
+ * paths' rc_cube_2d is the same). */
+static inline void nv2a_cube_2d(const float c[3], float *s, float *t)
+{
+    float x = c[0], y = c[1], z = c[2];
+    float ax = fabsf(x), ay = fabsf(y), az = fabsf(z), ma, sc, tc;
+    if (ax > ay && ax > az) {
+        ma = ax; sc = x > 0 ? -z : z; tc = y;
+    } else if (ay > ax && ay > az) {
+        ma = ay; sc = x; tc = y > 0 ? -z : z;
+    } else {
+        ma = az; sc = z > 0 ? x : -x; tc = y;
+    }
+    *s = ma > 0.0f ? sc / ma : 0.0f;
+    *t = ma > 0.0f ? tc / ma : 0.0f;
+}
+
 /* Bytes from one cube-map face to the next: a face with all `levels` of
  * its levels, rounded up to the NV2A's 128-byte face alignment (xemu
  * texture.c). A linear face is `pitch` * h. */
@@ -298,6 +319,159 @@ static inline int nv2a_rt_overlap(uint32_t a, uint32_t an, uint32_t b, uint32_t 
     return an && bn && a < b + bn && b < a + an;
 }
 
+/* SET_SURFACE_FORMAT's anti-aliasing mode (bits 15:12) as the factors the
+ * surface is stored at: CENTER_1 1x1, CENTER_CORNER_2 2x1, SQUARE_OFFSET_4
+ * 2x2 [as xemu's pgraph_apply_anti_aliasing_factor, from memory]. The
+ * title's clips, clear rects and positions are in 1x pixels; the hardware
+ * scales them to the stored size. Test Drive: Eve of Destruction renders
+ * its races into a CENTER_CORNER_2 surface (format 0x1123, 640 wide drawn,
+ * pitch 2560) and samples it back as a 1280-wide texture. */
+static inline void nv2a_aa_factor(uint32_t surface_format, uint32_t *fx, uint32_t *fy)
+{
+    uint32_t aa = (surface_format >> 12) & 0xFu;
+    *fx = aa == 1u || aa == 2u ? 2u : 1u;
+    *fy = aa == 2u ? 2u : 1u;
+}
+
+/* The window clip as a draw applies it, in guest pixels at the surface's
+ * stored size (scaled by the anti-aliasing factor: the title sends 1x
+ * pixels). Eight windows, each min to max + 1; SET_WINDOW_CLIP_TYPE 0 keeps
+ * a fragment inside any window, 1 drops a fragment inside any [verified:
+ * xemu pgraph/glsl/psh.c window clip, pgraph.c SET_WINDOW_CLIP_*; the
+ * Window_clip hardware goldens, tests/hw_goldens]. A window with max < min
+ * holds nothing. Windows outside the surface clip are left out.
+ *
+ * bound is what the scissor can take of it (x1/y1 exclusive): in the
+ * inclusive mode the box around the windows, in the exclusive mode no
+ * limit. mode says what the scissor leaves to a per-fragment test: 0 none
+ * (no window set, an inclusive set whose box is one of its windows, as when
+ * a title sets window 0 alone, or an exclusive set with nothing on the
+ * surface), 1 inclusive, 2 exclusive; r[0..n) are then the windows tested
+ * (nv2a_win_clip_pass, and the Vulkan fragment shaders' D3D8_GLSL_WINCLIP). */
+struct nv2a_win_clip {
+    uint32_t mode, n;
+    uint32_t r[8][4];
+    uint32_t bound[4];
+};
+
+static inline void nv2a_win_clip(const struct nv2a_pb_gpu *g, struct nv2a_win_clip *w)
+{
+    uint32_t cx0 = g->clip_x, cy0 = g->clip_y;
+    uint32_t cx1 = g->clip_x + g->clip_w, cy1 = g->clip_y + g->clip_h;
+    uint32_t fx, fy, i, k;
+    int incl = !(g->win_clip_type & 1u), exact = 0;
+
+    w->mode = 0;
+    w->n = 0;
+    w->bound[0] = w->bound[1] = 0;
+    w->bound[2] = w->bound[3] = 0xFFFFFFFFu;
+    if (!g->win_clip_set)
+        return;
+    nv2a_aa_factor(g->format, &fx, &fy);
+    for (i = 0; i < 8; i++) {
+        uint32_t x0 = (g->win_clip_h[i] & 0xFFFu) * fx;
+        uint32_t x1 = (((g->win_clip_h[i] >> 16) & 0xFFFu) + 1u) * fx;
+        uint32_t y0 = (g->win_clip_v[i] & 0xFFFu) * fy;
+        uint32_t y1 = (((g->win_clip_v[i] >> 16) & 0xFFFu) + 1u) * fy;
+        if (x1 <= x0 || y1 <= y0 || x1 <= cx0 || x0 >= cx1 || y1 <= cy0 || y0 >= cy1)
+            continue;                       /* nothing of it on the surface */
+        for (k = 0; k < w->n; k++)          /* the same window twice: once */
+            if (w->r[k][0] == x0 && w->r[k][1] == y0 && w->r[k][2] == x1 && w->r[k][3] == y1)
+                break;
+        if (k < w->n)
+            continue;
+        if (!incl && x0 <= cx0 && y0 <= cy0 && x1 >= cx1 && y1 >= cy1) {
+            w->bound[2] = w->bound[3] = 0;  /* exclusive over the whole clip */
+            w->n = 0;
+            return;
+        }
+        w->r[w->n][0] = x0; w->r[w->n][1] = y0; w->r[w->n][2] = x1; w->r[w->n][3] = y1;
+        w->n++;
+    }
+    if (!incl) {
+        w->mode = w->n ? 2u : 0u;
+        return;
+    }
+    if (!w->n) {                            /* inclusive, no window on the surface */
+        w->bound[2] = w->bound[3] = 0;
+        return;
+    }
+    w->bound[0] = w->bound[1] = 0xFFFFFFFFu;
+    w->bound[2] = w->bound[3] = 0;
+    for (k = 0; k < w->n; k++) {
+        if (w->r[k][0] < w->bound[0]) w->bound[0] = w->r[k][0];
+        if (w->r[k][1] < w->bound[1]) w->bound[1] = w->r[k][1];
+        if (w->r[k][2] > w->bound[2]) w->bound[2] = w->r[k][2];
+        if (w->r[k][3] > w->bound[3]) w->bound[3] = w->r[k][3];
+    }
+    for (k = 0; k < w->n; k++)
+        if (!memcmp(w->r[k], w->bound, sizeof w->bound))
+            exact = 1;                      /* one window holds the others */
+    w->mode = exact ? 0u : 1u;
+}
+
+/* Whether pixel (x, y), stored pixels, survives a window clip with mode 1
+ * or 2 (nv2a_win_clip). */
+static inline int nv2a_win_clip_pass(const struct nv2a_win_clip *w, uint32_t x, uint32_t y)
+{
+    uint32_t k;
+    for (k = 0; k < w->n; k++)
+        if (x >= w->r[k][0] && x < w->r[k][2] && y >= w->r[k][1] && y < w->r[k][3])
+            return w->mode == 1u;
+    return w->mode != 1u;
+}
+
+/* What a draw may touch, in guest pixels at the surface's stored size,
+ * r = {x0, y0, x1, y1} with x1/y1 exclusive: the surface clip, bounded by
+ * what a scissor can take of the window clip (nv2a_win_clip's bound). 0
+ * when nothing is left. *wc, when given, is the window clip, whose mode
+ * says whether a per-fragment test is still owed. */
+static inline int nv2a_draw_rect_wc(const struct nv2a_pb_gpu *g, uint32_t r[4],
+                                    struct nv2a_win_clip *wc)
+{
+    struct nv2a_win_clip local, *w = wc ? wc : &local;
+    uint32_t x0 = g->clip_x, y0 = g->clip_y;
+    uint32_t x1 = g->clip_x + g->clip_w, y1 = g->clip_y + g->clip_h;
+
+    nv2a_win_clip(g, w);
+    if (w->bound[0] > x0) x0 = w->bound[0];
+    if (w->bound[1] > y0) y0 = w->bound[1];
+    if (w->bound[2] < x1) x1 = w->bound[2];
+    if (w->bound[3] < y1) y1 = w->bound[3];
+    if (x0 >= x1 || y0 >= y1)
+        return 0;
+    r[0] = x0; r[1] = y0; r[2] = x1; r[3] = y1;
+    return 1;
+}
+
+static inline int nv2a_draw_rect(const struct nv2a_pb_gpu *g, uint32_t r[4])
+{
+    return nv2a_draw_rect_wc(g, r, (struct nv2a_win_clip *)0);
+}
+
+/* The window clip for the Vulkan fragment shaders (D3D8_GLSL_WINCLIP): the
+ * windows of *w scaled from guest pixels (gw x gh) to the host target
+ * (hw x hh) as the scissor is, win[k] = {x0, y0, x1, y1}, and ctl = {mode,
+ * n, 0, 0}; mode 0 leaves the shader's test off. */
+static inline void nv2a_win_clip_host(const struct nv2a_win_clip *w, uint32_t gw, uint32_t gh,
+                                      uint32_t hw, uint32_t hh, float win[8][4], uint32_t ctl[4])
+{
+    uint32_t k;
+    ctl[0] = gw && gh ? w->mode : 0u;
+    ctl[1] = w->n;
+    ctl[2] = ctl[3] = 0;
+    for (k = 0; k < 8; k++) {
+        if (k < w->n && ctl[0]) {
+            win[k][0] = (float)((uint64_t)w->r[k][0] * hw / gw);
+            win[k][1] = (float)((uint64_t)w->r[k][1] * hh / gh);
+            win[k][2] = (float)((uint64_t)w->r[k][2] * hw / gw);
+            win[k][3] = (float)((uint64_t)w->r[k][3] * hh / gh);
+        } else {
+            win[k][0] = win[k][1] = win[k][2] = win[k][3] = 0.0f;
+        }
+    }
+}
+
 /* What a colour clear covers, in guest pixels, box = {x0, y0, x1, y1} with
  * x1/y1 exclusive: the surface clip, bounded by the clear rect once the title
  * has set one (inclusive max, as xemu reads it), clamped to a w x h target.
@@ -310,8 +484,11 @@ static inline int nv2a_clear_box(const struct nv2a_pb_gpu *g, uint32_t w, uint32
     uint32_t ax = g->clip_x, ay = g->clip_y;
     uint32_t bx = g->clip_x + g->clip_w, by = g->clip_y + g->clip_h;
     if (g->clear_rect_set) {
+        uint32_t fx, fy;
         uint32_t rx0 = g->clear_rect_h & 0xFFFFu, rx1 = (g->clear_rect_h >> 16) + 1u;
         uint32_t ry0 = g->clear_rect_v & 0xFFFFu, ry1 = (g->clear_rect_v >> 16) + 1u;
+        nv2a_aa_factor(g->format, &fx, &fy);     /* the rect is in 1x pixels */
+        rx0 *= fx; rx1 *= fx; ry0 *= fy; ry1 *= fy;
         if (rx0 > ax) ax = rx0;
         if (ry0 > ay) ay = ry0;
         if (rx1 < bx) bx = rx1;
@@ -326,6 +503,123 @@ static inline int nv2a_clear_box(const struct nv2a_pb_gpu *g, uint32_t w, uint32
     box[2] = bx;
     box[3] = by;
     return 1;
+}
+
+/* SET_COLOR_CLEAR_VALUE as RGBA in 0..1 for a surface of SET_SURFACE_FORMAT
+ * `surface_format`. The value is already in the surface's own format: a
+ * 16-bit surface takes its low half as 1:5:5:5 or 5:6:5, not A8R8G8B8
+ * reduced (reducing it again turned white 0xFFFF cyan). Alpha as xemu: 0 for
+ * the Z (zero-filled) X formats, the 7 bits under a forced top bit for
+ * X1A7R8G8B8, 1 where the surface has none [verified: xemu
+ * pgraph/pgraph.c pgraph_get_clear_color; the 16-bit read as found by
+ * danillogical/xboxrecomp e7c2efb, MIT, after jsrf-recomp e2e739c].
+ * B8, G8B8 and codes xemu does not clear keep the A8R8G8B8 reading AntBox
+ * had [guess: xemu asserts on them]. */
+static inline void nv2a_clear_rgba(uint32_t surface_format, uint32_t v, float rgba[4])
+{
+    switch (surface_format & 0xFu) {
+    case 0x1: case 0x2:                         /* X1R5G5B5 (Z, O) */
+        rgba[0] = (float)((v >> 10) & 0x1Fu) / 31.0f;
+        rgba[1] = (float)((v >> 5) & 0x1Fu) / 31.0f;
+        rgba[2] = (float)(v & 0x1Fu) / 31.0f;
+        break;
+    case 0x3:                                   /* R5G6B5 */
+        rgba[0] = (float)((v >> 11) & 0x1Fu) / 31.0f;
+        rgba[1] = (float)((v >> 5) & 0x3Fu) / 63.0f;
+        rgba[2] = (float)(v & 0x1Fu) / 31.0f;
+        break;
+    default:
+        rgba[0] = (float)((v >> 16) & 0xFFu) / 255.0f;
+        rgba[1] = (float)((v >> 8) & 0xFFu) / 255.0f;
+        rgba[2] = (float)(v & 0xFFu) / 255.0f;
+        break;
+    }
+    switch (surface_format & 0xFu) {
+    case 0x1: case 0x4:                         /* X1R5G5B5_Z1R5G5B5, X8R8G8B8_Z8R8G8B8 */
+        rgba[3] = 0.0f;
+        break;
+    case 0x6:                                   /* X1A7R8G8B8_Z1A7R8G8B8 */
+        rgba[3] = (float)((v >> 24) & 0x7Fu) / 255.0f;
+        break;
+    case 0x7:                                   /* X1A7R8G8B8_O1A7R8G8B8 */
+        rgba[3] = (float)(0x80u | ((v >> 24) & 0x7Fu)) / 255.0f;
+        break;
+    case 0x8:                                   /* A8R8G8B8 */
+        rgba[3] = (float)(v >> 24) / 255.0f;
+        break;
+    case 0x2: case 0x3: case 0x5:               /* no alpha in the surface */
+        rgba[3] = 1.0f;
+        break;
+    default:                                    /* as before (see above) */
+        rgba[3] = (float)(v >> 24) / 255.0f;
+        break;
+    }
+}
+
+/* CLEAR_SURFACE's colour bits (R 0x10, G 0x20, B 0x40, A 0x80): each clears
+ * its own channel only, the others keep what they hold [verified: xemu
+ * pgraph/gl/draw.c glColorMask per bit, vk/draw.c a colour write mask per
+ * bit]. As the bits of a pixel of the surface's colour format, for a clear
+ * written into memory: pixel = (old & ~mask) | (value & mask). The X bit of
+ * X1R5G5B5 goes with A [guess: it is where a 1:5:5:5 alpha would be]. */
+static inline uint32_t nv2a_clear_pixel_mask(uint32_t surface_format, uint32_t param)
+{
+    uint32_t r, g, b, a;
+    switch (surface_format & 0xFu) {
+    case 0x1: case 0x2:  r = 0x7C00u; g = 0x03E0u; b = 0x001Fu; a = 0x8000u; break;
+    case 0x3:            r = 0xF800u; g = 0x07E0u; b = 0x001Fu; a = 0;       break;
+    case 0x9:            r = 0;       g = 0;       b = 0xFFu;   a = 0;       break;
+    case 0xA: case 0xB:  r = 0;       g = 0xFF00u; b = 0x00FFu; a = 0;       break;
+    default:             r = 0x00FF0000u; g = 0x0000FF00u; b = 0x000000FFu;
+                         a = 0xFF000000u; break;
+    }
+    return ((param & 0x10u) ? r : 0) | ((param & 0x20u) ? g : 0)
+         | ((param & 0x40u) ? b : 0) | ((param & 0x80u) ? a : 0);
+}
+
+/* A host pixel (A8R8G8B8) as a 16-bit surface of colour code `cfmt` keeps it,
+ * and back: G8B8 (0xA) its green and blue bytes, G high; X1R5G5B5 (1, 2)
+ * 1:5:5:5, the X bit 0 for the Z1 code and 1 for the O1 one [guess: by their
+ * names; xemu clears the Z1 alpha to 0 and the O1 one to 1]; anything else
+ * R5G6B5. Unpacked with the top bits copied down (x * 527 + 23 >> 6 is
+ * x * 255 / 31 rounded), alpha 1 but G8B8's. */
+static inline uint16_t nv2a_px16_pack(uint32_t cfmt, uint32_t c)
+{
+    switch (cfmt & 0xFu) {
+    case 0xA:
+        return (uint16_t)(c & 0xFFFFu);
+    case 0x1: case 0x2:
+        return (uint16_t)(((cfmt & 0xFu) == 0x2 ? 0x8000u : 0) | ((c >> 9) & 0x7C00u)
+                          | ((c >> 6) & 0x03E0u) | ((c >> 3) & 0x001Fu));
+    default:
+        return (uint16_t)(((c >> 8) & 0xF800u) | ((c >> 5) & 0x07E0u) | ((c >> 3) & 0x001Fu));
+    }
+}
+
+static inline uint32_t nv2a_px16_unpack(uint32_t cfmt, uint16_t v)
+{
+    uint32_t r, g, b;
+    switch (cfmt & 0xFu) {
+    case 0xA:
+        return 0xFF000000u | v;
+    case 0x1: case 0x2:
+        r = (((v >> 10) & 0x1Fu) * 527u + 23u) >> 6;
+        g = (((v >> 5) & 0x1Fu) * 527u + 23u) >> 6;
+        break;
+    default:
+        r = (((v >> 11) & 0x1Fu) * 527u + 23u) >> 6;
+        g = (((v >> 5) & 0x3Fu) * 259u + 33u) >> 6;
+        break;
+    }
+    b = ((v & 0x1Fu) * 527u + 23u) >> 6;
+    return 0xFF000000u | (r << 16) | (g << 8) | b;
+}
+
+/* A CLEAR_SURFACE that clears every colour channel: one plain clear does.
+ * Some but not all: a draw with a colour write mask has to (as xemu). */
+static inline int nv2a_clear_all_channels(uint32_t param)
+{
+    return (param & 0xF0u) == 0xF0u;
 }
 
 static inline uint8_t nv2a_clamp255(int x)
@@ -503,6 +797,33 @@ void nv2a_tex_decode(const uint8_t *mem, uint32_t fmt, uint32_t w, uint32_t h,
                      uint32_t pal_len, uint32_t *out);
 
 /* ------------------------------------------------------------------------ */
+/* Volume textures (FORMAT DIMENSIONALITY 3)                                  */
+/* ------------------------------------------------------------------------ */
+
+/* A volume's levels follow one another, each w x h x d halved per level
+ * (none below 1) [verified: xemu pgraph/vk/texture.c, the dimensionality 3
+ * upload]. A swizzled level is one box in Z order, x, y and z taking an
+ * address bit each in turn (xbox_swizzle_masks_3d). A DXT level is the
+ * blocks of every slice, in groups of four slices: within a group block row,
+ * then block column, then slice [verified: xemu pgraph/s3tc.c
+ * s3tc_decompress_3d], so bw * bh * d blocks. Decoded, a level is d slices
+ * of h rows of w texels (A8R8G8B8), slice 0 first. Linear formats have no
+ * volume form (xemu asserts so): 0 bytes, nothing decoded. */
+uint32_t nv2a_tex_volume_level_bytes(uint32_t fmt, uint32_t w, uint32_t h, uint32_t d);
+uint32_t nv2a_tex_volume_extent(uint32_t fmt, uint32_t w, uint32_t h, uint32_t d,
+                                uint32_t levels);
+size_t   nv2a_tex_volume_texels(uint32_t w, uint32_t h, uint32_t d, uint32_t levels);
+/* One level into out; returns its bytes in guest memory (0: not a format a
+ * volume can have, out untouched). */
+uint32_t nv2a_tex_decode_volume_level(const uint8_t *mem, uint32_t fmt, uint32_t w,
+                                      uint32_t h, uint32_t d, const uint32_t *pal,
+                                      uint32_t pal_len, uint32_t *out);
+/* Every level, each packed after the one before (nv2a_tex_volume_texels). */
+void nv2a_tex_decode_volume(const uint8_t *mem, uint32_t fmt, uint32_t w, uint32_t h,
+                            uint32_t d, uint32_t levels, const uint32_t *pal,
+                            uint32_t pal_len, uint32_t *out);
+
+/* ------------------------------------------------------------------------ */
 /* Texture stages                                                            */
 /* ------------------------------------------------------------------------ */
 
@@ -518,6 +839,9 @@ struct nv2a_stage {
                                  * the memory layout, whatever is sampled */
     int      cube;              /* FORMAT CUBEMAP_ENABLE: six faces      */
     uint32_t dims;              /* FORMAT DIMENSIONALITY: 1, 2 or 3      */
+    uint32_t depth;             /* a volume's (dims 3, size from format):
+                                 * 1 << BASE_SIZE_P; else 1             */
+    uint32_t addr_p;            /* SET_TEXTURE_ADDRESS P (r) wrap mode   */
     int      valid;
     int      on;        /* CONTROL0 enable as used (never-set stage 0 counts on) */
     int      mode;      /* 0 none, 1 2D, 4 pass-through, other: sampled as 2D */
@@ -1020,6 +1344,14 @@ void nv2a_ps_consts_fill(const struct nv2a_pb_vsh *v,
 struct nv2a_vp_consts {
     float    c[12];
     uint32_t u[8];
+    /* Points (xemu glsl/vsh.c, vsh-ff.c): pt.x the size in guest pixels
+     * when no formula applies, pt.z the host render scale (the backend's:
+     * 1 from the fill); pt_ctl.x 0 that size, 1 the program's oPts.x,
+     * 2 SET_POINT_PARAMS' formula on oPts.x as the eye distance (the
+     * fixed-function program, NV2A_FFP_EYE_DIST); pp the eight params. */
+    float    pt[4];
+    uint32_t pt_ctl[4];
+    float    pp[8];
 };
 
 void nv2a_vp_consts_fill(const struct nv2a_pb_vsh *v, uint32_t surface_format,

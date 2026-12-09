@@ -7,6 +7,11 @@ kernel imports, library versions, and certificate data.
 
 Usage:
     python xbe_parser.py <path_to_xbe> [--extract-sections <output_dir>]
+                         [--json <file>] [--game-dir <dir>]
+
+The report also gives the XDK build of each library and the engines and
+middleware the XBE's markers show (ident.py, middleware.json); --game-dir
+adds markers found in the game's disc files.
 """
 
 import struct
@@ -940,7 +945,17 @@ def format_timestamp(ts: int) -> str:
         return f"0x{ts:08X}"
 
 
-def print_xbe_info(xbe: XBEFile):
+def _ident():
+    """tools/xbe_parser/ident.py, as a package module or beside this file."""
+    try:
+        from . import ident
+    except ImportError:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import ident
+    return ident
+
+
+def print_xbe_info(xbe: XBEFile, game_dir: Optional[str] = None):
     h = xbe.header
     c = xbe.certificate
 
@@ -983,6 +998,11 @@ def print_xbe_info(xbe: XBEFile):
     print(f"\n--- Libraries ({len(xbe.libraries)}) ---")
     for lib in xbe.libraries:
         print(f"  {lib.name:<12} {lib.major}.{lib.minor}.{lib.build}  flags=0x{lib.flags:04X}")
+
+    ident = _ident()
+    print(f"\n--- XDK and middleware ---")
+    for line in ident.format_report(ident.identify(xbe, game_dir)):
+        print(line)
 
     print(f"\n--- Kernel Imports ({len(xbe.kernel_imports)}) ---")
     # Group by prefix
@@ -1044,9 +1064,10 @@ def print_xbe_info(xbe: XBEFile):
 # JSON Export
 # ============================================================
 
-def export_json(xbe: XBEFile, output_path: str):
+def export_json(xbe: XBEFile, output_path: str, game_dir: Optional[str] = None):
     """Export XBE analysis to JSON for use by other tools."""
     import json
+    ident = _ident().identify(xbe, game_dir)
 
     data = {
         "title": xbe.certificate.title_name,
@@ -1092,7 +1113,12 @@ def export_json(xbe: XBEFile, output_path: str):
             "index_addr": f"0x{xbe.tls.tls_index_addr:08X}",
             "zero_fill_size": xbe.tls.zero_fill_size,
         } if xbe.tls else None,
+        # ident.py: the XDK build of each library, engines and middleware
+        "xdk": ident["xdk"],
+        "middleware": ident["middleware"],
     }
+    if "game_dir" in ident:
+        data["game_dir"] = ident["game_dir"]
 
     with open(output_path, 'w') as f:
         json.dump(data, f, indent=2)
@@ -1104,7 +1130,7 @@ def export_json(xbe: XBEFile, output_path: str):
 # Main
 # ============================================================
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(
         description="XBE (Xbox Executable) Parser for the Xbox Static Recompilation Project"
     )
@@ -1115,8 +1141,11 @@ def main():
                         help="Export analysis to JSON file")
     parser.add_argument("--quiet", action="store_true",
                         help="Suppress console output")
+    parser.add_argument("--game-dir", metavar="DIR",
+                        help="Also scan the game's folder for engine markers in "
+                             "disc files (Unreal packages)")
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if not os.path.exists(args.xbe_path):
         print(f"Error: File not found: {args.xbe_path}", file=sys.stderr)
@@ -1126,10 +1155,10 @@ def main():
     xbe = xbe_parser.parse()
 
     if not args.quiet:
-        print_xbe_info(xbe)
+        print_xbe_info(xbe, args.game_dir)
 
     if args.json:
-        export_json(xbe, args.json)
+        export_json(xbe, args.json, args.game_dir)
 
     if args.extract_sections:
         print(f"\nExtracting sections to: {args.extract_sections}")

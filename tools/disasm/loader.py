@@ -101,10 +101,27 @@ class BinaryImage:
         return None
 
     def read_bytes_at_va(self, va: int, size: int) -> Optional[bytes]:
-        """Read bytes at a virtual address."""
+        """Read bytes at a virtual address.
+
+        A read that runs past a section's raw data continues in its zero fill
+        (virtual_size beyond raw_size), which is what the XBE loader maps
+        there, and stops at the section's virtual end, so the result can be
+        shorter than size. It used to continue into whatever the file held
+        next -- another section's bytes -- so an instruction straddling the
+        raw end decoded from the wrong bytes.
+        """
         off = self.va_to_file_offset(va)
         if off is None:
             return None
+        sec = (self.get_section_at_va(va)
+               if va >= self.base_address + 0x1000 else None)
+        if sec is not None:
+            in_sec = va - sec.virtual_addr
+            raw_left = sec.raw_size - in_sec
+            if size > raw_left:
+                raw = self.raw_data[off:off + raw_left]
+                zeros = min(size, sec.virtual_size - in_sec) - raw_left
+                return raw + b"\x00" * max(zeros, 0)
         end = off + size
         if end > len(self.raw_data):
             return None
@@ -113,13 +130,31 @@ class BinaryImage:
     def read_u32_at_va(self, va: int) -> Optional[int]:
         """Read a 32-bit unsigned integer at a virtual address."""
         data = self.read_bytes_at_va(va, 4)
-        if data is None:
+        if data is None or len(data) < 4:
             return None
         return struct.unpack_from('<I', data)[0]
 
     def get_section_data(self, section: SectionInfo) -> bytes:
         """Get the raw bytes for a section."""
         return self.raw_data[section.raw_addr:section.raw_addr + section.raw_size]
+
+    def get_decode_data(self, section: SectionInfo) -> bytes:
+        """The section's raw bytes plus enough of its zero fill to decode.
+
+        The XBE loader zero-fills a section from raw_size to virtual_size, and
+        a function can end in an instruction whose last bytes lie in that
+        fill (the linker trims trailing zeros from the raw data): decoding
+        only raw_size bytes lost that instruction, and the function ran off
+        its end. Up to 15 bytes (the longest x86 instruction, less one) of
+        the fill are appended, for decoding only: callers must still start
+        nothing at or past raw_size, where zeros decode as phantom
+        `add [eax], al` functions (see get_code_sections).
+
+        Same idea as hk21x/XboxXBERecomp 41ac590 (MIT); written here.
+        """
+        data = self.get_section_data(section)
+        pad = min(15, section.virtual_size - section.raw_size)
+        return data + b"\x00" * pad if pad > 0 else data
 
     def get_kernel_import_at_thunk(self, thunk_addr: int) -> Optional[KernelImport]:
         """Look up a kernel import by its thunk address."""

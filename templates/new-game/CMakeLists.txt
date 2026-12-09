@@ -71,6 +71,11 @@ add_executable(${PROJECT_NAME} WIN32
 # Link against the xboxrecomp umbrella target (all 6 runtime libraries)
 target_link_libraries(${PROJECT_NAME} PRIVATE xboxrecomp)
 
+# MinGW only (a no-op elsewhere): fail the build if GCC made the generated
+# code read a thread-local register or the x87 stack through its global
+# address, i.e. the TLS template (cmake/check_tls_refs.cmake).
+xboxrecomp_check_tls_refs(${PROJECT_NAME})
+
 # Include paths for generated recomp headers
 target_include_directories(${PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src

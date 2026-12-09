@@ -288,3 +288,65 @@ void recomp_regs_mismatch(const char *reg, const char *func, int line,
         fflush(stderr);
     }
 }
+
+/* --reg-verify: a function returned with g_ebp or g_seh_ebp not as it found
+ * them (RECOMP_EBP_RET). Each function is said once, at its first change, so
+ * the SEH helpers -- which change them on purpose, hundreds of thousands of
+ * times -- cannot hide the one that should not (MM3, 2026-11-25). The total
+ * is said at powers of two. */
+extern RECOMP_TLS uint32_t g_ebp, g_seh_ebp;
+void recomp_ebp_changed(const char *func, int line, uint32_t ebp_in,
+                        uint32_t seh_in)
+{
+    enum { SEEN = 1024 };
+    static const char *seen[SEEN];  /* __func__ is one pointer per function */
+    static int nseen;
+    static long count;              /* a diagnostic: a lost count is fine */
+    long n = ++count;
+    int i, fresh = 1;
+
+    for (i = 0; i < nseen; i++)
+        if (seen[i] == func) { fresh = 0; break; }
+    if (fresh && nseen < SEEN)
+        seen[nseen++] = func;
+    if (fresh) {
+        fprintf(stderr, "[REGS] ebp changed (function %d): %s returns (generated line %d):"
+                        " ebp 0x%08X -> 0x%08X, seh_ebp 0x%08X -> 0x%08X\n", nseen,
+                func, line, (unsigned)ebp_in, (unsigned)g_ebp,
+                (unsigned)seh_in, (unsigned)g_seh_ebp);
+        fflush(stderr);
+    } else if ((n & (n - 1)) == 0) {
+        fprintf(stderr, "[REGS] ebp changed: %ld returns so far, %d functions\n",
+                n, nseen);
+        fflush(stderr);
+    }
+}
+
+/* -DRECOMP_PLAIN_MEM_GUARD (recomp_types.h): a lifted function in the title's
+ * own code, built with plain guest memory (--plain-mem), touched the device
+ * window. Plain accesses there are not ordered, so each such function is a
+ * reason to keep that game on volatile memory or to move the function into
+ * the volatile set. Said once per function, the total at powers of two. */
+void recomp_plain_mem_guard_hit(const char *func, uint32_t addr)
+{
+    enum { SEEN = 1024 };
+    static const char *seen[SEEN];  /* __func__ is one pointer per function */
+    static int nseen;
+    static long count;              /* a diagnostic: a lost count is fine */
+    long n = ++count;
+    int i, fresh = 1;
+
+    for (i = 0; i < nseen; i++)
+        if (seen[i] == func) { fresh = 0; break; }
+    if (fresh && nseen < SEEN)
+        seen[nseen++] = func;
+    if (fresh) {
+        fprintf(stderr, "[PLAINMEM] %s touches device address 0x%08X with plain"
+                        " accesses (function %d)\n", func, (unsigned)addr, nseen);
+        fflush(stderr);
+    } else if ((n & (n - 1)) == 0) {
+        fprintf(stderr, "[PLAINMEM] %ld device accesses so far, %d functions\n",
+                n, nseen);
+        fflush(stderr);
+    }
+}

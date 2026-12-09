@@ -21,7 +21,7 @@ import unittest
 from pathlib import Path
 
 from . import config
-from .translator import FunctionTranslator, _localize_registers
+from .translator import FunctionTranslator, _localize_registers, _verify_ebp_contract
 
 _ROOT = Path(__file__).resolve().parents[2]
 BASE = 0x00011000
@@ -86,6 +86,10 @@ static int s_mismatches;
 void recomp_regs_mismatch(const char *reg, const char *func, int line,
                           uint32_t local, uint32_t global)
 { (void)reg; (void)func; (void)line; (void)local; (void)global; s_mismatches++; }
+void recomp_ebp_changed(const char *func, int line, uint32_t ebp_in,
+                        uint32_t seh_in)
+{ printf("ebp changed in %s line %d\n", func, line); (void)ebp_in; (void)seh_in;
+  s_mismatches++; }
 @DECLS@
 @BODIES@
 int main(void) {
@@ -204,6 +208,10 @@ class RegLocalsTest(unittest.TestCase):
     def test_verify_finds_no_skipped_register_out_of_step(self):
         """--reg-verify checks every register a narrowed write-back skips."""
         c = "\n".join(self._translate(True, verify=True).values())
+        # ...and that each function leaves g_ebp/g_seh_ebp as found: an entry
+        # snapshot, and a check before every return.
+        self.assertEqual(c.count("RECOMP_EBP_ENTRY();"), len(_FUNCS), c)
+        self.assertNotRegex(c, r"(?<!RECOMP_EBP_RET\(\); )return;", c)
         self.assertIn("RECOMP_REGS_SKIPPED(", c)
         self.assertEqual("eax=117 ebx=16 ecx=100 esi=55 edi=66 esp=8000",
                          self._run(True, verify=True))
@@ -270,6 +278,19 @@ class EbpPublishNarrowingTest(unittest.TestCase):
         ]
         out = self._run(lines)
         self.assertEqual(lines[2], out[2])
+
+    def test_ebp_contract_wraps_every_return(self):
+        out = _verify_ebp_contract([
+            "void f(void)", "{", "    uint32_t eax = g_eax;",
+            "    if (_flags) return;",
+            "    { g_eax = eax; sub_1(); return; }",
+            "    #define X() do { return; } while (0)",
+            "}"])
+        self.assertEqual("    RECOMP_EBP_ENTRY();", out[2])
+        self.assertEqual("    if (_flags) { RECOMP_EBP_RET(); return; }", out[4])
+        self.assertEqual("    { g_eax = eax; sub_1(); { RECOMP_EBP_RET(); return; } }",
+                         out[5])
+        self.assertEqual("    #define X() do { return; } while (0)", out[6])
 
     def test_verify_checks_what_it_drops(self):
         out = self._run(["    ebp = g_ebp;", "    g_ebp = ebp;"], verify=True)

@@ -146,7 +146,7 @@ static uint64_t s_window_presents;   /* frames sent to the window (slot or readb
  * The asserts pin the C structs (nv2a_backend_common.h) to that layout. */
 
 /* VpConsts (MSL): float4 c[3]; uint4 u[2]; */
-_Static_assert(sizeof(struct nv2a_vp_consts) == 80, "nv2a_vp_consts is not 5 x 16 bytes");
+_Static_assert(sizeof(struct nv2a_vp_consts) == 144, "nv2a_vp_consts is not 9 x 16 bytes");
 /* A program's c[] (MSL constant float4 *c, buffer 1) is v->c as it is. */
 _Static_assert(sizeof(((struct nv2a_pb_vsh *)0)->c) == NV2A_VS_MAX_CONSTANTS * 16,
                "vertex constants are not 192 float4");
@@ -1374,10 +1374,11 @@ static void metal_on_clear(uint32_t param)
         rt = surface();
         if (!rt || !nv2a_clear_box(g, rt->w, rt->h, b))
             return;
-        c[0] = (double)((g->clear_color >> 16) & 0xFF) / 255.0;
-        c[1] = (double)((g->clear_color >> 8) & 0xFF) / 255.0;
-        c[2] = (double)(g->clear_color & 0xFF) / 255.0;
-        c[3] = (double)(g->clear_color >> 24) / 255.0;
+        {   /* the value is in the surface's format (nv2a_clear_rgba) */
+            float f[4];
+            nv2a_clear_rgba(g->format, g->clear_color, f);
+            c[0] = f[0]; c[1] = f[1]; c[2] = f[2]; c[3] = f[3];
+        }
         s_clears++;
         if (b[0] == 0 && b[1] == 0 && b[2] == rt->w && b[3] == rt->h) {
             begin_encoder(rt, 1, c);
@@ -3901,11 +3902,14 @@ static id<MTLFunction> fs_select(const struct nv2a_pb_vsh *v, uint64_t *fid)
             m = 5;          /* CLIPPLANE reads 0, not NONE's (0, 0, 0, 1) */
         else if (m == 3 && s_stage[n].cube)
             m = 3;          /* CUBEMAP: a texturecube (cube_bind) */
+        else if (m == 3)
+            m = NV2A_TEXMODE_CUBE_2D;   /* CUBEMAP with a 2D texture (xemu #1622) */
         else if ((m == 6 || m == 7) && n > 0)
             ;               /* BUMPENVMAP(_LUM): offset by the previous stage */
         else if (m && m != 4) m = 1;
         modes |= m << (5 * n);
-        if (m == 1 || m == 6 || m == 7)   /* 2D sampling; a cube's faces may be targets */
+        /* 2D sampling; a cube's faces may be targets */
+        if (m == 1 || m == 6 || m == 7 || m == NV2A_TEXMODE_CUBE_2D)
             signs |= (uint32_t)nv2a_tex_signed_mask(s_stage[n].filter) << (4 * n);
     }
     memcpy(key, v->rc_cicw, 32);

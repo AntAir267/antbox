@@ -4,6 +4,9 @@
 # and compares the presented frames within the golden limits. The backend is
 # RECOMP_SMOKE_BACKEND (default metal); exit 77 (skipped) when the host has
 # none. RECOMP_SMOKE_DUMP=<prefix> writes the frames as BMPs.
+# With the argument vshhw (Vulkan): the vertex-program hardware records
+# (tests/nv2a_vsh/hw) through the backends' GLSL on this GPU (vsh_hw_gpu.c);
+# "vshhw -v" lists each mismatch.
 #   cmake --build <build> --target nv2a_backend_smoke
 
 add_executable(nv2a_backend_smoke smoke.c)
@@ -11,13 +14,31 @@ target_link_libraries(nv2a_backend_smoke PRIVATE xboxrecomp)
 target_include_directories(nv2a_backend_smoke PRIVATE
     ${CMAKE_CURRENT_LIST_DIR}/../../src/d3d
     ${CMAKE_CURRENT_LIST_DIR}/../../src/kernel)
+if(XBOXRECOMP_HAVE_VULKAN)
+    target_sources(nv2a_backend_smoke PRIVATE vsh_hw_gpu.c)
+    target_include_directories(nv2a_backend_smoke PRIVATE
+        ${CMAKE_CURRENT_LIST_DIR}/../nv2a_vsh/hw)
+    if(XR_VK_DYN_H)
+        # Vulkan through the runtime's pointers, as the backend (vk_dyn.h).
+        set_source_files_properties(vsh_hw_gpu.c PROPERTIES
+            COMPILE_OPTIONS "-include;${XR_VK_DYN_H}")
+    endif()
+endif()
 enable_testing()
 add_test(NAME nv2a_backend_smoke COMMAND nv2a_backend_smoke)
 add_test(NAME nv2a_backend_smoke_guard COMMAND nv2a_backend_smoke guard)
 add_test(NAME nv2a_backend_smoke_noalias COMMAND nv2a_backend_smoke noalias)
 add_test(NAME nv2a_backend_smoke_hdrswitch COMMAND nv2a_backend_smoke hdrswitch)
+add_test(NAME nv2a_backend_smoke_dxt COMMAND nv2a_backend_smoke dxt)
+add_test(NAME nv2a_backend_smoke_volume COMMAND nv2a_backend_smoke volume)
+add_test(NAME nv2a_backend_smoke_cube2d COMMAND nv2a_backend_smoke cube2d)
 set_tests_properties(nv2a_backend_smoke nv2a_backend_smoke_guard nv2a_backend_smoke_noalias
-    nv2a_backend_smoke_hdrswitch PROPERTIES SKIP_RETURN_CODE 77)
+    nv2a_backend_smoke_hdrswitch nv2a_backend_smoke_dxt nv2a_backend_smoke_volume
+    nv2a_backend_smoke_cube2d PROPERTIES SKIP_RETURN_CODE 77)
+if(XBOXRECOMP_HAVE_VULKAN)
+    add_test(NAME nv2a_backend_smoke_vshhw COMMAND nv2a_backend_smoke vshhw)
+    set_tests_properties(nv2a_backend_smoke_vshhw PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 # The Vulkan column (MoltenVK on macOS, RADV on the Steam Deck).
 if(XBOXRECOMP_HAVE_VULKAN AND APPLE)
     add_test(NAME nv2a_backend_smoke_vulkan COMMAND nv2a_backend_smoke)

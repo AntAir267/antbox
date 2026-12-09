@@ -53,6 +53,9 @@ class Image:
     def get_section_data(self, section):
         return self.blobs[section.name][1]
 
+    def get_decode_data(self, section):
+        return self.get_section_data(section)
+
     def read_bytes_at_va(self, addr, size):
         sec = self.get_section_at_va(addr)
         if sec is None:

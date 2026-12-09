@@ -80,6 +80,7 @@ extern "C" {
     /* ── config ─────────────────────────────────────────────────────── */ \
     X(PB_EXEC,           CONFIG, "RECOMP_PB_EXEC",           NULL, "pushbuffer executor (draws frames); default on, 0: off, open: starts open, toggle=<s>,...: opens and closes at those seconds, file=<path>: whenever that file appears, aa_cycle=<s>: steps the AA setting every s seconds (scripted runs)") \
     X(PB_BACKEND,        CONFIG, "RECOMP_PB_BACKEND",        NULL, "executor backend: cpu (default), metal, vulkan, native, d3d11, null") \
+    X(FIX,               CONFIG, "RECOMP_FIX",               NULL, "per-game fixes (recomp_fixes.h), applied after the game's own choice: name,-name,none; help lists them") \
     X(GPU_CPU_READS,     CONFIG, "RECOMP_GPU_CPU_READS",     NULL, "WxH[,WxH...]: pitch render targets of these sizes the title reads back with the CPU (exposure, focus probes); the Vulkan backend writes them to guest memory at every flip") \
     X(EXEC_UCLAMP,       CONFIG, "RECOMP_EXEC_UCLAMP",       NULL, "Linux: the executor thread's minimum utilisation clamp, 0..1024 (CPU clock boost without spinning)") \
     X(PRESENT_CROP,      CONFIG, "RECOMP_PRESENT_CROP",      NULL, "present.crop (enhancements), off (stock) or clip: the window shows only the part of the frame the title's draws are clipped to, for a title that keeps its HD picture inside the TV-safe area") \
@@ -149,6 +150,7 @@ extern "C" {
     X(GFX_VEHICLE_DETAIL, CONFIG, "RECOMP_GFX_VEHICLE_DETAIL", NULL, "how far from the camera the title's vehicles keep their detailed models, for a title whose build has its level-of-detail distances behind a patch (--patches, recomp_patch.h): original (default, as shipped), far, farthest") \
     X(GFX_SCENERY_DETAIL, CONFIG, "RECOMP_GFX_SCENERY_DETAIL", NULL, "how far from the camera the title's scenery objects keep their detailed models, for a title whose build has that distance behind a patch (--patches, recomp_patch.h): original (default, as shipped), far") \
     X(GAME_LANGUAGE,     CONFIG, "RECOMP_GAME_LANGUAGE",     NULL, "the dashboard language the kernel reports (XC_LANGUAGE): english (default, as before), japanese, german, french, spanish, italian, korean, chinese, portuguese; a title shows text, speech and films in it only where its disc has them") \
+    X(GAME_REGION,       CONFIG, "RECOMP_GAME_REGION",       NULL, "the console's game region the kernel reports (XC_FACTORY_GAME_REGION, XGetGameRegion): na (1), japan (2), world (4, the rest of the world: Europe, Australia), or the number; default: what the title's certificate allows, North America first, else na") \
     X(GAME_RACE_CLOCK,   CONFIG, "RECOMP_GAME_RACE_CLOCK",   NULL, "1: a race keeps real time from its start on a host that cannot hold 60 (the title's own catch-up stepping, which it otherwise starts at the first crash camera), for a title whose build has that behind a patch (--patches, recomp_patch.h); default 0, as shipped") \
     X(DISPLAY_CRASHNAV_MAP, CONFIG, "RECOMP_DISPLAY_CRASHNAV_MAP", NULL, "with RECOMP_GFX_HUD_FIX=1 in 16:9, a title's map screen (Burnout 3: Crash Nav, Select Location), for a title whose build has that behind a switch (recomp_patch.h): stretched (default: the map, its route and markers across the picture), native (4:3, with the menu)") \
     X(DISPLAY_PICTURES,  CONFIG, "RECOMP_DISPLAY_PICTURES",  NULL, "with RECOMP_GFX_HUD_FIX=1 in 16:9, a title's 4:3 full-screen pictures (Burnout 3: loading screens, menu films, the Crash Nav map and its zoom), for a title whose build has that behind a switch (recomp_patch.h): blur (default: 4:3, a blurred and darkened copy at the sides; unset reads as blur), stretch (as shipped: across the picture), black (4:3, dark sides)") \
@@ -208,6 +210,7 @@ extern "C" {
     X(AUDIO_BUF_SAMPLES, CONFIG, "RECOMP_AUDIO_BUF_SAMPLES", NULL, "audio output buffer size in samples") \
     X(AUDIO_BUF_COUNT,   CONFIG, "RECOMP_AUDIO_BUF_COUNT",   NULL, "audio output buffer count") \
     X(CMDLINE,           CONFIG, "RECOMP_CMDLINE",           NULL, "launch-data command line handed to the title") \
+    X(LAUNCH_DATA,       CONFIG, "RECOMP_LAUNCH_DATA",       NULL, "a launch data page saved by the run before (HalReturnToFirmware, kernel_launch.h): read into the title's LaunchDataPage at start, then removed; set by a launch, not by hand") \
     X(LAUNCH_RESTART,    CONFIG, "RECOMP_LAUNCH_RESTART",    NULL, "comma list of disc programs (stats.xbe, ...) the title may launch that this build cannot run: launching one starts the title again, as that program would have handed back, instead of quitting") \
     X(FMV_HOST,          CONFIG, "RECOMP_FMV_HOST",          NULL, "play the title's movies through the host player") \
     X(RASTER_THREADS,    CONFIG, "RECOMP_RASTER_THREADS",    NULL, "CPU raster threads, 1..16 (default: cores - 4)") \
@@ -221,6 +224,7 @@ extern "C" {
     X(METAL_FRAME,       TRACE, "metal_frame",     NULL,                       "Metal backend, one line per flip: the render passes in order (target offset, guest size, C cleared / L loaded, draws) and the self copies (a target copied to be sampled while it is drawn into)") \
     X(PCACHE_TRACE,      TRACE, "pcache",          NULL,                       "pipeline cache: each shader/pipeline compile (thread, ms), the pre-warm summary; =<file>: also one CSV line per flip (t_ms, interval_ms, compiles)") \
     X(VK_PROF,           TRACE, "vk_prof",         NULL,                       "Vulkan flip cost every 300 flips: frame waits, write-backs, submits, GPU time") \
+    X(VK_SKIP,           DEBUG, "vk_skip",         NULL,                       "=<lo>-<hi>[,<lo>-<hi>...]: Vulkan backend, skip those draws of every flip, numbered as vk_draws numbers them (#n): which draw paints what (bisecting a wrong layer)") \
     X(VK_DRAWS,          TRACE, "vk_draws",        NULL,                       "=<flip>[,<flip>...]: Vulkan backend, every draw of those flips (counted from the first present): target, depth and blend state, vertex program, each texture stage, the register combiners") \
     X(VK_FRAME,          TRACE, "vk_frame",        NULL,                       "=<file>: Vulkan backend, one CSV line per flip: draws, render passes (cleared, loaded, resumed on a target already drawn that frame, empty), queue submits by reason, time in submits, timeline polls, waits and the flip's steps, GPU time from timestamp queries") \
     X(VK_PRESENT_LOG,    TRACE, "vk_present",      NULL,                       "=<file>: Vulkan window, one CSV line per present and per frame displayed (present_wait)") \
@@ -250,7 +254,9 @@ extern "C" {
     X(APU_TRAP_LOSE,     DEBUG, "apu_trap_lose",   NULL,                       "the Nth front end trap loses its interrupt, to test the recovery") \
     X(AUDIO_HOST,        TRACE, "audio_host",      NULL,                       "host audio playback vs wall clock; [AUDIO-HOST] starve lines (on with apu)") \
     X(AUDIO_CHANNELS,    TRACE, "audio_channels",  NULL,                       "level of every APU mixbin and output channel, once a second: [AUDIO-CH]") \
-    X(MIX_TRACE,         TRACE, "mix",             "RECOMP_MIX_TRACE",         "=file: per-voice mix study: who turned each voice on, its bins, volumes, speaker shares and levels, once a second; output peaks before the clamp") \
+    X(APU_BINSTAT,       TRACE, "apu_binstat",     NULL,                       "=file.csv (=1: apu_binstat.csv): every mixbin's peak and RMS (dBFS) and the clipped samples, one row per apu_binstat_frames APU frames; whole-run [APU-BINSTAT] lines at exit (apu_binstat.h)") \
+    X(APU_BINSTAT_FRAMES, TRACE, "apu_binstat_frames", NULL,                   "=n: APU frames (32 samples each) per apu_binstat row (default 25, about one 60 Hz video frame)") \
+    X(MIX_TRACE,         TRACE, "mix",            "RECOMP_MIX_TRACE",         "=file: per-voice mix study: who turned each voice on, its bins, volumes, speaker shares and levels, once a second; output peaks before the clamp") \
     X(APU_RING,          TRACE, "apu_ring",        NULL,                       "looping APU buffers refilled by the title: [APU-RING] lead and stale-lap replays") \
     X(MMIO_TRACE,        TRACE, "mmio",            NULL,                       "trapped vs direct device-register accesses by device, register and host PC; [MMIO] block every 10 s") \
     X(USB_TRACE,         TRACE, "usb",             "RECOMP_USB_TRACE",         "OHCI trace") \
@@ -278,6 +284,7 @@ extern "C" {
     X(HEAP_SPLIT,        DEBUG, "heap_split",      "RECOMP_HEAP_SPLIT",        "=1: split a reused heap block with 64 KB or more to spare (off: Wreckless DSOUND)") \
     X(PHYS_RAM_ALIAS,    DEBUG, "phys_ram_alias",  "RECOMP_PHYS_RAM_ALIAS",    "=0: MmGetPhysicalAddress gives heap pages their own numbers, as the window's") \
     X(APU_SSL_ADVANCE,   DEBUG, "apu_ssl_advance", "RECOMP_APU_SSL_ADVANCE",   "=1: a stream voice passes through an empty segment list (DirectSound 5849's expectation; off by default)") \
+    X(APU_RESAMPLE_WHOLE, DEBUG, "apu_resample_whole", NULL,                  "=1: the voice interpolator plays a whole source position as soon as it has it, so a voice holds no fetched sample back and a one-shot's last sample is heard (off by default: unproven)") \
     X(PB_RC,             DEBUG, "pb_rc",           "RECOMP_PB_RC",             "=0: no register combiners (MODULATE)") \
     X(PB_FAST,           DEBUG, "pb_fast",         "RECOMP_PB_FAST",           "=0: CPU raster without fast paths") \
     X(PB_FAST_AB,        DEBUG, "pb_fast_ab",      "RECOMP_PB_FAST_AB",        "compare fast and slow raster per batch") \
@@ -297,7 +304,11 @@ extern "C" {
     X(VTX_RECORD_AT,     DEBUG, "vtx_record_at",   NULL,                       "=s: vtx_record starts s seconds after the first draw (default 60)") \
     X(VTX_RECORD_N,      DEBUG, "vtx_record_n",    NULL,                       "=n: vtx_record writes n draws (default 3000)") \
     X(PB_BLOCK,          DEBUG, "pb_block",        NULL,                       "=0: the walker hands the executor ARRAY_ELEMENT16 and INLINE_ARRAY runs a word at a time, as before BO-282 (A/B)") \
+    X(PB_FF_PROG,        DEBUG, "pb_ff_prog",      NULL,                       "=0: fixed-function batches from vertex arrays drawn as screen space, as before (no composite transform; A/B)") \
+    X(PB_FF_SKIN,        DEBUG, "pb_ff_skin",      NULL,                       "=0: fixed-function batches under SET_SKIN_MODE drawn unskinned, as before (MODELVIEW0 only, the composite on v0; A/B)") \
+    X(PB_FF_LIGHT,       DEBUG, "pb_ff_light",     NULL,                       "=0: fixed-function batches under SET_LIGHTING_ENABLE drawn unlit, as before (the vertex colours passed through; A/B)") \
     X(PB_IMM,            DEBUG, "pb_imm",          NULL,                       "=0: immediate-mode vertex methods (SET_VERTEX3F/4F, SET_VERTEX_DATA*) go a word at a time through the executor's whole method dispatch, as before BO-282.12 (A/B)") \
+    X(PB_CONST,          DEBUG, "pb_const",        NULL,                       "=0: SET_TRANSFORM_CONSTANT runs (0x0B80..0x0BFC) go a word at a time through the executor's whole method dispatch, as before (A/B)") \
     X(PB_RECORD,         DEBUG, "pb_record",       NULL,                       "=path: the pushbuffer walks (start, end and the words each read) from pb_record_at on, pb_record_n of them, for tests/nv2a_pb_walk (BO-282)") \
     X(PB_RECORD_AT,      DEBUG, "pb_record_at",    NULL,                       "=s: pb_record starts at the first walk s seconds after the first one that begins between methods (default 60)") \
     X(PB_RECORD_N,       DEBUG, "pb_record_n",     NULL,                       "=n: pb_record writes n walks (default 40)") \
@@ -305,6 +316,8 @@ extern "C" {
     X(AUDIO_OPEN_HANG,   DEBUG, "audio_open_hang", NULL,                       "the audio device's reopen never returns (test hook; SDL sink)") \
     X(VK_PRESENT_FAIL,   DEBUG, "vk_present_fail", NULL,                       "=at:n[:what]: from second `at`, n acquires in a row fail with what: outdated (default), surface, timeout (test hook; Vulkan window)") \
     X(FAST_KICK,         DEBUG, "fast_kick",       "RECOMP_FAST_KICK",         "=0: ack loop ticks at Sleep(1)") \
+    X(PB_WAKE,           DEBUG, "pb_wake",         NULL,                       "=1: the ack loop (the executor) sleeps until a lowered spin-wait pass pokes it (a kick, PUT moved), 1 ms at most, instead of polling every ~50 us; given up after 3 kicks found only by the timeout (default off, being measured)") \
+    X(PB_WAKE_WATCH,     DEBUG, "pb_wake_watch",   NULL,                       "=us: with pb_wake, how long the ack loop spins for PUT after acknowledging a kick (default 30)") \
     X(FORCE_RETURN,      DEBUG, "force_return",    "RECOMP_FORCE_RETURN",      "honour forced returns in the build") \
     X(TRAP_NULL,         DEBUG, "trap_null",       "RECOMP_TRAP_NULL",         "guest page zero faults") \
     X(DSP_ACK,           DEBUG, "dsp_ack",         "RECOMP_DSP_ACK",           "=va,...: zero these words (no APU)") \
@@ -314,8 +327,10 @@ extern "C" {
     X(APU_VOICE_DUMP_FILE, DEBUG, "apu_voice_dump_file", "RECOMP_APU_VOICE_DUMP_FILE", "=path: apu_voice_dump output, default voice_dump.raw") \
     X(APU_MIXDOWN_ALL,   DEBUG, "apu_mixdown_all", "RECOMP_APU_MIXDOWN_ALL",   "=0: mix only two bins") \
     X(POKE,              DEBUG, "poke",            "RECOMP_POKE",              "=va:value,...: write guest words") \
+    X(MEMSCAN,           DEBUG, "memscan",         NULL,                       "=file: a guest memory value scanner run by the lines appended to that file (find <type> [value], next <op> [value], list, count, range, dump <path>); answers in <file>.out and on stderr, [MEMSCAN] (memscan.h; tools/memscan_diff.py for dumps)") \
     X(WORKERS,           DEBUG, "workers",         "RECOMP_WORKERS",           "=inline: run worker threads inline") \
     X(GUEST_CPUS,        DEBUG, "guest_cpus",      "RECOMP_GUEST_CPUS",        "=all: the title's threads on every host core; =<n>: that core; =token: one at a time by a token (macOS, Linux, Android; on Windows one pinned core) (default: one core, as on the console; docs/runtime/guest-cpus.md)") \
+    X(GUEST_PRIORITY,    DEBUG, "guest_priority",  NULL,                       "=0: KeSetBasePriorityThread leaves host thread priorities alone (A/B; default 1: the title's priorities reach its host threads)") \
     X(HOST_PRIORITY,     DEBUG, "host_priority",   NULL,                       "Windows: the process's priority class while the title's threads are pinned to one core: above (default), high, normal, or keep (as started); never lowered") \
     X(CS_MODE,           DEBUG, "cs_mode",         "RECOMP_CS_MODE",           "=single: one lock for every guest lock") \
     X(ASYNC_IO,          DEBUG, "async_io",        "RECOMP_ASYNC_IO",          "asynchronous file I/O") \
@@ -335,6 +350,12 @@ extern "C" {
     X(METAL_NO_RTT,      DEBUG, "metal_no_rtt",    "RECOMP_METAL_NO_RTT",      "Metal decodes render targets from memory (implies metal_writeback=always)") \
     X(WINDOW_DISPLAY,    DEBUG, "window_display",  NULL,                       "=n: open the window centred on display n (0 = main)") \
     X(DETSEED,           DEBUG, "detseed",         NULL,                       "=1: test: the guest's clocks start from fixed values at process start (TSC, performance counter, system time, KeTickCount, interrupt time), so two runs boot on the same numbers (kernel_hal.c)") \
+    X(LOCKSTEP,          DEBUG, "lockstep",        NULL,                       "=1|2: test: the determinism gate's clock: one vblank per flip released, the guest's clocks a fixed step per vblank (1: held between ticks; 2: up to the next edge), implies detseed; with a trace of the declared state per tick (host_time.h, lockstep.h, docs/pipeline/lockstep.md)") \
+    X(LOCKSTEP_TRACE,    DEBUG, "lockstep_trace",  NULL,                       "=path: with lockstep, the per-tick state hashes go here (default lockstep.trace); tools/lockstep/compare.py compares two") \
+    X(LOCKSTEP_RANGES,   DEBUG, "lockstep_ranges", NULL,                       "=lo-hi,va+len,...: with lockstep, the guest ranges hashed, over the title's own (xbox_LockstepDeclare) and the XBE's .data/.bss") \
+    X(LOCKSTEP_TICKS,    DEBUG, "lockstep_ticks",  NULL,                       "=n: with lockstep, end the run after n ticks are traced") \
+    X(LOCKSTEP_SETTLE,   DEBUG, "lockstep_settle", NULL,                       "=ms: with lockstep, how long a tick's hash waits for the state to stop changing (default 20; 0: one hash)") \
+    X(LOCKSTEP_HOLD,     DEBUG, "lockstep_hold",   NULL,                       "=ms: with lockstep, how long the clock waits for a release before it runs at the host's rate (default 500)") \
     X(TIMING_CYCLE,      DEBUG, "timing_cycle",    NULL,                       "=n: macOS, every n seconds display.present_timing steps through aimed, auto, legacy, auto (a test of the live switches into and out of the display link, BO-236)") \
     X(WINDOW_FLOAT,      DEBUG, "window_float",    NULL,                       "1: the window stays above other windows (macOS; a measured run needs it visible: an occluded window reports no on-glass times)") \
     X(GLASS_MEASURE,     DEBUG, "glass_measure",   NULL,                       "=0: the Metal presenter installs no on-glass handler with display.present_timing = legacy (A/B of the measurement's own cost); the graph's on-glass line then says not available") \
@@ -350,8 +371,11 @@ extern "C" {
     X(CADENCE_DIAG,      DEBUG, "cadence_diag",    NULL,                       "=0: no [PACING] line when the frame rate drops (on by default: says whether the executor, the title or the pacing was the cause; on a pacing fault the display lock relearns the refresh; BO-210)") \
     X(VK_VALIDATION,     DEBUG, "vk_validation",   NULL,                       "Vulkan: enable VK_LAYER_KHRONOS_validation when installed") \
     X(VK_NO_MIPS,        DEBUG, "vk_no_mips",      NULL,                       "Vulkan uploads level 0 only") \
+    X(TEX_BC,            DEBUG, "tex_bc",          NULL,                       "=0: guest DXT1/3/5 textures decoded to BGRA8 on the CPU, as before, instead of uploaded as BC1/2/3 where the device has them and nothing needs the texels (Vulkan backend, native renderer; default on)") \
     X(VK_POINT,          DEBUG, "vk_point",        NULL,                       "Vulkan point sampling") \
     X(ZCLAMP,            DEBUG, "zclamp",          NULL,                       "=0: Vulkan and Metal clip depth at the near and far planes as before BO-332, instead of clamping it and culling outside the title's SET_CLIP_MIN/MAX (xemu)") \
+    X(VSH_EXACT,         DEBUG, "vsh_exact",       NULL,                       "Vulkan and NVR vertex programs: every MAC op one component at a time by the hardware's rules (nv2a_vsh_alu.h), with the two the fast forms leave out: a finite overflow saturates to FLT_MAX, arithmetic NaNs are 0x7FFFFFFF; and denormals flushed by hand. 4-6x the instructions per vertex, for A/B") \
+    X(VSH_FC,            DEBUG, "vsh_fc",          NULL,                       "=0: Vulkan and NVR vertex programs without SPIR-V float controls (DenormFlushToZero, SignedZeroInfNanPreserve), the driver's defaults instead") \
     X(VK_NO_RTT,         DEBUG, "vk_no_rtt",       NULL,                       "Vulkan decodes render targets from memory (implies vk_writeback=always)") \
     X(VK_WRITEBACK,      DEBUG, "vk_writeback",    NULL,                       "=lazy|always: Vulkan writes guest memory when a dump reads it (default) or at every flip") \
     X(VK_DEVICE_LOST,    DEBUG, "vk_device_lost",  NULL,                       "=<flip>: Vulkan backend treats its first submit after that flip as VK_ERROR_DEVICE_LOST (a test of what the player is told when the driver gives up)") \
@@ -468,10 +492,20 @@ extern "C" {
     X(FRAMETIME_HOST_MS, TRACE, "frametime_host_ms", NULL,                     "=ms: the m_host a frame needs for frametime_host to write its stacks (4)") \
     X(LATENCY_TRACE,     TRACE, "latency",         NULL,                       "=file: input-to-photon CSV: pad report changes, guest ISR, swap, vblank release, executor done, GPU done + frame signature, drawable acquire/present/on-glass (tools/perf/latency.py)") \
     X(PB_SPLIT,          TRACE, "pb_split",        NULL,                       "=<file>: one CSV line per flip, where the executor's busy time goes (BO-282.12): method headers and words by class with a sampled quarter of them timed, vk_on_draw's parts timed on a sampled quarter of the draws, texture rehashes, uploads (count, bytes), render-target ownership hashes and cube copies; =<file>:<n> times 1 in n instead of 1 in 4") \
+    X(API_FAST,          DEBUG, "api_fast",        NULL,                       "=<list>: the API fast path (nv2a_pb_api.h): XDK functions run natively, their methods handed to the executor as pre-decoded records in order with the stream; vsconst (SetVertexShaderConstant), all, none; replaces the game's choice; needs code generated with tools/recomp --api-fast; default off") \
+    X(API_FAST_CHECK,    DEBUG, "api_fast_check",  NULL,                       "=1 with api_fast: the taken-over functions also write their methods after the marker, and the walker compares each record with them ([API] line at exit); frames as without the fast path") \
+    X(PB_WRITERS,        TRACE, "pb_writers",      NULL,                       "=<prefix>: which recompiled function wrote each pushbuffer method header the executor runs (the API fast-path pilot, nv2a_pb_writers.h): the ring's pages are trapped, one fault and one single-step per store, counts by method class per writer in <prefix>.<program>.<start ms>.csv every 60 flips and at exit; Linux x86-64; slow, a measurement only") \
+    X(PB_WRITERS_FROM,   TRACE, "pb_writers_from", NULL,                       "=n: pb_writers counts from flip n (tracking starts at the first walk)") \
     X(PB_SLOW,           TRACE, "pb_slow",         NULL,                       "=ms: a [PB] line for every pushbuffer method the executor spends that long in (default 5): which command a frame stood in; two clock reads a method header") \
     X(GLASS_TRACE,       TRACE, "glass",           NULL,                       "=file: one CSV line per presented frame: flip, emulated vblank, present target, commit, on-glass time, interval in ms and refreshes, steps (tools/perf/glass.py)") \
     X(KWAIT_TRACE,       TRACE, "kwait",           NULL,                       "=file: wall time of every kernel call by thread, ordinal and guest call site, a block a second; calls of 20 ms or more one line each with their arguments") \
     X(KWAIT_ALL,         TRACE, "kwait_all",       NULL,                       "=from-to: with kwait, every kernel call between those milliseconds of the trace, one line each") \
+    X(WAIT_PROF,         TRACE, "wait_prof",       NULL,                       "[WAITPROF] at exit: every kernel call that can block (waits, delays, file I/O, critical sections) by thread, ordinal, guest call site and the next two return addresses up the stack, by total time, with calls, longest and timeouts; =file: to that file (kernel_wait_prof.h)") \
+    X(WAIT_PROF_TOP,     TRACE, "wait_prof_top",   NULL,                       "=n: wait_prof rows (default 40, 0 all)") \
+    X(PB_CPU_TRACE,      TRACE, "pb_cpu",          NULL,                       "[PB-CPU] once a second: the executor thread's CPU time (its thread clock) split into walk, vblank hold and idle, per flip, and walk ns per push-buffer word; with pb_wake, the wake's counters") \
+    X(TIMELINE_TRACE,    TRACE, "timeline",        NULL,                       "=file.json: a timeline across threads for ui.perfetto.dev (Chrome trace events): executor walk/hold/idle/present, guest frames, guest kernel waits and spin-wait sleeps, Vulkan submit/present, APU frames, KeTickCount wakes (timeline_trace.h); the newest events, written at exit") \
+    X(TIMELINE_EVENTS,   TRACE, "timeline_events", NULL,                       "=n: with timeline, the ring's size in events (262144, ~40 bytes each)") \
+    X(TIMELINE_SECS,     TRACE, "timeline_secs",   NULL,                       "=s: with timeline, also rewrite the file every s seconds (default: at exit only)") \
     X(PACING_TRACE,      TRACE, "pacing",          NULL,                       "[PACING] flip intervals, vblank gaps, CPU and spin-wait sites every 600 flips; =all also every flip") \
     X(TIMER_SPIN,        DEBUG, "timer_spin_us",   NULL,                       "=us: the timer thread spins this long before each vblank edge instead of sleeping to it (default 600 on Linux, 0 elsewhere; 0: sleep, as before)") \
     X(VBLANK_CLOCK,      DEBUG, "vblank_clock",    NULL,                       "=ms: the old millisecond vblank schedule and timer loop (A/B)") \

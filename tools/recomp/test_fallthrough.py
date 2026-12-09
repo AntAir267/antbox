@@ -105,7 +105,33 @@ def test_fallthrough_target_off_section_is_skipped():
     print("ok  fallthrough_target_off_section_is_skipped")
 
 
+def test_targeted_int3_at_end_falls_through():
+    # Test Drive 2002: cmp eax,3; je <int3>; ret; int3 | next function. The int3
+    # is a jump target, so it is code the lifter steps over, not padding: the
+    # function must tail-call the next one instead of returning.
+    # 83 F8 03 cmp eax,3 / 74 01 je +1 / C3 ret / CC int3 | 5B C3 pop ebx; ret
+    body = bytes.fromhex("83F8037401C3CC")
+    image = _setup(body + POP_RET)
+    db = _func_db([(BASE, len(body)), (BASE + len(body), len(POP_RET))])
+    c = _translate(image, db, BASE)
+    nxt = BASE + len(body)
+    assert f"sub_{nxt:08X}(); return;" in c, c
+    print("ok  targeted_int3_at_end_falls_through")
+
+
+def test_padding_int3_at_end_does_not_fall_through():
+    # The same int3 with nothing jumping to it is padding after the ret.
+    body = bytes.fromhex("83F80390C3CC")   # cmp; nop; ret; int3
+    image = _setup(body + POP_RET)
+    db = _func_db([(BASE, len(body)), (BASE + len(body), len(POP_RET))])
+    c = _translate(image, db, BASE)
+    assert "fallthrough" not in c, c
+    print("ok  padding_int3_at_end_does_not_fall_through")
+
+
 if __name__ == "__main__":
+    test_targeted_int3_at_end_falls_through()
+    test_padding_int3_at_end_does_not_fall_through()
     test_fallthrough_emits_tail_call()
     test_ret_terminated_gets_no_tail_call()
     test_pop_ret_terminated_gets_no_tail_call()

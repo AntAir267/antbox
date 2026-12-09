@@ -254,6 +254,7 @@ static void voice_lock_held(MCPXAPUState *d, uint16_t v, bool lock)
         d->vp.voice_locked[v / 64] |= mask;
     } else {
         d->vp.voice_locked[v / 64] &= ~mask;
+        d->vp.lock_wait_exempt[v / 64] &= ~mask;
     }
     qemu_cond_signal(&d->cond);
 }
@@ -263,6 +264,66 @@ static bool is_voice_locked(MCPXAPUState *d, uint16_t v)
     assert(v < MCPX_HW_MAX_VOICES);
     uint64_t mask = 1ULL << (v % 64);
     return (qatomic_read(&d->vp.voice_locked[v / 64]) & mask) != 0;
+}
+
+/* How long one VP frame goes on waiting, all voices together, for voices the
+ * title has locked (checked before each wait of up to 1 ms, so at most about
+ * 3 ms). A title brackets a voice update with VOICE_LOCK(1) ... VOICE_LOCK(0),
+ * a few PIO writes apart, so a wait normally ends at the first signal; the
+ * bound only matters when the title's thread is preempted mid-update or
+ * leaves a voice locked. A frame is 32 samples, 0.67 ms; a few frames' worth
+ * is absorbed by the device queue (tens of ms). [guess: not measured in a
+ * game yet] */
+#define VP_LOCK_WAIT_MAX_US 2000
+
+/* Frames that waited for a locked voice, and waits the bound cut short: for
+ * the tests and RECOMP_TRACE=apu. */
+static unsigned s_lock_waits, s_lock_wait_timeouts;
+
+/* xemu's frame never mixes a voice the title has locked: voice_work_dispatch
+ * (xemu hw/xbox/mcpx/apu/vp/vp.c) waits in 1 ms steps on d->cond until no
+ * queued voice is locked, or a pause is requested. Mixed mid-update, a voice
+ * plays half-changed (new pitch with the old buffer, say), and what the frame
+ * writes back to it (CBO, the envelope) can overwrite what the title has just
+ * set. The title's VOICE_LOCK writes each take d->lock, which the timed wait
+ * drops, and voice_lock_held signals d->cond, so an unlock ends the wait.
+ * Ideas from spriteice/xboxrecomp ed3345e and apexJCL/xboxrecomp 25de848
+ * (MIT): xemu's wait without a bound stops the whole mix behind one voice a
+ * title leaves locked, so here a frame waits at most VP_LOCK_WAIT_MAX_US and
+ * a voice still locked then is mixed as it stands (as before this wait) and
+ * not waited for again until the title unlocks it; otherwise every frame
+ * after would cost the bound, three times its own length. A pause or exit
+ * gives up the wait at once, as xemu's does. The caller holds d->lock;
+ * *start is the frame's first wait (0: none yet). */
+static void vp_wait_voice_unlocked(MCPXAPUState *d, uint16_t v, int64_t *start)
+{
+    uint64_t mask = 1ULL << (v % 64);
+    int64_t now;
+    bool waited = false;
+
+    while (is_voice_locked(d, v)) {
+        if (d->vp.lock_wait_exempt[v / 64] & mask)
+            break;
+        if (qatomic_read(&d->pause_requested) || qatomic_read(&d->exiting))
+            break;
+        now = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+        if (!*start)
+            *start = now;
+        /* Checked before each wait of up to 1 ms: a frame waits at most
+         * the bound plus one wait. */
+        if (now - *start >= VP_LOCK_WAIT_MAX_US) {
+            d->vp.lock_wait_exempt[v / 64] |= mask;
+            if (++s_lock_wait_timeouts <= 8)
+                fprintf(stderr, "[APU] voice %u stayed locked for %lld us; "
+                        "mixed as it stands until the title unlocks it\n",
+                        (unsigned)v, (long long)(now - *start));
+            break;
+        }
+        waited = true;
+        qemu_cond_timedwait(&d->cond, &d->lock, 1);
+    }
+    if (waited)
+        s_lock_waits++;
 }
 
 /* ============================================================
@@ -1021,6 +1082,10 @@ static void vp_stat_report(void)
                 v < MCPX_HW_MAX_3D_VOICES ? " 3d" : "");
         s->frames = 0; s->zc = 0; s->sq = 0;
     }
+    if (s_lock_waits)
+        fprintf(stderr, "[APU-VSTAT] t=%us voices waited for VOICE_LOCK %u, "
+                "bound reached %u (since start)\n",
+                secs, s_lock_waits, s_lock_wait_timeouts);
     if (s_vdump) fflush(s_vdump);
     for (unsigned v = 0; v < MCPX_HW_MAX_VOICES; v++)
         if (s_vdump_all[v]) fflush(s_vdump_all[v]);
@@ -1459,7 +1524,17 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
         vp_ring_check(d, v, ba, ebo, (uint32_t)block_size,
                       cbo - (uint32_t)sample_count, samples, sample_count);
 
-    if (cbo >= ebo) {
+    /* EBO is the buffer's last sample, inclusive: the fetch loop reads while
+     * cbo <= ebo and a stream segment's is its length - 1. DirectSound says
+     * the same: Wreckless's XDK DSound (0x0012DE35, its buffer Play) writes
+     * SET_VOICE_CFG_BUF_EBO as BytesToSamples(size) - 1, and for a looping
+     * play BytesToSamples(loop start + loop length) - 1. So the voice wraps,
+     * ends or moves to its next segment only once sample ebo has been read.
+     * cbo >= ebo here (as xemu has it, with a FIXME) dropped sample ebo
+     * whenever a fetch stopped just before it: a loop lap or a stream
+     * segment a sample short, a one-shot's last sample lost. Idea from
+     * apexJCL/xboxrecomp 0f84e15 (MIT). */
+    if (cbo > ebo) {
         if (stream) {
             d->vp.ssl[v].ssl_seg += 1;
             cbo = 0;
@@ -1497,6 +1572,30 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
  * the last frame across calls in the voice's filter state.
  * ============================================================ */
 
+/* RECOMP_DEBUG=apu_resample_whole=1: rs_pos kept in (0,1] in place of [0,1).
+ * The outputs are the same values either way (at a whole position both give
+ * the sample there); what changes is that a whole position is played from
+ * rs_next without fetching the sample after it. With [0,1) the interpolator
+ * always holds one fetched sample it has not played: a one-shot's last
+ * sample (EBO, which DirectSound means to be heard, see voice_get_samples)
+ * is never played, and CBO runs one sample further ahead of what is heard.
+ * Off by default: xemu resamples with libsamplerate, which has its own
+ * latency, so no reference says how far the VP's position leads its output,
+ * and the lead is what a title reads back as its play cursor and what times
+ * stream segment notifications. A hardware capture of CBO against output
+ * for a voice at pitch 0 would settle it. Idea from apexJCL/xboxrecomp
+ * 6728638 (MIT). Read once; the tests set it. */
+static int s_rs_whole = -1;
+
+static bool apu_resample_whole(void)
+{
+    if (s_rs_whole < 0) {
+        const char *e = recomp_env(RENV_APU_RESAMPLE_WHOLE);
+        s_rs_whole = e && *e && strcmp(e, "0");
+    }
+    return s_rs_whole != 0;
+}
+
 static int voice_resample(MCPXAPUState *d, uint16_t v, float samples[][2],
                           int requested_num, float rate)
 {
@@ -1522,6 +1621,47 @@ static int voice_resample(MCPXAPUState *d, uint16_t v, float samples[][2],
 
     if (!(rate > 0.0f)) rate = 1.0f;
     step = 1.0f / rate;
+
+    if (apu_resample_whole()) {
+        /* rs_pos in (0,1]: rs_next is the sample at 1, and an output at 1
+         * is rs_next itself. Primed with one sample at 1, so the first
+         * output is sample 0 as before. */
+        if (!f->rs_have) {
+            got = voice_get_samples(d, v, src, 1);
+            if (got < 1) return got < 0 ? got : 0;
+            f->rs_last[0] = f->rs_next[0] = src[0][0];
+            f->rs_last[1] = f->rs_next[1] = src[0][1];
+            f->rs_pos = 1.0f;
+            f->rs_have = 1;
+        }
+        /* Output k at rs_pos + k * step needs every sample up to the next
+         * whole position, rs_next (at 1) being in hand. */
+        for (;;) {
+            need = (int)ceilf(f->rs_pos + (float)(requested_num - 1) * step) - 1;
+            if (need <= max_src || requested_num <= 1) break;
+            requested_num /= 2;
+        }
+        if (need > max_src) need = max_src;
+        if (need < 0) need = 0;
+
+        got = need > 0 ? voice_get_samples(d, v, src, need) : 0;
+        if (got < 0) got = 0;
+
+        for (in = 0, out = 0; out < requested_num; out++) {
+            while (f->rs_pos > 1.0f) {
+                if (in >= got) goto done;
+                f->rs_last[0] = f->rs_next[0]; f->rs_last[1] = f->rs_next[1];
+                f->rs_next[0] = src[in][0];    f->rs_next[1] = src[in][1];
+                in++;
+                f->rs_pos -= 1.0f;
+            }
+            /* At rs_pos 1 this is rs_next exactly. */
+            samples[out][0] = (1.0f - f->rs_pos) * f->rs_last[0] + f->rs_pos * f->rs_next[0];
+            samples[out][1] = (1.0f - f->rs_pos) * f->rs_last[1] + f->rs_pos * f->rs_next[1];
+            f->rs_pos += step;
+        }
+        goto done;
+    }
 
     if (!f->rs_have) {
         got = voice_get_samples(d, v, src, 2);
@@ -1997,6 +2137,7 @@ static void voice_process(MCPXAPUState *d,
 
     float samples[NUM_SAMPLES_PER_FRAME][2];
     memset(samples, 0, sizeof(samples));
+    int fetched = 0;   /* samples a buffer or stream voice made this frame */
 
     bool multipass = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
                                     NV_PAVS_VOICE_CFG_FMT_MULTIPASS) != 0;
@@ -2037,17 +2178,31 @@ static void voice_process(MCPXAPUState *d,
         }
         for (int sample_count = 0, tries = 0;
              sample_count < NUM_SAMPLES_PER_FRAME && tries < 4; tries++) {
+            /* Ended by the fetch before: what it made is kept (below). */
+            if (!voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
+                                NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE))
+                break;
             int count = voice_get_samples(d, v, &samples[sample_count],
                                           NUM_SAMPLES_PER_FRAME - sample_count);
             if (count < 0) break;
             sample_count += count;
+            fetched += count;
         }
     } else {
         int empty = 0;
         for (int sample_count = 0; sample_count < NUM_SAMPLES_PER_FRAME;) {
+            /* A voice that ended during this frame's fetch (a one-shot past
+             * EBO, a stream out of segments) keeps what it fetched before
+             * the end: those are the buffer's last samples, sample ebo among
+             * them, and the rest of the frame stays silent. xemu returns
+             * here and below without mixing, so the last 1-31 samples of
+             * every one-shot and of every non-persist stream were never
+             * heard. The voice was active when the frame took it, so it is
+             * off now only because a fetch ended it (d->lock is held). Idea
+             * from apexJCL/xboxrecomp e80b05e (MIT). */
             int active = voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
                                         NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
-            if (!active) return;
+            if (!active) break;
             int count = voice_resample(d, v, &samples[sample_count],
                                        NUM_SAMPLES_PER_FRAME - sample_count, rate);
             if (count < 0) break;
@@ -2057,12 +2212,14 @@ static void voice_process(MCPXAPUState *d,
              * sat here indefinitely while the title waited in voice_lock. */
             if (count == 0 && ++empty > 4) break;
             sample_count += count;
+            fetched += count;
         }
     }
 
+    /* Ended this frame with nothing fetched: nothing to mix. */
     int active = voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
                                 NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
-    if (!active) return;
+    if (!active && fetched == 0) return;
 
     /* Get volume bins */
     int bin[8];
@@ -2384,6 +2541,7 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
      * after the voice trapped last time. */
     uint16_t first_idle = 0xFFFF, next_idle = 0xFFFF;
     bool past_last = d->vp.idle_trap_last == 0xFFFF;
+    int64_t lock_wait_start = 0;
 
     memset(d->vp.sample_buf, 0, sizeof(d->vp.sample_buf));
 
@@ -2414,10 +2572,16 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
             }
 
             uint16_t v = (uint16_t)d->regs[current];
+            voice_off_sticky(d, v);
+            /* Before the link is read: the wait drops d->lock, and the
+             * title may relink or turn off the voice meanwhile. */
+            if (voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
+                               NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE)
+                    && is_voice_locked(d, v))
+                vp_wait_voice_unlocked(d, v, &lock_wait_start);
             d->regs[next] = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
                                NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE);
 
-            voice_off_sticky(d, v);
             if (!voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
                                 NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE)) {
                 if (first_idle == 0xFFFF)
@@ -2508,6 +2672,7 @@ void mcpx_apu_vp_reset(MCPXAPUState *d)
     memset(d->vp.hrtf_submix, 0, sizeof(d->vp.hrtf_submix));
     memset(d->vp.submix_headroom, 0, sizeof(d->vp.submix_headroom));
     memset(d->vp.voice_locked, 0, sizeof(d->vp.voice_locked));
+    memset(d->vp.lock_wait_exempt, 0, sizeof(d->vp.lock_wait_exempt));
     d->vp.idle_trap_last = 0xFFFF;
     for (int v = 0; v < MCPX_HW_MAX_VOICES; v++) {
         hrtf_filter_init(&d->vp.filters[v].hrtf);

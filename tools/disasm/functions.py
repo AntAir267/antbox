@@ -93,6 +93,34 @@ class FunctionDetector:
         # the function they land in.
         self._alias_entries: Dict[int, int] = {}
 
+        # --store-aliases: a code address stored into memory makes an alias
+        # entry even where the code before it is not a clean start
+        # (_pass_imm_ref_targets). Off by default: on MA2 and Maximum Chase
+        # many such stores are push-buffer method headers, not callbacks.
+        self.store_aliases = False
+
+        # --xdk-sigs: name XDK library functions from the per-build tables in
+        # xdk/ (tools/xdk/match.py) and take the byte matches as known starts.
+        # Off by default until measured on every game. xdk_matches can be
+        # handed in (a tools.xdk.match.Result); otherwise the pass matches the
+        # image itself. xdk_build overrides the table the image's libraries pick.
+        self.xdk_sigs = False
+        self.xdk_build: Optional[int] = None
+        self.xdk_matches = None
+        # start -> signature length, the function-end check in _build_functions
+        self._xdk_len: Dict[int, int] = {}
+        # start -> (detector end, signature end) where they differ
+        self.xdk_end_mismatch: Dict[int, Tuple[int, int]] = {}
+        self.xdk_end_extended: Set[int] = set()
+        self.xdk_rejected: List[str] = []
+
+        # --harvest-code-ptrs: a code pointer read out of data that lands
+        # right after a function's end becomes a start
+        # (_pass_harvest_code_ptrs). Off by default until measured.
+        self.harvest_code_ptrs = False
+        # The starts it added, for reporting.
+        self.harvested: Set[int] = set()
+
     def detect_all(self, sections: Optional[List[SectionInfo]] = None) -> int:
         """
         Run all detection passes and build the function database.
@@ -108,6 +136,9 @@ class FunctionDetector:
 
         # Pass 1: Known addresses
         self._pass_known_addresses()
+
+        # Pass 1b: XDK library functions named by signature (--xdk-sigs)
+        self._pass_xdk_signatures()
 
         # Pass 2: Prologue patterns
         for sec in sections:
@@ -154,6 +185,11 @@ class FunctionDetector:
             self.functions.clear()
             self._build_functions(sections)
 
+        # Thread routines passed to the functions that create threads.
+        if self._pass_thread_routines(sections):
+            self.functions.clear()
+            self._build_functions(sections)
+
         # A function that begins immediately after an embedded switch table.
         if self._pass_jump_table_followers(sections):
             self.functions.clear()
@@ -161,6 +197,15 @@ class FunctionDetector:
 
         # A function that begins immediately after a ret, with no padding.
         if self._pass_gap_prologues(sections):
+            self.functions.clear()
+            self._build_functions(sections)
+
+        # Code pointers in data that land right after a function's end
+        # (--harvest-code-ptrs). Rounds, because a start found here gives the
+        # next callback packed after it the end it needs.
+        for _round in range(32):
+            if not self._pass_harvest_code_ptrs(sections):
+                break
             self.functions.clear()
             self._build_functions(sections)
 
@@ -178,6 +223,8 @@ class FunctionDetector:
         self._pass_branch_alias_closure()
 
         self._build_alias_entries()
+
+        self._name_xdk_constant_matches()
 
         # Populate call graph
         self._build_call_graph()
@@ -375,6 +422,19 @@ class FunctionDetector:
             self._table_end_set = (len(self.engine.jump_tables), ends)
         return ends
 
+    def _switch_arms(self) -> set:
+        """Every code address a measured jump table points at.
+
+        A switch arm is code of the function that dispatches to it, and
+        MSVC's memcpy keeps arms straight after a table or a ret. A start
+        there clamps the function it belongs to, so neither the follower pass
+        nor the gap pass starts one on an arm.
+        """
+        arms = set()
+        for tbl in self.engine.jump_tables:
+            arms.update(self.engine.jump_table_entries(tbl))
+        return arms
+
     def _pass_jump_table_followers(self, sections: List[SectionInfo]) -> bool:
         """A function that starts right after an embedded switch table.
 
@@ -414,12 +474,7 @@ class FunctionDetector:
             i = bisect.bisect_right(starts, addr) - 1
             return not (i >= 0 and addr < bounds[i][1])
 
-        # A switch arm is code of the function that dispatches to it, and
-        # MSVC's memcpy keeps arms straight after a table. A start there
-        # clamps the function it belongs to, so arms are never followers.
-        arms = set()
-        for tbl in self.engine.jump_tables:
-            arms.update(self.engine.jump_table_entries(tbl))
+        arms = self._switch_arms()
 
         found = 0
         for tbl, end in sorted(self.engine.jump_tables.items()):
@@ -493,12 +548,18 @@ class FunctionDetector:
             i = bisect.bisect_right(starts, addr) - 1
             return not (i >= 0 and addr < bounds[i][1])
 
+        # A switch arm after a ret is the next case of the function above,
+        # whose dispatch reaches it through the table: a start there clamps
+        # that function and leaves the arms past it owned by nothing
+        # (apexJCL/xboxrecomp 804060e, 609be93, MIT: SSX 3's memcpy).
+        arms = self._switch_arms()
         added = False
         for insn in list(self.engine.instructions.values()):
             if not insn.is_ret:
                 continue
             nxt = insn.end_address
-            if nxt in self._candidates or nxt in self.functions:
+            if (nxt in self._candidates or nxt in self.functions
+                    or nxt in arms):
                 continue
             section = self.image.get_section_at_va(nxt)
             if section is None or not section.executable:
@@ -589,6 +650,75 @@ class FunctionDetector:
             config.CONFIDENCE_KNOWN,
             "entry_point"
         )
+
+    # XDK matches that only name a function found otherwise: constants alone
+    # pick the closest unclaimed start, and an OOVPA checks a few bytes only
+    XDK_NAME_ONLY = ("constants", "oovpa")
+
+    def _pass_xdk_signatures(self) -> None:
+        """Pass 1b: XDK library functions found by the signature tables.
+
+        A byte match (or the image's own .XTLID) is as good as a known
+        address: the masked bytes of the whole function and its callees'
+        agree with the library it was signed from. Those become starts with
+        method "xdk_sig" and their names go to the label manager. A match by
+        constants alone is weaker -- it picks the closest unclaimed start --
+        and so is an OOVPA (XbSymbolDatabase, a few bytes per function; its
+        names are ODbL-1.0-derived), so those only name a function the other
+        passes find anyway (_name_xdk_constant_matches); they never make a
+        start. Where the tables and the OOVPAs disagree, neither names it.
+
+        A match landing inside an instruction the sweep decoded is refused
+        and reported: the sweep and the signature disagree on the stream, and
+        a start there would clamp the function it sits in (the same guard the
+        seed loop in disasm.py applies).
+        """
+        if not self.xdk_sigs:
+            return
+        if self.xdk_matches is None:
+            from tools.xdk.match import match_for_detector
+            self.xdk_matches = match_for_detector(self.image.raw_data,
+                                                  self.xdk_build)
+        res = self.xdk_matches
+        for va, m in sorted(res.matches.items()):
+            if m.kind != "function" or m.method in self.XDK_NAME_ONLY:
+                continue
+            if va in self.not_functions:
+                self.xdk_rejected.append(f"{m.name} at 0x{va:08X}: not_function seed")
+                continue
+            if self.image.get_section_at_va(va) is None:
+                continue
+            if va not in self.engine.instructions:
+                if self.engine.instruction_covering(va) is not None:
+                    self.xdk_rejected.append(
+                        f"{m.name} at 0x{va:08X}: inside a decoded instruction")
+                    continue
+                if not self.engine.decode_at(va):
+                    self.xdk_rejected.append(f"{m.name} at 0x{va:08X}: does not decode")
+                    continue
+            self._add_candidate(va, max(m.confidence, config.CONFIDENCE_PROLOGUE + 0.01),
+                                "xdk_sig")
+            self._name_xdk(va, m)
+            if m.len:
+                self._xdk_len[va] = m.len
+
+    def _name_xdk(self, va: int, m) -> None:
+        sec = self.image.get_section_at_va(va)
+        self.labels.add(Label(address=va, name=m.name,
+                              label_type=LabelType.FUNCTION,
+                              section=sec.name if sec else "",
+                              confidence=m.confidence))
+        f = self.functions.get(va)
+        if f is not None:
+            f.name = m.name
+
+    def _name_xdk_constant_matches(self) -> None:
+        """Names matched by constants alone, on functions found otherwise."""
+        if not self.xdk_sigs or self.xdk_matches is None:
+            return
+        for va, m in self.xdk_matches.matches.items():
+            if m.kind == "function" and m.method in self.XDK_NAME_ONLY and va in self.functions:
+                self._name_xdk(va, m)
 
     def _pass_prologues(self, section: SectionInfo) -> None:
         """
@@ -691,6 +821,25 @@ class FunctionDetector:
             else:
                 i += 1
 
+    def _direct_jmp_target(self, addr: int) -> Optional[int]:
+        """Where a `jmp rel32` / `jmp rel8` at addr goes, read from the bytes
+        (the sweep may not have decoded addr), or None."""
+        sec = self.image.get_section_at_va(addr)
+        if sec is None or not sec.executable:
+            return None
+        cache = self.__dict__.setdefault("_jmp_sec_bytes", {})
+        data = cache.get(sec.name)
+        if data is None:
+            data = cache[sec.name] = self.image.get_section_data(sec)
+        o = addr - sec.virtual_addr
+        if o + 2 <= len(data) and data[o] == 0xEB:
+            rel = data[o + 1] - 0x100 if data[o + 1] & 0x80 else data[o + 1]
+            return (addr + 2 + rel) & 0xFFFFFFFF
+        if o + 5 <= len(data) and data[o] == 0xE9:
+            rel = int.from_bytes(data[o + 1:o + 5], "little", signed=True)
+            return (addr + 5 + rel) & 0xFFFFFFFF
+        return None
+
     def _pass_call_targets(self, sections: List[SectionInfo]) -> None:
         """
         Pass 4: Add destinations of direct call instructions as function starts.
@@ -702,7 +851,27 @@ class FunctionDetector:
                               sec.virtual_addr + sec.virtual_size):
                 code_ranges.add(addr)
 
-        call_targets = self.engine.get_call_targets()
+        call_targets = list(self.engine.get_call_targets())
+        # A call target that is only a direct jmp (an import-style thunk:
+        # XAPI's XInitDevices is `jmp USBD_Init`) makes the jmp's target a
+        # call target too. In XPP the real body can sit right after a
+        # descriptor table the sweep walked as code, out of phase; BLACK's
+        # 0x0027D058 became an unresolved stub that way. Only targets reached
+        # like this are decoded, so XPP's data stays undecoded.
+        seen = set(call_targets)
+        for target in list(call_targets):
+            t = target
+            for _hop in range(4):
+                t = self._direct_jmp_target(t)
+                if t is None or t in seen:
+                    break
+                seen.add(t)
+                # Only where the sweep stepped over the target: a jmp into a
+                # body the sweep decoded is left to the tail-jump pass (an
+                # entry `jmp` to a rotated loop test must not split its
+                # function). The realign below still wants a function body.
+                if t not in self.engine.instructions:
+                    call_targets.append(t)
         realigned = unaligned = 0
         for target in call_targets:
             section = self.image.get_section_at_va(target)
@@ -796,6 +965,33 @@ class FunctionDetector:
             print(f"  {found} function address(es) installed into"
                   f" indirect-call slots")
 
+    @staticmethod
+    def _stores_imm_to_memory(insn) -> bool:
+        """`mov dword ptr [...], imm32` (C7 /0 with a memory ModRM)."""
+        raw = bytes.fromhex(insn.bytes_hex)
+        i = 0
+        while i < len(raw) and raw[i] in (0x26, 0x2E, 0x36, 0x3E, 0x64, 0x65):
+            i += 1                      # segment override
+        return (insn.mnemonic.lower() == "mov" and i + 1 < len(raw)
+                and raw[i] == 0xC7 and (raw[i + 1] >> 6) != 3
+                and (raw[i + 1] >> 3) & 7 == 0)
+
+    def _on_body_stream(self, start: int, target: int,
+                        max_insns: int = 65536) -> bool:
+        """Is target an instruction boundary of the straight decode from
+        start? Stepping by instruction length from the body's first byte
+        must land on it exactly; a gap in the decode (an embedded table)
+        is a refusal."""
+        addr = start
+        for _ in range(max_insns):
+            if addr >= target:
+                return addr == target
+            insn = self.engine.instructions.get(addr)
+            if insn is None:
+                return False
+            addr = insn.end_address
+        return False
+
     def _pass_imm_ref_targets(self, sections: List[SectionInfo]) -> bool:
         """
         An immediate that points into unclaimed executable bytes and decodes as
@@ -849,13 +1045,66 @@ class FunctionDetector:
             return any(lo <= addr < hi for lo, hi in code_ranges)
 
         targets = set()
+        inside = set()
+        stored = set()
         for insn in self.engine.instructions.values():
             target = insn.imm_ref
             if target is None or target in self.functions:
                 continue
-            if inside_a_function(target) or not in_code_section(target):
+            if not in_code_section(target):
+                continue
+            if inside_a_function(target):
+                inside.add(target)
+                if self._stores_imm_to_memory(insn):
+                    stored.add(target)
                 continue
             targets.add(target)
+
+        # Inside a function: an alias, never a start. A function that ends
+        # in a ret and nop padding runs on into the next one when only int3
+        # runs split bodies (_pass_cc_boundaries), and a routine taken only as
+        # an immediate there was lost. Test Drive (2002) passes its thread
+        # routines to CreateThread as `push imm32` (0x0004B700, its stream
+        # service loop, among six), and the thread found nothing to run and
+        # ended; 97 of the 475 starts Midtown Madness 3 had to seed follow
+        # nop padding the same way. An alias shares the enclosing end and
+        # cannot clamp anyone (as _pass_data_ptr_targets' do), so the same
+        # evidence a start needs is enough: a clean start (only a ret, jmp or
+        # int3 and padding before it) on an instruction the sweep decoded,
+        # probing as a body.
+        aliased = 0
+        for target in sorted(inside):
+            if target in self._alias_entries:
+                continue
+            if target not in self.engine.instructions:
+                continue
+            j = bisect.bisect_right(starts, target) - 1
+            if j < 0 or not bounds[j][0] < target < bounds[j][1]:
+                continue
+            # A code address the guest stores into memory, `mov [esi+0x10],
+            # imm32`, is a callback being installed into a struct or vtable
+            # slot that is later called through: the guest's own evidence,
+            # and it lands where the compiler put the code, often mid-body
+            # (Halo 2's 0x310389; AlexXT/XboxXBERecomp fecb7db, 5c6c3f5,
+            # cc510ae, MIT). An alias cannot clamp the body it sits in, so
+            # the clean-start test is dropped for a store -- but only on an
+            # instruction of the body's own decode stream, so an integer
+            # that happens to land mid-instruction or in an overlapping
+            # decode never makes an entry.
+            if not (self._starts_clean(target)
+                    or (self.store_aliases and target in stored
+                        and self._on_body_stream(bounds[j][0], target))):
+                continue
+            if self.engine.reads_flags_on_entry(target):
+                continue
+            if not (self.engine.probes_as_returning_body(target)
+                    or self.engine.probes_as_vcall_thunk(target)
+                    or self._tail_calls_known_function(target)):
+                continue
+            self._alias_entries[target] = bounds[j][1]
+            aliased += 1
+        if aliased:
+            print(f"  {aliased} immediate(s) inside a function taken as an alias entry")
 
         found = 0
         for target in sorted(targets):
@@ -870,6 +1119,14 @@ class FunctionDetector:
             # stubs; and 113178 (0x1BA1A) cut a callback in the same pass that
             # found it, so two of its returns were stubs too.
             if not self._starts_clean(target):
+                continue
+            # No function begins by reading flags: no caller hands it any.
+            # _starts_clean already refuses the jcc straight after another
+            # body's cmp; this is the one that cannot see the compare -- a
+            # block MSVC moved out of line after a jmp or ret, entered only
+            # by branches from code that set the flags (spriteice 3d838fd:
+            # JSRF's IOCTL code 0x74004 named such a jne).
+            if self.engine.reads_flags_on_entry(target):
                 continue
             # An immediate alone cannot justify splitting an instruction the
             # sweep already decoded. It may be an integer constant that happens
@@ -909,7 +1166,109 @@ class FunctionDetector:
 
         if found:
             print(f"  {found} function address(es) taken as an immediate")
-        return found > 0
+        return found > 0 or aliased > 0
+
+    def _pass_thread_routines(self, sections: List[SectionInfo]) -> bool:
+        """
+        A thread's start routine, pushed as an argument to the function that
+        creates the thread (and an interrupt or DPC routine, pushed to
+        KeInitializeInterrupt or KeInitializeDpc).
+
+        _pass_imm_ref_targets wants a body that reaches a ret in a straight
+        line, and a thread routine is a loop: its back jmp comes before any
+        ret. Test Drive (2002) passes six such routines to CreateThread
+        (0x0004B700, its stream service loop, among them) and nothing found
+        them, so each thread ended at once and the game waited on it forever
+        [verified: TD2002's scan and run, 2026-11-30].
+
+        The argument is better evidence than any immediate. The functions that
+        create threads are the ones that call PsCreateSystemThread(Ex) (XAPI's
+        CreateThread among them), plus small wrappers around those; an
+        address pushed in the few instructions before a call to one of them,
+        landing on a clean start in code, is a routine. A start in a gap, an
+        alias inside a body (it then shares the body's end).
+        """
+        # And the routines a kernel object is initialised with: D3D's GPU
+        # interrupt routine is only a push before KeInitializeInterrupt, and
+        # without it BlockUntilVerticalBlank waited forever after the first
+        # flip ("[NV2A] vblank -> ISR not callable"; TD2002's 0x000B5DC0 and
+        # 0x000F0430, MM3's 0x00348000, all seeded by hand).
+        thunks = {ki.thunk_addr for ki in getattr(self.image, "kernel_imports", ())
+                  if ki.name in ("PsCreateSystemThreadEx", "PsCreateSystemThread",
+                                 "KeInitializeInterrupt", "KeInitializeDpc")}
+        if not thunks:
+            return False
+        bounds = sorted((f.start, f.end) for f in self.functions.values())
+        starts = [b[0] for b in bounds]
+
+        def owner(addr: int) -> Optional[int]:
+            i = bisect.bisect_right(starts, addr) - 1
+            return bounds[i][0] if i >= 0 and addr < bounds[i][1] else None
+
+        calls = [i for i in self.engine.instructions.values() if i.is_call]
+        creators = {owner(i.address) for i in calls if i.memory_ref in thunks}
+        creators.discard(None)
+        # One level of wrappers, kept small: a big function that calls
+        # CreateThread itself pushes its routine right there, at a call
+        # already counted.
+        wrappers = set()
+        for i in calls:
+            if i.call_target in creators:
+                f = owner(i.address)
+                if f is not None and f not in creators:
+                    end = bounds[bisect.bisect_right(starts, f) - 1][1]
+                    if end - f <= 0x200:
+                        wrappers.add(f)
+        targets_of = creators | wrappers
+        code_ranges = [(sec.virtual_addr, sec.virtual_addr + sec.virtual_size)
+                       for sec in sections]
+
+        def in_code(addr: int) -> bool:
+            return any(lo <= addr < hi for lo, hi in code_ranges)
+
+        def before(addr: int):
+            for back in range(1, 16):
+                insn = self.engine.instructions.get(addr - back)
+                if insn is not None and insn.end_address == addr:
+                    return insn
+            return None
+
+        routines = set()
+        for i in calls:
+            if not (i.call_target in targets_of or i.memory_ref in thunks):
+                continue
+            prev, a = None, i.address
+            for _ in range(8):
+                prev = before(a)
+                if prev is None:
+                    break
+                if (prev.mnemonic.lower() == "push" and prev.imm_ref is not None
+                        and in_code(prev.imm_ref)):
+                    routines.add(prev.imm_ref)
+                a = prev.address
+
+        found = aliased = 0
+        for target in sorted(routines):
+            if target in self.functions or target in self._alias_entries:
+                continue
+            if target not in self.engine.instructions and not self.engine.decode_at(target):
+                continue
+            if not self._starts_clean(target):
+                continue
+            if not self.engine.probes_as_function_body(target):
+                continue
+            j = bisect.bisect_right(starts, target) - 1
+            if j >= 0 and bounds[j][0] < target < bounds[j][1]:
+                self._alias_entries[target] = bounds[j][1]
+                aliased += 1
+            else:
+                self._add_candidate(target, config.CONFIDENCE_IMM_REF,
+                                    "thread_routine")
+                found += 1
+        if found or aliased:
+            print(f"  {found + aliased} thread routine(s) from the calls that create threads"
+                  f" ({len(creators)} creators, {len(wrappers)} wrappers)")
+        return found + aliased > 0
 
     def _pass_tail_jump_targets(self, sections: List[SectionInfo]) -> bool:
         """
@@ -995,9 +1354,18 @@ class FunctionDetector:
         section's range fails the decode; an offset into a real function fails
         the gap.
         """
+        # A library's own data section can be disassembled as code -- the XBE
+        # marks nearly every section executable and only the conventional PE
+        # names are excluded (loader.DATA_SECTION_NAMES) -- but its tables are
+        # still tables. Midtown Madness 3's BINKDATA holds 110 pointers to Bink
+        # functions nothing else names, and skipping it as "code" lost every
+        # one [verified: MM3 seed list against default.xbe, 2026-11-25]. Scan
+        # such sections, and never take a target inside one.
+        data_named = self._data_named
+
         code_ranges = [(sec.virtual_addr, sec.virtual_addr + sec.virtual_size)
-                       for sec in sections]
-        code_names = {sec.name for sec in sections}
+                       for sec in sections if not data_named(sec.name)]
+        code_names = {sec.name for sec in sections if not data_named(sec.name)}
 
         def in_code_section(addr: int) -> bool:
             return any(lo <= addr < hi for lo, hi in code_ranges)
@@ -1024,10 +1392,40 @@ class FunctionDetector:
         # Where each target was read, for the table-context test below.
         seen_at: Dict[int, List[Tuple[bytes, int]]] = {}
         for sec in self.image.sections:
-            if sec.name in code_names:
-                continue                    # scan data, not code
             data = self.image.get_section_data(sec)
             if not data:
+                continue
+            if sec.name in code_names:
+                # A library's tables can sit in its own code section: XDK
+                # 4361's D3D keeps its device method tables in D3D, and
+                # Test Drive (2002) reached 20 of them only by pointer, which
+                # nothing found [verified: TD2002's observed seeds, stored in
+                # D3D and XPP, 2026-11-30]. Code is not a table, so only
+                # aligned runs of three or more code pointers, in bytes no
+                # function covers. And only what lands on a function start
+                # or in a gap: a switch's jump table sits in code after its
+                # function too, and its entries are case labels inside that
+                # body, not entry points (taking them added ~950 aliases to
+                # MM3, nearly all mid-function).
+                base = sec.virtual_addr
+                run = []
+
+                def take(r):
+                    if len(r) < 3:
+                        return
+                    for o, v in r:
+                        if v in self.functions or not inside_a_function(v):
+                            targets.add(v)
+                            seen_at.setdefault(v, []).append((data, o))
+
+                for off in range(0, len(data) - 3, 4):
+                    value = int.from_bytes(data[off:off + 4], "little")
+                    if in_code_section(value) and not inside_a_function(base + off):
+                        run.append((off, value))
+                        continue
+                    take(run)
+                    run = []
+                take(run)
                 continue
             for off in range(0, len(data) - 3, 4):
                 value = int.from_bytes(data[off:off + 4], "little")
@@ -1147,6 +1545,193 @@ class FunctionDetector:
 
         if found:
             print(f"  {found} function address(es) found in data tables")
+        return found > 0
+
+    @staticmethod
+    def _data_named(name: str) -> bool:
+        """A library's data section the XBE marks executable (BINKDATA,
+        XGRPH_RD): disassembled, but its words are a table's."""
+        upper = name.upper()
+        return upper.endswith("DATA") or upper.endswith("_RD")
+
+    def _loose_switch_arms(self, max_entries: int = 512) -> set:
+        """Entries of every table a `jmp [reg*4 + disp]` names, read until
+        a value leaves the table's section. Wider than _switch_arms, which
+        knows only the tables resync_jump_tables measured: for refusing a
+        start, not for making one."""
+        arms = set()
+        for tbl in self.engine._jt_candidates:
+            sec = self.image.get_section_at_va(tbl)
+            if sec is None:
+                continue
+            lo, hi = sec.virtual_addr, sec.virtual_addr + sec.virtual_size
+            for k in range(max_entries):
+                value = self.image.read_u32_at_va(tbl + 4 * k)
+                if value is None or not (lo <= value < hi):
+                    break
+                arms.add(value)
+        return arms
+
+    def _pass_harvest_code_ptrs(self, sections: List[SectionInfo]) -> bool:
+        """
+        A code pointer in data, landing right after a function's end, is a
+        function start (--harvest-code-ptrs).
+
+        XPP's USB class drivers are reached only through descriptor tables
+        that XAPI hands to the USB stack: BLACK's 0x0027CF20-0x0027D057 names
+        six callbacks (0x0027DC96, 0x0027E397, 0x0027E3E9, 0x0027E7DD,
+        0x0027EDFC, 0x00282EF5). Each is frameless, packed straight after the
+        previous function's ret with no padding (XPP is not aligned), and
+        nothing calls or jumps to it. No pass makes a start there:
+        _pass_gap_prologues wants a prologue, and _pass_data_ptr_targets reads
+        a code section's words only in runs of three and makes aliases of
+        what it finds, never starts. Without this pass four of the six are
+        aliases running to the next start, and 0x0027E397 and 0x0027E3E9
+        are nothing at all [verified: antbox c1dcd154, 2026-12-07]. The same
+        pair sits in MC3, Burnout 3 and TD2002's XPP.
+
+        The words read are every dword of a section that is not code, and the
+        dwords of a code section that no function covers (a table the sweep
+        walked as code). The XBE has no relocations, so a value that happens
+        to fall in code is told from a pointer only by where it lands. It
+        becomes a start only when all of these hold:
+
+          - it lands in a code section, in a gap no function covers. Inside
+            a function it would cut that function short, and most false
+            values land there: BLACK's 0x0027D02C holds 0x000A0200, which is
+            the middle of an instruction in .text;
+          - a function built from the other passes ends right in front of it
+            in a ret or an unconditional jmp, with at most alignment padding
+            between. That is where a linker puts the next function. A value
+            in a gap anywhere else is left to _pass_data_ptr_targets;
+          - it is not a switch arm (of any table an indexed jmp names,
+            measured or not), a jump or index table, padding, or a
+            "not_function" address, and the jmp in front is not a switch
+            dispatch;
+          - the bytes probe as a function body, the test a realigned call
+            target gets. Where the sweep came out of phase there, the stream
+            is realigned (decode_at), as for a call target.
+
+        Returns whether anything was added, so the caller can rebuild.
+        """
+        if not self.harvest_code_ptrs:
+            return False
+        code = [sec for sec in sections if not self._data_named(sec.name)]
+        code_names = {sec.name for sec in code}
+        code_ranges = []
+        for sec in code:
+            raw = len(self.image.get_section_data(sec) or b"")
+            code_ranges.append((sec.virtual_addr,
+                                sec.virtual_addr + min(raw, sec.virtual_size)))
+
+        def in_code(addr: int) -> bool:
+            return any(lo <= addr < hi for lo, hi in code_ranges)
+
+        bounds = sorted((f.start, f.end) for f in self.functions.values())
+        starts = [b[0] for b in bounds]
+        ends = {}
+        for f in self.functions.values():
+            ends.setdefault(f.end, f.start)
+
+        def in_a_gap(addr: int) -> bool:
+            i = bisect.bisect_right(starts, addr) - 1
+            return not (i >= 0 and addr < bounds[i][1])
+
+        # Every value that falls in code, from data sections and from the
+        # gaps of code sections.
+        values = set()
+        for sec in self.image.sections:
+            data = self.image.get_section_data(sec)
+            if not data:
+                continue
+            base = sec.virtual_addr
+            if sec.name in code_names:
+                # Only words no function covers: a table the sweep walked
+                # as code. A function's own bytes are instructions.
+                for off in range(0, len(data) - 3, 4):
+                    va = base + off
+                    if not (in_a_gap(va) and in_a_gap(va + 3)):
+                        continue
+                    v = int.from_bytes(data[off:off + 4], "little")
+                    if in_code(v):
+                        values.add(v)
+                continue
+            for off in range(0, len(data) - 3, 4):
+                v = int.from_bytes(data[off:off + 4], "little")
+                if in_code(v):
+                    values.add(v)
+
+        # Switch arms, from every table an indexed jmp names, measured or
+        # not: an arm parked after its function's last ret looks exactly like
+        # a packed callback, and BLACK's 0x0002B3B0 dispatches through a
+        # six-entry table resync_jump_tables did not measure.
+        arms = self._switch_arms() | self._loose_switch_arms()
+        found = 0
+        added = []     # (start, end) of what this round found
+        for v in sorted(values):
+            if (v in self._candidates or v in self.functions
+                    or v in self.not_functions or v in arms):
+                continue
+            # A pointer to a table is not a pointer to code.
+            if (v in self.engine.jump_tables or self.engine.is_jump_table_ref(v)
+                    or v in self.engine.byte_tables):
+                continue
+            if not in_a_gap(v) or any(lo < v < hi for lo, hi in added):
+                continue
+            # A function ends right in front: at v, or before padding
+            # that runs to v.
+            prev_end = None
+            if v in ends:
+                prev_end = v
+            else:
+                # The nearest end in front: of a built function, or of one
+                # this round found (a run of aligned callbacks).
+                i = bisect.bisect_right(starts, v) - 1
+                near = bounds[i][1] if i >= 0 else None
+                if added and added[-1][1] < v and (
+                        near is None or added[-1][1] > near):
+                    near = added[-1][1]
+                if near is not None and near < v \
+                        and self._skip_padding(near) == v:
+                    prev_end = near
+            if prev_end is None:
+                continue
+            # A ret or an unconditional jmp, but not a switch dispatch: what
+            # follows that is its arms (or its table).
+            last = self.engine._instruction_ending_at(prev_end)
+            if last is None or not (
+                    last.is_ret or (last.is_jump and not last.is_cond_jump)):
+                continue
+            if last.jump_table is not None:
+                continue
+            # Alignment padding is not a start, and the padding in front of
+            # a switch table is where junk words land most: MA2's 0x00040326
+            # is the `mov edi, edi` before one, DS2's 0x00080019 a `lea ecx,
+            # [ecx]`.
+            if self._skip_padding(v) != v:
+                continue
+            if not self.engine.probes_as_function_body(v):
+                continue
+            if v not in self.engine.instructions \
+                    and not self.engine.decode_at(v):
+                continue
+            self._add_candidate(v, config.CONFIDENCE_DATA_PTR, "code_ptr")
+            if v in self._candidates:
+                self.harvested.add(v)
+                found += 1
+                # Its end, so a callback packed straight after it is found
+                # in this round rather than the next (the values go up).
+                i = bisect.bisect_right(starts, v)
+                sec = self.image.get_section_at_va(v)
+                end = self._find_function_end(
+                    v, starts[i] if i < len(starts) else None,
+                    sec.virtual_addr + sec.virtual_size if sec else None)
+                if end > v:
+                    ends.setdefault(end, v)
+                    added.append((v, end))
+
+        if found:
+            print(f"  {found} function(s) harvested from code pointers in data")
         return found > 0
 
     def _pass_cond_branch_orphans(self, bodies, starts) -> bool:
@@ -1395,6 +1980,23 @@ class FunctionDetector:
                 sec_end = section.virtual_addr + section.virtual_size
 
             end_addr = self._find_function_end(start_addr, next_func, sec_end)
+
+            # A signature's length is the reachable code of that library
+            # function in the title it was signed from. Shorter here means
+            # the walk stopped early; take the signed extent when no other
+            # start sits inside it. Any other difference is reported only.
+            sig_len = self._xdk_len.get(start_addr)
+            if sig_len:
+                sig_end = start_addr + sig_len
+                if (end_addr < sig_end and (next_func is None or next_func >= sig_end)
+                        and (sec_end is None or sig_end <= sec_end)):
+                    self.xdk_end_extended.add(start_addr)
+                    self.xdk_end_mismatch[start_addr] = (end_addr, sig_end)
+                    end_addr = sig_end
+                elif end_addr != sig_end:
+                    self.xdk_end_mismatch[start_addr] = (end_addr, sig_end)
+                else:
+                    self.xdk_end_mismatch.pop(start_addr, None)
 
             # Count instructions
             insns = self.engine.get_instructions_in_range(start_addr, end_addr)

@@ -20,7 +20,7 @@ typedef void (*recomp_exit_hook_fn)(const char *why);
 void recomp_exit_hook_set(recomp_exit_hook_fn fn);
 
 /* One more hook beside it (the pads' motors off, src/input/input_core.c);
- * up to four, a hook added twice is there once. Any thread. */
+ * up to eight, a hook added twice is there once. Any thread. */
 void recomp_exit_hook_add(recomp_exit_hook_fn fn);
 
 /* Calls the hook, if one is set, and the added ones, with why ("window"). */

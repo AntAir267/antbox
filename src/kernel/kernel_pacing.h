@@ -58,6 +58,11 @@ int  xbox_PacingMode(void);
  * the wait at any pacing, as the gate holder's safe point. */
 extern volatile int g_xbox_spin_sleep;
 extern volatile int g_xbox_irq_pending;
+/* Also read by RECOMP_SPIN_WAIT: 1 while the push-buffer executor sleeps
+ * waiting for work (RECOMP_DEBUG=pb_wake=1, xbox_memory_layout.c), so a
+ * pass calls the wait at any pacing and xbox_SpinWait pokes it first. */
+extern volatile int g_xbox_pb_armed;
+void xbox_Nv2aPoke(void);
 
 /* One pass of a lowered loop whose condition was still true. First a safe
  * point (xbox_IrqSafePoint): the gate holder runs what was posted. Mode spin

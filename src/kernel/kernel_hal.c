@@ -993,6 +993,31 @@ KIRQL __stdcall xbox_KeRaiseIrqlToDpcLevel(void)
     return old;
 }
 
+/*
+ * KeRaiseIrqlToSynchLevel - raise to SYNCH_LEVEL, which on a uniprocessor NT
+ * kernel (the Xbox's) is DISPATCH_LEVEL (wdm.h, NT_UP). It returned PASSIVE
+ * and recorded nothing, so code that raised through it was invisible to the
+ * one-CPU gate and the interrupt hold-offs while it edited what they guard,
+ * and its KfLowerIrql(old) was a lower from a level never taken. Tracked as
+ * KeRaiseIrqlToDpcLevel is, so the pair goes through the gate like any other
+ * raise. (danillogical/xboxrecomp 92715dc, MIT.)
+ *
+ * Called above SYNCH_LEVEL (an ISR), NT bugchecks: a raise may not lower.
+ * Here the level is left where it is and returned, so the caller's
+ * KfLowerIrql(old) puts back exactly what it found.
+ */
+KIRQL __stdcall xbox_KeRaiseIrqlToSynchLevel(void)
+{
+    KIRQL old = g_current_irql;
+
+    if (old > XBOX_SYNCH_LEVEL)
+        return old;
+    irql_track(old, XBOX_SYNCH_LEVEL, IRQL_CALLER());
+    g_current_irql = XBOX_SYNCH_LEVEL;
+    irql_publish();
+    return old;
+}
+
 /* ============================================================================
  * KeTickCount
  *
@@ -1015,7 +1040,9 @@ int xbox_DetSeed(void)
 {
     static int on = -1;
     if (on < 0) {
-        on = recomp_env_on(RENV_DETSEED);
+        /* Lockstep (host_time.h) needs it: its clock is the same function
+         * of the ticks in every run only from the same start. */
+        on = recomp_env_on(RENV_DETSEED) || xbox_LockstepMode() > 0;
         if (on)
             fprintf(stderr, "[DETSEED] on: the guest's clocks start from fixed values\n");
     }
@@ -1036,6 +1063,12 @@ static uint64_t detseed_elapsed_ns(void)
  * detseed DETSEED_TICK0 plus the ms since the process started. */
 uint32_t xbox_GuestTickCount(void)
 {
+    uint64_t ls;
+    /* Lockstep (host_time.h): every guest clock is one reading of its
+     * clock, not a host base plus the skew (two host reads, a few ns apart,
+     * so not the same in two runs). The skew is not added to it. */
+    if (xbox_LockstepElapsedNs(&ls))
+        return DETSEED_TICK0 + (uint32_t)(ls / 1000000u);
     if (xbox_DetSeed())
         return DETSEED_TICK0 + (uint32_t)(detseed_elapsed_ns() / 1000000u);
     return GetTickCount();
@@ -1057,7 +1090,15 @@ static void xbox_update_tick_count(void)
 LARGE_INTEGER __stdcall xbox_KeQueryPerformanceCounter(void)
 {
     LARGE_INTEGER counter;
-    uint64_t skew = xbox_GuestSkewNs();     /* the guest's clock (host_time.h) */
+    uint64_t skew, ls;
+    if (xbox_LockstepElapsedNs(&ls)) {      /* see xbox_GuestTickCount */
+        LARGE_INTEGER freq;
+        QueryPerformanceFrequency(&freq);
+        counter.QuadPart = (LONGLONG)(ls / 1000000000ull) * freq.QuadPart
+            + (LONGLONG)(ls % 1000000000ull) * freq.QuadPart / 1000000000ll;
+        return counter;
+    }
+    skew = xbox_GuestSkewNs();              /* the guest's clock (host_time.h) */
     QueryPerformanceCounter(&counter);
     if (xbox_DetSeed()) {
         LARGE_INTEGER freq;
@@ -1135,6 +1176,16 @@ VOID __stdcall xbox_KeQuerySystemTime(PLARGE_INTEGER CurrentTime)
     if (!CurrentTime)
         return;
 
+    /* Lockstep (host_time.h): detseed's date plus the guest clock since
+     * the start, not since the first read, which is a different moment in
+     * each run. */
+    {
+        uint64_t ls;
+        if (xbox_LockstepElapsedNs(&ls)) {
+            CurrentTime->QuadPart = DETSEED_FILETIME0 + (LONGLONG)(ls / 100u);
+            return;
+        }
+    }
     InitOnceExecuteOnce(&s_time_once, anchor_system_time, NULL, NULL);
     QueryPerformanceCounter(&now);
     delta = now.QuadPart - s_time_anchor_counts;
@@ -1338,15 +1389,16 @@ ULONG __stdcall xbox_HalReadSMCTrayState(PULONG TrayState, PULONG TrayStateChang
  * Software Interrupts
  *
  * Used for APC/DPC delivery on Xbox. Stubbed since we don't have real
- * interrupt-driven DPC delivery.
+ * interrupt-driven DPC delivery. FASTCALL, the level in cl, as KfRaiseIrql
+ * (Cxbx-Reloaded EmuKrnlHal.cpp declares both FASTCALL; the NT HAL's are).
  * ============================================================================ */
 
-VOID __stdcall xbox_HalClearSoftwareInterrupt(KIRQL RequestIrql)
+VOID __fastcall xbox_HalClearSoftwareInterrupt(KIRQL RequestIrql)
 {
     (void)RequestIrql;
 }
 
-VOID __stdcall xbox_HalRequestSoftwareInterrupt(KIRQL RequestIrql)
+VOID __fastcall xbox_HalRequestSoftwareInterrupt(KIRQL RequestIrql)
 {
     (void)RequestIrql;
 }
@@ -1518,16 +1570,18 @@ VOID __stdcall xbox_AvSendTVEncoderOption(
          * creation failed with E_FAIL.
          *
          * HDTV pack keeps 480p/720p available to titles that offer them;
-         * NTSC-M and 60Hz are the North American retail default, and match
-         * the region reported by ExQueryNonVolatileSetting.
+         * the standard and refresh are the factory AV region
+         * ExQueryNonVolatileSetting(XC_FACTORY_AV_REGION) reports
+         * (xbox_GetAvRegion): NTSC-M and 60Hz, the North American retail
+         * default, always. One source, so
+         * XGetVideoStandard and D3D's mode table never disagree.
          *
          * The dashboard's settings (XC_VIDEO) go in as well, as the real
          * kernel does: D3D lists a widescreen row only with 0x00010000 here
          * and an HDTV row only with its 0x000E0000 bit (Burnout 3's
          * sub_0035BB10), so a title asking for 480p would find no mode. */
         *Result = AV_PACK_HDTV
-                | (AV_STANDARD_NTSC_M << AV_STANDARD_SHIFT)
-                | AV_REFRESH_60Hz
+                | (xbox_GetAvRegion() & 0x00C0FF00u)
                 | g_xc_video;
         break;
 
@@ -1805,6 +1859,9 @@ ULONGLONG __stdcall xbox_KeQueryInterruptTime(void)
      * scale by 10,000. Resolution is coarser than the real kernel's, but it is
      * monotonic, which is the property callers actually depend on.
      */
+    uint64_t ls;
+    if (xbox_LockstepElapsedNs(&ls))        /* see xbox_GuestTickCount */
+        return ls / 100u;
     if (xbox_DetSeed())
         return detseed_elapsed_ns() / 100u + xbox_GuestSkewNs() / 100u;
     return (ULONGLONG)GetTickCount64() * 10000ULL + xbox_GuestSkewNs() / 100u;
@@ -1834,7 +1891,11 @@ uint64_t xbox_ReadTimeStampCounter(void)
     static LARGE_INTEGER freq;
     static LARGE_INTEGER origin;
     LARGE_INTEGER now;
+    uint64_t ls;
 
+    if (xbox_LockstepElapsedNs(&ls))        /* see xbox_GuestTickCount */
+        return (ls / 1000000000ull) * XBOX_TSC_HZ
+             + (ls % 1000000000ull) * XBOX_TSC_HZ / 1000000000ull;
     if (freq.QuadPart == 0) {
         QueryPerformanceFrequency(&freq);
         QueryPerformanceCounter(&origin);

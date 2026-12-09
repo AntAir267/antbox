@@ -41,6 +41,8 @@
 #include "kernel.h"   /* XBOX_CONTIG_BASE / XBOX_CONTIG_SIZE */
 #include "nv2a_pb_state.h"
 #include "nv2a_pb_split.h"
+#include "nv2a_pb_writers.h"
+#include "nv2a_pb_api.h"
 #include "platform/host_time.h"
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
@@ -55,6 +57,9 @@ static int s_seen_count;
  * looking method numbers out of parameter data, and the counts then describe
  * nothing. Unrecognised words are the tell. */
 static uint32_t s_tot_words, s_tot_unknown, s_tot_jumps, s_tot_segments;
+static uint64_t s_all_words;    /* never reset: RECOMP_TRACE=pb_cpu */
+
+uint64_t nv2a_pb_scan_words(void) { return s_all_words; }
 
 /* Walks that stopped short of PUT. Counted because after eight warning lines
  * a stop is otherwise silent. */
@@ -559,6 +564,8 @@ void nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
         s_scan_enabled = recomp_env(RENV_PB_SCAN) != NULL;
     if (!(s_scan_enabled || s_exec_enabled) || end_va == start_va)
         return;
+    if (nv2a_pbw < 0)
+        nv2a_pbw_init();            /* RECOMP_TRACE=pb_writers */
     if (s_exec_enabled)
         nv2a_pb_perf_scan_begin();
     if (s_slow_ns == UINT64_MAX) {
@@ -611,6 +618,22 @@ void nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
                 words += n;
                 s_left -= n;
                 s_method += 4u * n;
+                continue;
+            }
+        }
+        /* SET_TRANSFORM_CONSTANT runs (0x0B80..0x0BFC: matrices and shader
+         * constants, 32 words a header), as far as nv2a_pb_exec_const takes
+         * them; incrementing or not, the same limits as above. */
+        if (s_left && s_block && s_subch == 0 && s_method - 0x0B80u < 0x80u) {
+            uint32_t n = block_words(va, end_va, words);
+            if (n && (n = nv2a_pb_exec_const(s_method, s_noninc,
+                                             (const uint32_t *)(mem + va), n))) {
+                va += 4u * n;
+                at = va - 4u;
+                words += n;
+                s_left -= n;
+                if (!s_noninc)
+                    s_method += 4u * n;
                 continue;
             }
         }
@@ -690,6 +713,10 @@ void nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
                 prec_break(at + 4u, va);
             continue;
         }
+        /* The API fast path's marker (nv2a_pb_api.h): pre-decoded state
+         * a natively run XDK function left for this place in the stream. */
+        if (w == NV2A_API_MARK && g_recomp_api_fast > 0 && nv2a_api_marker(at))
+            continue;
         if ((w & 0xE0030003u) == 0u || (w & 0xE0030003u) == 0x40000000u) {
             s_left   = (w >> 18) & 0x7FFu;
             s_subch  = (w >> 13) & 7u;
@@ -697,6 +724,8 @@ void nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
             s_noninc = (w & 0xE0000000u) == 0x40000000u;
             if (nv2a_split)             /* RECOMP_TRACE=pb_split (BO-282.12) */
                 nv2a_split_header(nv2a_split, nv2a_split_class(s_subch, s_method), s_left);
+            if (nv2a_pbw > 0)           /* RECOMP_TRACE=pb_writers */
+                nv2a_pbw_header(at, s_subch, s_method, s_left, s_in_call);
             if (s_slow_ns && s_exec_enabled && s_left) {
                 s_run_t0 = xbox_HostNowNs();
                 s_run_method = s_method;
@@ -714,6 +743,8 @@ void nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
         s_in_call = 0;              /* and whatever call it thought it was in */
         subr_publish();
         sm_drop();
+        if (g_recomp_api_fast > 0)
+            nv2a_api_drop();
         uint32_t v = 0;
         const char *fence = stop_salvage(mem, at, end_va, &v);
         s_tot_stops++;
@@ -757,6 +788,7 @@ void nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
     if (s_exec_enabled)
         nv2a_pb_perf_scan_end();
     s_tot_words += words;
+    s_all_words += words;
     s_tot_unknown += unknown;
     s_tot_jumps += jumps;
     s_tot_segments++;

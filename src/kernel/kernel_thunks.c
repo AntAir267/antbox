@@ -187,6 +187,7 @@ ULONG_PTR xbox_resolve_ordinal(ULONG ordinal)
     case 127: return (ULONG_PTR)xbox_KeQueryPerformanceFrequency;
     case 128: return (ULONG_PTR)xbox_KeQuerySystemTime;
     case 129: return (ULONG_PTR)xbox_KeRaiseIrqlToDpcLevel;
+    case 130: return (ULONG_PTR)xbox_KeRaiseIrqlToSynchLevel;
     case 137: return (ULONG_PTR)xbox_KeRemoveQueueDpc;
     case 139: return (ULONG_PTR)xbox_KeRestoreFloatingPointState;
     case 142: return (ULONG_PTR)xbox_KeSaveFloatingPointState;

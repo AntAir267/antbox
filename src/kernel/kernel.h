@@ -56,6 +56,10 @@ enum {
 #define PASSIVE_LEVEL   0
 #define APC_LEVEL       1
 #define DISPATCH_LEVEL  2
+/* The Xbox kernel is uniprocessor, and on a uniprocessor NT kernel
+ * SYNCH_LEVEL is DISPATCH_LEVEL (wdm.h, NT_UP). Named apart from wdm.h's
+ * SYNCH_LEVEL, which is the multiprocessor value where it is defined. */
+#define XBOX_SYNCH_LEVEL DISPATCH_LEVEL
 
 /*
  * NTSTATUS codes - guard each against Windows SDK redefinition.
@@ -554,6 +558,20 @@ void xbox_kernel_set_ordinal_remap(const unsigned short *map, int count);
 
 /* Initialize path translation with base directories */
 void xbox_path_init(const char* game_dir, const char* save_dir);
+/* The save folder xbox_path_init settled on, as UTF-8: 1, or 0 before it. */
+int xbox_path_save_dir(char *out, size_t n);
+
+/* XLaunchNewImage from one of a title's programs to another (kernel_launch.h).
+ * The handler gets the image the title named ("TDGame.xbe") and the launch
+ * type; it returns the host program to start instead (a full path) or NULL
+ * for the default. The default: an image of the running XBE's name
+ * (xbox_SetLaunchImage) restarts this program, anything else ends it as
+ * before. Either way the launch data page goes along (RECOMP_LAUNCH_DATA). */
+#define XBOX_HAVE_LAUNCH_HANDLER 1
+typedef const char *(*xbox_launch_handler_fn)(const char *image, uint32_t type);
+void xbox_SetLaunchHandler(xbox_launch_handler_fn fn);
+/* The running XBE's file name ("default.xbe"), for the same-image default. */
+void xbox_SetLaunchImage(const char *image);
 
 /* A title formatted cache partition `part` (3-5, behind X:, Y:, Z:): the
  * files in the save dir's Cache, which the drive's paths reach, go as the
@@ -634,6 +652,7 @@ void xbox_SetCrtLockTable(uint32_t table_va, uint32_t count);
 
 VOID    __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSection);
 VOID    __stdcall xbox_RtlLeaveCriticalSection(PRTL_CRITICAL_SECTION CriticalSection);
+BOOLEAN __stdcall xbox_RtlTryEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSection);
 VOID    __stdcall xbox_RtlInitializeCriticalSection(PRTL_CRITICAL_SECTION CriticalSection);
 /* Critical-section shadow slots in use; *freed_total (if given) is how many
  * idle ones were freed so far to make room (kernel_rtl.c). */
@@ -859,8 +878,8 @@ BOOLEAN  __stdcall xbox_KeSynchronizeExecution(PXBOX_KINTERRUPT Interrupt, PVOID
 VOID    __stdcall xbox_HalReadWritePCISpace(ULONG BusNumber, ULONG SlotNumber, ULONG RegisterNumber, PVOID Buffer, ULONG Length, BOOLEAN WritePCISpace);
 VOID    __stdcall xbox_HalReturnToFirmware(ULONG Routine);
 ULONG   __stdcall xbox_HalReadSMCTrayState(PULONG TrayState, PULONG TrayStateChangeCount);
-VOID    __stdcall xbox_HalClearSoftwareInterrupt(KIRQL RequestIrql);
-VOID    __stdcall xbox_HalRequestSoftwareInterrupt(KIRQL RequestIrql);
+VOID    __fastcall xbox_HalClearSoftwareInterrupt(KIRQL RequestIrql);
+VOID    __fastcall xbox_HalRequestSoftwareInterrupt(KIRQL RequestIrql);
 VOID    __stdcall xbox_HalDisableSystemInterrupt(ULONG BusInterruptLevel, KIRQL Irql);
 ULONG   __stdcall xbox_HalGetInterruptVector(ULONG BusInterruptLevel, PKIRQL Irql);
 VOID    __stdcall xbox_HalInitiateShutdown(void);
@@ -958,6 +977,7 @@ void    xbox_IrqlDumpHolders(void);
 #include "kernel_prof.h"            /* RECOMP_TRACE=dpc */
 VOID    __fastcall xbox_KfLowerIrql(KIRQL NewIrql);
 KIRQL   __stdcall xbox_KeRaiseIrqlToDpcLevel(void);
+KIRQL   __stdcall xbox_KeRaiseIrqlToSynchLevel(void);
 
 VOID    __stdcall xbox_KeStallExecutionProcessor(ULONG MicroSeconds);
 LARGE_INTEGER __stdcall xbox_KeQueryPerformanceCounter(void);
@@ -1204,6 +1224,11 @@ NTSTATUS __stdcall xbox_ExSaveNonVolatileSetting(ULONG ValueIndex, ULONG Type, P
 #define XC_MISC                   0x11
 #define XC_DVD_REGION             0x12
 #define XC_MAX_OS                 0xFF
+/* The factory section, read-only on a console. Only the two regions are
+ * answered (xbox_GetAvRegion, xbox_GetGameRegion); 0x100-0x102 (serial,
+ * MAC, online key) still fall to the zero default. */
+#define XC_FACTORY_AV_REGION      0x103
+#define XC_FACTORY_GAME_REGION    0x104
 
 /* Older spellings kept so existing call sites still build. */
 #define XC_PARENTAL_CONTROL       XC_P_CONTROL_GAMES
@@ -1261,6 +1286,22 @@ ULONG xbox_GetVideoSettings(void);
 #define XC_LANGUAGE_COUNT         9
 extern const char *const xbox_language_names[XC_LANGUAGE_COUNT + 1];
 ULONG xbox_GetLanguage(void);
+
+/* XC_FACTORY_AV_REGION: the console's video standard and refresh, in the
+ * bit positions of the AVPACK word (AV_STANDARD_* << AV_STANDARD_SHIFT |
+ * AV_REFRESH_*). Always NTSC-M 60 Hz (0x00400100);
+ * AvSendTVEncoderOption's AVPACK answer carries the same. */
+#define XC_AV_REGION_NTSC_M  ((AV_STANDARD_NTSC_M << AV_STANDARD_SHIFT) | AV_REFRESH_60Hz)
+ULONG xbox_GetAvRegion(void);
+
+/* XC_FACTORY_GAME_REGION: the console's game region, the bits of an XBE
+ * certificate's GameRegion (+0xA0). RECOMP_GAME_REGION, else the region
+ * the running title's certificate allows (North America first), else
+ * North America. */
+#define XC_GAME_REGION_NA         0x00000001
+#define XC_GAME_REGION_JAPAN      0x00000002
+#define XC_GAME_REGION_RESTOFWORLD 0x00000004
+ULONG xbox_GetGameRegion(void);
 
 /* Unknown ordinals - stub */
 VOID    __stdcall xbox_Unknown_8(void);

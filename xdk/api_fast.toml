@@ -1,0 +1,15 @@
+# The API fast path's table (ANTBOX.md "API fast-path pilot (TD2002)"; src/kernel/nv2a_pb_api.h):
+# XDK functions AntBox can run natively, per XDK build. tools/recomp --api-fast names each one in
+# the XBE with tools/xdk/match (the build's tables) and puts a hook at the top of its body:
+#     if (g_recomp_api_fast && <handler>(<data>...)) return;
+# The handler (src/kernel/xbox_api_*.c) is written and checked against these builds' code only.
+# data: XDK globals the handler needs, by the matcher's data names, passed as guest addresses.
+# Switched at run time: RECOMP_DEBUG=api_fast=<switch> or the game's nv2a_api_fast_set(); off by default.
+
+[[function]]
+name = "D3DDevice_SetVertexShaderConstant"
+builds = [4361]
+handler = "xbox_api_SetVertexShaderConstant_4361"
+data = ["D3D_pDevice"]
+switch = "vsconst"
+checked = "Test Drive 2002 TDGame.xbe 0x000E8A40, Default.xbe 0x000AF290 (2026-12-07)"

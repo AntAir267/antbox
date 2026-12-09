@@ -313,6 +313,110 @@ SIL Open Font License 1.1 - Roboto Condensed (overlay font, a subset)
   software and sold with it; it may not be sold by itself.
 
 
+MIT - XDK signature and layout tables (xdk/), XboxXBERecomp and forks
+-----------------------------------------------------------------------
+
+  xdk/<build>/signatures.toml and layout.toml, copied unchanged (and
+  xdk/5849/signatures.jcchikikomori.toml, a subset of one, and
+  xdk/5849/signatures.libc.toml, C runtime entries of the 4134 table carried
+  to 5849 unchanged), from:
+
+    https://github.com/hk21x/XboxXBERecomp (db977b4): 3925, 3948, 4039,
+      4831, 5659, 5849
+    https://github.com/maxscipio/XboxXBERecomp (bdd6673): 4134 and 4361
+      (Burnout-derived proxies, unverified), 4531 (layout only), 5455
+    https://github.com/jcchikikomori/XboxXBERecomp (b8845ef): 4721, and the
+      5849 names hk21x's table does not sign
+    https://github.com/nczempin/XboxXBERecomp (6b93615): 4928
+
+  Each table, its source commit and whether it was checked on a title of
+  its build: xdk/SOURCES.toml. Copyright (c) 2026 TGP482 and the fork
+  authors, MIT; the licence text (one text, the same in all four) is
+  xdk/LICENSE-XboxXBERecomp.txt. tools/xdk/image.py, match.py, tables.py
+  and sign.py reimplement in Python the matcher and sign mode of hk21x's
+  tools/symbols/main.cpp (db977b4, same licence); nothing of it is compiled.
+
+
+ODbL-1.0 - XbSymbolDatabase OOVPA data (third_party/XbSymbolDatabase)
+---------------------------------------------------------------------
+
+  https://github.com/Cxbx-Reloaded/XbSymbolDatabase (commit 20eced5):
+  src/OOVPADatabase and include/xref, unchanged. The signature data is the
+  Open Data Commons Open Database License 1.0 (LICENSES/ODbL-1.0.txt), not
+  MIT: "Contains information from XbSymbolDatabase, which is made available
+  here under the Open Database License (ODbL)." OOVPA.h and the scanner it
+  belongs to are MIT ((c) 2002 Aaron Robinson, 2017 PatrickvL, 2017
+  RadWolfie; third_party/XbSymbolDatabase/LICENSE-MIT-scanner.txt). AntBox
+  reads the data as text (tools/xdk/oovpa_read.py) and matches with its own
+  code (tools/xdk/oovpa_match.py, written from the scanner's behaviour);
+  nothing in that folder is compiled or run. Names found with it are
+  ODbL-1.0-derived, and so is any table tools/xdk/sign.py signs from them
+  (it says so in the table): see third_party/XbSymbolDatabase/NOTICE.md.
+
+
+MIT - HP3-Recompiled (kernel timer order, factory regions, .tls check)
+-----------------------------------------------------------------------
+
+  https://github.com/Barthes-Recompiled/HP3-Recompiled (ecd59ade), the
+  port's own code and its xboxrecomp fork, both MIT (not its LGPL-2.1 parts
+  taken from xemu, none of which is used here). Adapted from it:
+  tools/check_tls_refs.py (from port/tools/check_tls_refs.py) and its
+  CMake step (cmake/check_tls_refs.cmake); in src/kernel/kernel_bridge.c,
+  the kernel timers' order (reset and arm under the timer lock, the expiry
+  signalled under it, the lock and timer thread started once:
+  kernel_set_timer, kernel_fire_timers, timer_init_once); in
+  src/kernel/kernel_xbox.c, the XC_FACTORY_AV_REGION and
+  XC_FACTORY_GAME_REGION answers (the game region from the title's
+  certificate, title_game_region). Each place says so. The notice:
+
+  Copyright (c) 2026 MiddleDucky
+  Copyright (c) 2026 barthes_recompiled contributors
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in
+  all copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+  THE SOFTWARE.
+
+MIT - code adapted from other Xbox recompilation projects
+----------------------------------------------------------
+
+  Adapted, not copied whole; each file names its source in a comment. The
+  projects' LGPL parts (code they took from xemu) were not used.
+
+    https://github.com/MisterAlex95/Xrecomp (2127f534), MIT, (c) 2026 sp00nz
+      and the XRecomp Android contributors:
+      tools/xbe_parser/ident.py and middleware.json (from tools/xbe_ident:
+      the XDK-build rules and the engine marker lists).
+
+    https://github.com/LegendaryXP/Mechassault2-recomp (5f26860c), MIT,
+      (c) 2026 thebe (patches/xboxrecomp-ma2-runtime.patch); ideas, the
+      code written here: src/kernel/wait_prof.c and kernel_wait_prof.c
+      (RECOMP_WAIT_PROF), src/kernel/memscan.c and guest_memscan.c
+      (RECOMP_MEMSCAN), src/apu/apu_binstat.c and apu_binstat_run.c
+      (RECOMP_APU_BINSTAT). Earlier fixes from it are credited in the
+      comments of the code they changed.
+
+    https://github.com/Barthes-Recompiled/HP3-Recompiled (ecd59ade), MIT,
+      (c) 2026 MiddleDucky and the barthes_recompiled contributors:
+      tools/disasm/code_ptrs.py (from port/tools/scan_code_ptrs.py: the
+      rules for data words that point at missed functions) and the
+      spacing rule in tools/symbols/map_names.py anchor_by_spacing (from
+      tools/xdk_port/match.py _anchor).
+
+
 Reference material (no code taken)
 -----------------------------------
 
@@ -348,3 +452,17 @@ BSD-3-Clause — miniupnpc (third_party/miniupnpc)
   with miniupnpcstrings.h written from its template. Used by
   src/kernel/xnet_upnp.c to forward the online race port on the router.
   Licence text: third_party/miniupnpc/LICENSE.
+
+
+MIT — musl libc's maths (third_party/musl-math)
+-----------------------------------------------
+
+  musl 1.2.5 (https://musl.libc.org, git.musl-libc.org commit 0784374),
+  Copyright (c) 2005-2020 Rich Felker, et al.; the maths code itself is
+  largely from FreeBSD's msun (Sun Microsystems, freely redistributable with
+  its notice, kept in each file) and Arm's optimized-routines (log2, MIT).
+  The double-precision sin, cos, tan, atan, atan2, log2, log1p, expm1 and
+  their kernels, renamed recomp_* and built into recomp_musl_math so the
+  lifted x87 transcendentals give the same bits on every host. What was
+  changed is listed in third_party/musl-math/src/libm.h. Licence text:
+  third_party/musl-math/COPYRIGHT.

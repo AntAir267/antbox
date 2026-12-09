@@ -47,6 +47,9 @@ class _Image:
     def get_section_data(self, section):
         return self.data
 
+    def get_decode_data(self, section):
+        return self.get_section_data(section)
+
 
 class _Engine:
     def __init__(self, insns):

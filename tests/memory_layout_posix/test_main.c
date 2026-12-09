@@ -33,6 +33,7 @@
 #include <unistd.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
+#include <pthread.h>
 
 
 /* Supplied by recompiled game code in a real build. The memory model links
@@ -123,6 +124,60 @@ static unsigned char *load_xbe(const char *path, size_t *out_len)
 
     *out_len = n;
     return buf;
+}
+
+/* The indirect-call trace is per thread (recomp_types.h, RECOMP_ICALL_RECORD
+ * writes g_icall_ring); recomp_icall_trace_publish copies the caller's into
+ * the process-wide g_icall_trace that crash reports and the games read. */
+extern volatile uint32_t g_icall_trace[16];
+extern volatile uint32_t g_icall_trace_idx;
+extern volatile uint64_t g_icall_count;
+
+static void icall_record(uint32_t va)
+{
+    g_icall_ring[(uint32_t)g_icall_ring_count++ & 15] = va;
+}
+
+static void *icall_worker(void *arg)
+{
+    uint32_t k;
+    (void)arg;
+    for (k = 0; k < 20; k++)            /* wraps the ring once */
+        icall_record(0x00200000u + k);
+    recomp_icall_trace_publish();
+    return NULL;
+}
+
+static void *icall_idle(void *arg)
+{
+    (void)arg;
+    recomp_icall_trace_publish();       /* no calls made: must not blank it */
+    return NULL;
+}
+
+static void check_icall_trace(void)
+{
+    pthread_t t;
+    int ok;
+
+    printf("indirect-call trace:\n");
+    icall_record(0x00011111u);          /* the main thread's own */
+    pthread_create(&t, NULL, icall_worker, NULL);
+    pthread_join(t, NULL);
+    ok = g_icall_count == 20 && g_icall_trace_idx == 20
+      && g_icall_trace[(g_icall_trace_idx + 15) & 15] == 0x00200013u
+      && g_icall_trace[g_icall_trace_idx & 15] == 0x00200004u;
+    check(ok, "publish copies the calling thread's ring", "published copy wrong");
+    check(g_icall_ring_count == 1 && g_icall_ring[0] == 0x00011111u,
+          "another thread's calls stay out of this ring", "ring shared");
+    pthread_create(&t, NULL, icall_idle, NULL);
+    pthread_join(t, NULL);
+    check(g_icall_count == 20, "a thread with no calls publishes nothing",
+          "published copy blanked");
+    recomp_icall_trace_publish();
+    check(g_icall_count == 1
+          && g_icall_trace[(g_icall_trace_idx + 15) & 15] == 0x00011111u,
+          "the main thread publishes its own", "published copy wrong");
 }
 
 int main(int argc, char **argv)
@@ -266,6 +321,22 @@ int main(int argc, char **argv)
         xbox_HeapFree(f); xbox_HeapFree(g);
     }
 
+    /* 3d. A contiguous block too big to fit beside the 15-16 MB low reserve
+     *     still fits (Test Drive: Eve of Destruction's 50 MB heap, which was
+     *     refused), and is placed high, so a request that must sit below 16 MB
+     *     (EndVisibilityTest's report pages) still finds room afterwards. */
+    {
+        char detail[160];
+        uint32_t big = xbox_ContiguousAllocEx(50u << 20, 4096, 0, 0xFFFFFFFFu);
+        uint32_t low = big ? xbox_ContiguousAllocEx(0x1000, 4096, 0, 0xFFFFFFu) : 0;
+        snprintf(detail, sizeof detail, "50 MB at 0x%08X, a low page at 0x%08X", big, low);
+        check(big != 0, "a 50 MB contiguous block fits across the low reserve", detail);
+        check(low != 0 && low - 0x80000000u < (16u << 20),   /* the window starts at 0x80000000 */
+              "a below-16 MB request still fits after it", detail);
+        if (low) xbox_ContiguousFree(low);
+        if (big) xbox_ContiguousFree(big);
+    }
+
     /* 4. Teardown has to give the addresses back, or nothing can re-init. */
     xbox_MemoryLayoutShutdown();
     BOOL again = xbox_MemoryLayoutInit(xbe, n);
@@ -351,6 +422,8 @@ int main(int argc, char **argv)
         }
         recomp_env_set(RENV_TRAP_NULL, NULL);
     }
+
+    check_icall_trace();
 
     printf("\n%d failure(s)\n", failures);
     free(xbe);

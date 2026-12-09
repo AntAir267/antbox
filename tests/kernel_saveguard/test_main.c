@@ -224,6 +224,40 @@ static int listed_shadow(void)
     return seen_new ? 1 : seen ? 0 : -1;
 }
 
+/* The save folder ("0123456789AB", no dot) under the title's folder, listed
+ * with `mask`: 1 when it is listed. */
+static int folder_listed(const char *mask)
+{
+    static unsigned char info[1024];
+    XBOX_IO_STATUS_BLOCK ios;
+    HANDLE d;
+    int found = 0;
+    XBOX_ANSI_STRING name, m;
+    XBOX_OBJECT_ATTRIBUTES oa;
+    const char *path = "\\Device\\Harddisk0\\Partition1\\UDATA\\" TITLE;
+    name.Length = (USHORT)strlen(path);
+    name.MaximumLength = (USHORT)(name.Length + 1);
+    name.Buffer = (PCHAR)path;
+    m.Length = (USHORT)strlen(mask);
+    m.MaximumLength = (USHORT)(m.Length + 1);
+    m.Buffer = (PCHAR)mask;
+    oa.RootDirectory = NULL;
+    oa.ObjectName = &name;
+    oa.Attributes = 0x40;
+    if (xbox_NtCreateFile(&d, 0x80100001u, &oa, &ios, NULL, 0, 3, XBOX_FILE_OPEN, 0x4021) != 0)
+        return -1;
+    for (int first = 1;; first = 0) {
+        PXBOX_FILE_DIRECTORY_INFORMATION e = (PXBOX_FILE_DIRECTORY_INFORMATION)info;
+        if (xbox_NtQueryDirectoryFile(d, NULL, NULL, NULL, &ios, info, sizeof info,
+                                      XboxFileDirectoryInformation, first ? &m : NULL, FALSE) != 0)
+            break;
+        if (e->FileNameLength == 12 && !memcmp(e->FileName, "0123456789AB", 12))
+            found = 1;
+    }
+    xbox_NtClose(d);
+    return found;
+}
+
 static void setup(const char *root)
 {
     char p[700];
@@ -362,6 +396,8 @@ int main(int argc, char **argv)
 #endif
     setup(root);
 
+    check(folder_listed("0123*.*") == 1, "a mask ending in .* lists a folder with no dot");
+    check(folder_listed("9*.*") == 0, "  and not one the stem does not match");
     check(save(SAVE, 'A', 1, NULL) && xbox_SaveGuardWait(5000), "the first save");
     check(content(g_real) == 'A' && !exists(g_shadow), "  the file is it, nothing left beside it");
     check(hooks == 1, "  the hook was called (there was no file before)");

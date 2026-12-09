@@ -2146,6 +2146,20 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
             continue;
         if (fnmatch(ctx->pattern, de->d_name, FNM_CASEFOLD) == 0)
             break;
+        /* A mask ending in ".*" also matches a name with no dot, as
+         * FindFirstFileW (the Windows path) reads it: "~*.*" finds "~save".
+         * 50 Cent: Bulletproof listed its saves as damaged without it
+         * (hk21x's XboxXBERecomp 60fc186, MIT). */
+        if (!strchr(de->d_name, '.')) {
+            size_t pl = strlen(ctx->pattern);
+            if (pl >= 2 && !strcmp(ctx->pattern + pl - 2, ".*") && pl - 2 < 260) {
+                char stem[260];
+                memcpy(stem, ctx->pattern, pl - 2);
+                stem[pl - 2] = 0;
+                if (fnmatch(stem, de->d_name, FNM_CASEFOLD) == 0)
+                    break;
+            }
+        }
     }
 
     /* The name is copied while the lock is held: the dirent lives in the
