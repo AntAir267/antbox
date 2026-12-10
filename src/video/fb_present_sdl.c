@@ -1863,6 +1863,12 @@ int xbox_HostWindowMain(int (*guest_main)(void))
     SDL_Window *win;
     SDL_Renderer *ren = NULL;
     SDL_Texture *tex = NULL;
+    /* The SDL renderer's video overlay (below): the latest overlay frame,
+     * the one composited, and the frame it was composited into. */
+    struct xbox_pvideo_frame pvf;
+    uint32_t pv_shown = 0, *pv_buf = NULL;
+    size_t pv_cap = 0;
+    int pv_on = 0, pv_redo = 0;
     uint32_t tex_w = 0, tex_h = 0, tex_bpp = 0;
     uint64_t shown_seq = 0;      /* the SDL renderer path's (s_shown_seq) */
     uint64_t t_start, cpu_start;
@@ -2317,24 +2323,74 @@ int xbox_HostWindowMain(int (*guest_main)(void))
             }
             pthread_mutex_unlock(&s_lock);
             shown_seq = s_shown_seq;
-            if (seq != shown_seq) {
+            {
+                /* The video overlay (xbox_pvideo.h), composited into the
+                 * frame on the CPU as the display did at scanout: a new
+                 * overlay frame is shown over the last frame whether the
+                 * title flipped or not, and once more when it is taken
+                 * off. The Vulkan presenter has its own pass for it. */
+                if (xbox_PvideoFrame(&pvf)) {
+                    pv_on = 1;
+                    if (pvf.seq != pv_shown)
+                        pv_redo = shown_seq != 0;
+                } else {
+                    pv_on = 0;
+                    if (pv_shown)
+                        pv_redo = shown_seq != 0;
+                }
+            }
+            if (seq != shown_seq || pv_redo) {
                 struct fb_slot *f = &s_slot[s_front];
                 uint64_t t0 = now_ns(CLOCK_MONOTONIC);
+                const uint8_t *px = f->px;
+                uint32_t bpp = f->bpp;
 
-                s_dropped += seq - shown_seq - 1;
-                shown_flip = f->flip;
-                shoot = s_shot_n && shot_due(shown_flip);
-                shown_seq = seq;
-                if (!tex || f->w != tex_w || f->h != tex_h || f->bpp != tex_bpp) {
+                if (seq != shown_seq) {
+                    s_dropped += seq - shown_seq - 1;
+                    shown_flip = f->flip;
+                    shoot = s_shot_n && shot_due(shown_flip);
+                    shown_seq = seq;
+                }
+                pv_redo = 0;
+                pv_shown = pv_on ? pvf.seq : 0;
+                if (pv_on) {
+                    const struct nv2a_pb_present *pp = nv2a_pb_present_state();
+                    size_t n = (size_t)f->w * f->h;
+                    if (pv_cap < n) {
+                        uint32_t *nb = (uint32_t *)realloc(pv_buf, n * 4u);
+                        if (nb) {
+                            pv_buf = nb;
+                            pv_cap = n;
+                        }
+                    }
+                    if (pv_cap >= n && (f->bpp == 4 || f->bpp == 2)) {
+                        if (f->bpp == 4) {
+                            memcpy(pv_buf, f->px, n * 4u);
+                        } else {
+                            const uint16_t *s16 = (const uint16_t *)f->px;
+                            for (size_t i = 0; i < n; i++) {
+                                uint32_t v = s16[i];
+                                uint32_t r = (v >> 11) & 31u, g = (v >> 5) & 63u, b = v & 31u;
+                                pv_buf[i] = 0xFF000000u | ((r << 3 | r >> 2) << 16)
+                                          | ((g << 2 | g >> 4) << 8) | (b << 3 | b >> 2);
+                            }
+                        }
+                        xbox_pvideo_compose(&pvf, pv_buf, f->w, f->w, f->h,
+                                            pp->w ? pp->w : f->w, pp->h ? pp->h : f->h);
+                        px = (const uint8_t *)pv_buf;
+                        bpp = 4;
+                    }
+                }
+                if (!tex || f->w != tex_w || f->h != tex_h || bpp != tex_bpp) {
                     if (tex)
                         SDL_DestroyTexture(tex);
-                    tex = SDL_CreateTexture(ren, f->bpp == 4 ? SDL_PIXELFORMAT_RGB888
-                                                             : SDL_PIXELFORMAT_RGB565,
+                    tex = SDL_CreateTexture(ren, bpp == 4 ? SDL_PIXELFORMAT_RGB888
+                                                          : SDL_PIXELFORMAT_RGB565,
                                             SDL_TEXTUREACCESS_STREAMING,
                                             (int)f->w, (int)f->h);
                     tex_w = f->w;
                     tex_h = f->h;
-                    tex_bpp = f->bpp;
+                    tex_bpp = bpp;
                     if (filter == NV2A_PRESENT_INTEGER) {
                         dst_ok = 0;          /* new frame size: place it again */
                     } else {
@@ -2346,7 +2402,7 @@ int xbox_HostWindowMain(int (*guest_main)(void))
                     }
                 }
                 if (tex)
-                    SDL_UpdateTexture(tex, NULL, f->px, (int)(f->w * f->bpp));
+                    SDL_UpdateTexture(tex, NULL, px, (int)(f->w * bpp));
                 s_upload_ns += now_ns(CLOCK_MONOTONIC) - t0;
                 dirty = 1;
             }

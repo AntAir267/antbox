@@ -56,9 +56,14 @@ def load_table(path: str = TABLE) -> List[dict]:
 
 
 def plan(build: int, functions: Dict[int, Tuple[str, float]], data: Dict[str, int],
-         table: List[dict]) -> Tuple[Dict[int, Hook], List[str]]:
+         table: List[dict], conventions: Optional[Dict[int, dict]] = None
+         ) -> Tuple[Dict[int, Hook], List[str]]:
     """Hooks by function address, and a line per entry not hooked.
-    functions: va -> (name, confidence 0..1); data: name -> va."""
+    functions: va -> (name, confidence 0..1); data: name -> va;
+    conventions: the matcher's Result.conventions. A handler reads the
+    stdcall frame, so a function whose convention moved is not hooked."""
+    from tools.xdk.host_overrides import describe_convention
+    conventions = conventions or {}
     by_name: Dict[str, List[Tuple[int, float]]] = {}
     for va, (name, conf) in functions.items():
         by_name.setdefault(name, []).append((va, conf))
@@ -78,6 +83,9 @@ def plan(build: int, functions: Dict[int, Tuple[str, float]], data: Dict[str, in
             notes.append("%s: data not found: %s" % (name, ", ".join(missing)))
             continue
         va = found[0][0]
+        if conventions.get(va):
+            notes.append("%s at 0x%08X: %s" % (name, va, describe_convention(conventions[va])))
+            continue
         hooks[va] = Hook(va, name, e["handler"], [data[d] for d in e.get("data", [])],
                          list(e.get("data", [])))
     return hooks, notes
@@ -92,7 +100,8 @@ def plan_xbe(xbe_path: str, table_path: str = TABLE) -> Tuple[Dict[int, Hook], L
     if res is None or not getattr(res, "build", None):
         return {}, ["no XDK tables for this XBE"], 0
     fns = {va: (m.name, m.confidence) for va, m in res.matches.items() if m.kind == "function"}
-    hooks, notes = plan(res.build, fns, dict(res.data), load_table(table_path))
+    hooks, notes = plan(res.build, fns, dict(res.data), load_table(table_path),
+                        getattr(res, "conventions", None))
     return hooks, notes, res.build
 
 

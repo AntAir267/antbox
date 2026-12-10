@@ -3070,28 +3070,19 @@ static void post_gpu_read(void)
 static uint32_t s_pp_frame_w, s_pp_frame_h;
 
 /* The overlay's frame f into P.ovl in cb, through this frame's staging
- * buffer, when it is a new one: its source rectangle, YUY2 or UYVY, BT.601
- * video range to RGB (as the console's overlay converts it). 1 when P.ovl
- * holds it. */
+ * buffer, when it is a new one: its source rectangle, YUY2 or UYVY, video
+ * range BT.601 (or BT.709) to RGB, as the console's overlay converts it
+ * (xbox_pvideo_to_bgra, shared with the CPU composite). 1 when P.ovl holds
+ * it. */
 static int pvideo_upload(VkCommandBuffer cb, const struct xbox_pvideo_frame *f)
 {
-    uint32_t sx = (f->s16 >> 4) & ~1u, sy = f->t16 >> 4, sw, sh, x, y;
+    uint32_t sx, sy, sw, sh;
     const uint8_t *src;
-    uint8_t *dst;
     struct nvk_buffer *st = &P.ovl_stage[s_fi];
     VkDeviceSize need;
     VkBufferImageCopy bc;
 
-    if (sx >= f->in_w || sy >= f->in_h || f->pitch < f->in_w * 2u)
-        return 0;
-    sw = (uint32_t)(((uint64_t)f->out_w * f->dsdx + (1u << 19)) >> 20);
-    sh = (uint32_t)(((uint64_t)f->out_h * f->dtdy + (1u << 19)) >> 20);
-    if (!sw || sx + sw > f->in_w)
-        sw = f->in_w - sx;
-    if (!sh || sy + sh > f->in_h)
-        sh = f->in_h - sy;
-    sw &= ~1u;
-    if (!sw || !sh)
+    if (!xbox_pvideo_source(f, &sx, &sy, &sw, &sh))
         return 0;
     if (P.ovl_seq == f->seq && P.ovl.img && P.ovl.w == sw && P.ovl.h == sh)
         return 1;
@@ -3114,27 +3105,8 @@ static int pvideo_upload(VkCommandBuffer cb, const struct xbox_pvideo_frame *f)
                                      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                                      VK_IMAGE_ASPECT_COLOR_BIT))
         return 0;
-    dst = (uint8_t *)st->map;
-    for (y = 0; y < sh; y++) {
-        const uint8_t *r = src + (size_t)(sy + y) * f->pitch + (size_t)sx * 2u;
-        uint8_t *o = dst + (size_t)y * sw * 4u;
-        for (x = 0; x < sw; x += 2, r += 4, o += 8) {
-            int y0 = f->yuyv ? r[0] : r[1], u = f->yuyv ? r[1] : r[0];
-            int y1 = f->yuyv ? r[2] : r[3], v = f->yuyv ? r[3] : r[2];
-            int d = u - 128, e = v - 128, k, c;
-            for (k = 0; k < 2; k++) {
-                int R, G, B;
-                c = (k ? y1 : y0) - 16;
-                R = (298 * c + 409 * e + 128) >> 8;
-                G = (298 * c - 100 * d - 208 * e + 128) >> 8;
-                B = (298 * c + 516 * d + 128) >> 8;
-                o[4 * k + 0] = (uint8_t)(B < 0 ? 0 : B > 255 ? 255 : B);
-                o[4 * k + 1] = (uint8_t)(G < 0 ? 0 : G > 255 ? 255 : G);
-                o[4 * k + 2] = (uint8_t)(R < 0 ? 0 : R > 255 ? 255 : R);
-                o[4 * k + 3] = 255;
-            }
-        }
-    }
+    if (!xbox_pvideo_to_bgra(f, src, (uint8_t *)st->map, sw * 4u))
+        return 0;
     nvk_image_to(cb, &P.ovl, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     memset(&bc, 0, sizeof bc);
     bc.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -3148,9 +3120,9 @@ static int pvideo_upload(VkCommandBuffer cb, const struct xbox_pvideo_frame *f)
     {
         static int said;
         if (!said++)
-            fprintf(stderr, LOGP "video overlay: %ux%u %s at %u,%u -> %ux%u at %u,%u%s\n", sw, sh,
-                    f->yuyv ? "YUY2" : "UYVY", sx, sy, f->out_w, f->out_h, f->out_x, f->out_y,
-                    f->key_on ? ", colour keyed" : "");
+            fprintf(stderr, LOGP "video overlay: %ux%u %s%s at %u,%u -> %ux%u at %u,%u%s\n", sw,
+                    sh, f->yuyv ? "YUY2" : "UYVY", f->bt709 ? " BT.709" : "", sx, sy, f->out_w,
+                    f->out_h, f->out_x, f->out_y, f->key_on ? ", colour keyed" : "");
     }
     return 1;
 }

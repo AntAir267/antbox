@@ -324,6 +324,12 @@ ODbL-1.0 - XbSymbolDatabase OOVPA data (third_party/XbSymbolDatabase)
   nothing in that folder is compiled or run. Names found with it are
   ODbL-1.0-derived, and so is any table tools/xdk/sign.py signs from them
   (it says so in the table): see third_party/XbSymbolDatabase/NOTICE.md.
+  The matcher also reproduces the scanner's DirectSound manual pass
+  (manual_dsound.h, MIT: CDirectSoundStream's vtable), and tools/xdk/ltcg.py
+  reads the calling conventions the database's __LTCG_ names spell out;
+  both read the data at run time, and what they print or return (names,
+  conventions) is ODbL-1.0-derived. Nothing derived is stored in the
+  repository.
 
 
 MIT - HP3-Recompiled (kernel timer order, factory regions, .tls check)
@@ -516,6 +522,16 @@ Reference material (no code taken)
   KeRestoreFloatingPointState do with them (src/kernel/kernel_hal.c,
   src/kernel/xbox_memory_layout.c), taken from the retail kernel's
   behaviour, and the control-word rules from Intel's SDM.
+
+  The NV2A video overlay (src/kernel/xbox_pvideo.c, this project's own code)
+  follows the overlay's behaviour as xemu shows it (hw/xbox/nv2a/pvideo.c,
+  pgraph/vk/display.c: POINT_IN's units, the source extent from DS_DX and
+  DT_DY, SIZE_IN cut to the output, the stop, the colour key, the BT.601
+  integer coefficients), and the FORMAT register's bits as the Linux kernel's
+  nouveau driver names them (drivers/gpu/drm/nouveau/dispnv04/nvreg.h and
+  overlay.c, MIT, (c) David J. McKay and Ilia Mirkin): facts only, no code.
+  XRecomp's pvideo_scanout.h and pvideo_posix.c (MisterAlex95/Xrecomp, MIT,
+  (c) sp00nz) were read for comparison of the same behaviour; no code taken.
 
 
 Contributors to xboxrecomp itself are credited in CONTRIBUTORS.md.

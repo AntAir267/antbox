@@ -8038,9 +8038,37 @@ static void skip_note(const char *why)
             fprintf(stderr, "[VKDRAW]   skipped: %s\n", why); \
     } while (0)
 
+/* Every image a draw samples readable when it runs. The texture loop takes
+ * each to shader read as it binds it, but what follows can move one out
+ * again: a later stage's bind that writes a target back (a texture decoded
+ * from the bytes a target drew: readback_raw) and the pass's own surfsync
+ * (begin_pass -> dt_check -> dt_sync_colour: a colour target under the
+ * depth buffer written back) leave it in TRANSFER_SRC_OPTIMAL, and the
+ * draw sampled it there: Mercenaries' validation run (c1e02752,
+ * VUID-vkCmdDraw-None-09600 and, at the next barrier on it,
+ * VUID-VkImageMemoryBarrier2-oldLayout-01197) [verified:
+ * nv2a_backend_smoke vklayout]. im: each stage's image, or NULL (one that
+ * nothing here moves: uploads, cubes, volumes). 1 when one was moved (the
+ * open pass ended). */
+static uint64_t s_relayouts;
+static int samples_readable(struct nvk_image *const im[4])
+{
+    int k, moved = 0;
+    for (k = 0; k < 4; k++)
+        if (im[k] && im[k]->img && im[k]->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            rt_to_sampled(im[k]);
+            moved = 1;
+        }
+    if (moved && !s_relayouts++)
+        fprintf(stderr, LOGP "a sampled target was written back after its bind:"
+                " taken back to shader read before the draw\n");
+    return moved;
+}
+
 static void vk_on_draw(const struct nv2a_pb_draw *d)
 {
     DepthTarget *sampled_dt = NULL;   /* the target's depth, sampled by this draw */
+    struct nvk_image *samp_im[4] = { NULL, NULL, NULL, NULL };   /* samples_readable */
     static uint32_t *idx;
     static uint32_t idx_cap;
     const struct nv2a_pb_gpu *g = nv2a_pb_gpu_state();
@@ -8407,6 +8435,7 @@ static void vk_on_draw(const struct nv2a_pb_draw *d)
             } else if (!FS_IS_BASIC(fmod) && dt_for_texture(t) != NULL) {
                 DepthTarget *sd = dt_for_texture(t);   /* a shadow buffer we drew */
                 rt_to_sampled(&sd->im);
+                samp_im[k] = &sd->im;
                 if (sd->zfloat)
                     pc.win_ctl[2] |= 1u << k;
                 if (sd == rt->dt)
@@ -8415,6 +8444,7 @@ static void vk_on_draw(const struct nv2a_pb_draw *d)
             } else if (!FS_IS_BASIC(fmod) && t->raw_mode == 1 && dt_for_zcolor(t) != NULL) {
                 DepthTarget *sd = dt_for_zcolor(t);    /* depth read as bytes */
                 rt_to_sampled(&sd->im);
+                samp_im[k] = &sd->im;
                 if (sd->zfloat)
                     pc.win_ctl[2] |= 1u << k;
                 if (sd == rt->dt)
@@ -8431,6 +8461,9 @@ static void vk_on_draw(const struct nv2a_pb_draw *d)
             } else if ((t->mode == 3 || !stage_signed(t))
                        && (src = rt_texture(t, rt, &sview[k], &sw, &sh)) != NULL) {
                 SPX(VKX_RTTEX);
+                /* The image behind the view, for samples_readable. */
+                samp_im[k] = sview[k] == s_self.view || (s_self_gb && sview[k] == s_self_gb)
+                           ? &s_self : &src->im;
                 /* BO-178: a reduction reads the title-size copy; the
                  * coordinates below are the same for it. */
                 if (src->im.img && sview[k] != s_self.view
@@ -8440,6 +8473,7 @@ static void vk_on_draw(const struct nv2a_pb_draw *d)
                     VkImageView gv = rt_reduced(src, sview[k] == src->opaque, ssmp[k]);
                     if (gv) {
                         sview[k] = gv;
+                        samp_im[k] = &src->gim;
                         s_reduce_binds++;
                     }
                 }
@@ -8575,13 +8609,22 @@ static void vk_on_draw(const struct nv2a_pb_draw *d)
          * after rt_to_sampled took it to shader read, the old backend's
          * known VUID-vkCmdDrawIndexed-imageLayout-00344 (Wreckless's shadow
          * map, DS2 after mission110.pk; NVR fixed the same in 35a8a24). The
-         * next draw that wants the depth reopens the pass with it. */
+         * next draw that wants the depth reopens the pass with it. Then
+         * what the draw samples readable again when opening the pass (its
+         * surfsync) or a later stage moved it (samples_readable): the pass
+         * is opened again after, and its surfsync has nothing more to
+         * write back. */
         DepthTarget *keep = rt->dt;
-        if (sampled_dt)
-            rt->dt = NULL;
-        if (!s_pass || s_enc_rt != rt || s_enc_dt != rt->dt)
-            begin_encoder(rt, 0, NULL);
-        rt->dt = keep;
+        int tries;
+        for (tries = 0;; tries++) {
+            if (sampled_dt)
+                rt->dt = NULL;
+            if (!s_pass || s_enc_rt != rt || s_enc_dt != rt->dt)
+                begin_encoder(rt, 0, NULL);
+            rt->dt = keep;
+            if (tries == 2 || !samples_readable(samp_im))
+                break;
+        }
     }
     SPM(VKS_ENC);
     pso = pipeline(vmod, fmod, nf4, topo, pm_how == 2 ? pm.mode : NV2A_POLY_FILL);

@@ -2145,58 +2145,42 @@ static void xbox_Nv2aKickStart(void *regs)
 #define NV2A_ACK_PCRTC_INTR_VBLANK  (1u << 0)
 
 /* The overlay's registers at each buffer flip (xbox_pvideo.h), under a
- * sequence count: odd while being written. */
+ * sequence count: odd while being written. The display latches a buffer's
+ * registers when it takes the buffer, so the frame shown is what they were
+ * at its flip; whether it is still up is read from the registers now
+ * (xbox_pvideo_shown: STOP, or the buffer's SIZE_IN reset by D3D's
+ * EnableOverlay). It stays up without new flips, as the display holds the
+ * last buffer: a paused film is still on screen. (It was taken down 250 ms
+ * after its last flip, which stood in for EnableOverlay's stop: with the
+ * in-use bits cleared at once here, that stop writes no PVIDEO_STOP.) */
 static struct xbox_pvideo_frame s_pv;
 static volatile uint32_t s_pv_lock;
-static volatile uint64_t s_pv_ns;
 
 static void pvideo_note(volatile uint32_t *regs, uint32_t bits)
 {
-    const volatile uint8_t *p = (const volatile uint8_t *)regs + 0x8000;
     struct xbox_pvideo_frame f;
-    uint32_t b = (bits & 0x01u) ? 0 : 1, fmt;
-#define PV(o) (*(const volatile uint32_t *)(p + (o)))
-    memset(&f, 0, sizeof f);
-    f.addr = PV(0x900 + 4 * b) + PV(0x920 + 4 * b);
-    f.in_w = PV(0x928 + 4 * b) & 0x7FFu;
-    f.in_h = (PV(0x928 + 4 * b) >> 16) & 0x7FFu;
-    f.s16 = PV(0x930 + 4 * b) & 0x7FFFu;
-    f.t16 = PV(0x930 + 4 * b) >> 17;
-    f.dsdx = PV(0x938 + 4 * b);
-    f.dtdy = PV(0x940 + 4 * b);
-    f.out_x = PV(0x948 + 4 * b) & 0xFFFu;
-    f.out_y = (PV(0x948 + 4 * b) >> 16) & 0xFFFu;
-    f.out_w = PV(0x950 + 4 * b) & 0xFFFu;
-    f.out_h = (PV(0x950 + 4 * b) >> 16) & 0xFFFu;
-    fmt = PV(0x958 + 4 * b);
-    f.pitch = fmt & 0x1FFFu;
-    f.yuyv = ((fmt >> 16) & 3u) == 1u;
-    f.key_on = (fmt >> 20) & 1u;
-    f.key = PV(0xB00) & 0xFFFFFFu;
-#undef PV
+    xbox_pvideo_decode((const volatile uint32_t *)((volatile uint8_t *)regs + 0x8000),
+                       (bits & 0x01u) ? 0u : 1u, &f);
     __atomic_add_fetch(&s_pv_lock, 1, __ATOMIC_ACQ_REL);   /* odd: writing */
     f.seq = s_pv.seq + 1;
     s_pv = f;
-    s_pv_ns = xbox_HostNowNs();
     __atomic_add_fetch(&s_pv_lock, 1, __ATOMIC_ACQ_REL);
 }
 
 int xbox_PvideoFrame(struct xbox_pvideo_frame *f)
 {
     uint32_t a, b;
-    uint64_t when;
     int tries = 0;
 
     do {
         a = __atomic_load_n(&s_pv_lock, __ATOMIC_ACQUIRE);
         *f = s_pv;
-        when = s_pv_ns;
         b = __atomic_load_n(&s_pv_lock, __ATOMIC_ACQUIRE);
     } while ((a != b || (a & 1u)) && ++tries < 100);
-    if (!f->seq || !g_nv2a_memory || !f->in_w || !f->in_h || !f->out_w || !f->out_h)
+    if (!g_nv2a_memory
+            || !xbox_pvideo_shown((const volatile uint32_t *)((const uint8_t *)g_nv2a_memory
+                                                              + 0x8000), f))
         return 0;
-    if (*(const volatile uint32_t *)((const uint8_t *)g_nv2a_memory + 0x8704) & 1u)
-        return 0;                       /* PVIDEO_STOP */
     /* D3D's overlay surfaces are contiguous memory: the physical address
      * reads through that window when it is mapped (it is its own storage,
      * not a view of the low addresses). */
@@ -2208,7 +2192,7 @@ int xbox_PvideoFrame(struct xbox_pvideo_frame *f)
         else if (end <= g_memory_size)
             f->host = (const uint8_t *)((uintptr_t)(f->addr & 0x03FFFFFFu) + g_memory_offset);
     }
-    return f->host && xbox_HostNowNs() - when < 250000000ull;
+    return f->host != NULL;
 }
 
 /* KeTickCount, on a clock thread of its own.

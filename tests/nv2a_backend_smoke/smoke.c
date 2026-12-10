@@ -2313,6 +2313,149 @@ static int float_z_case(const struct nv2a_pb_backend *b, const char *who)
     return f;
 }
 
+/* Image layouts around render-to-texture (vklayout, Vulkan): every image a
+ * draw samples is in SHADER_READ_ONLY_OPTIMAL when the draw runs. Run with
+ * RECOMP_DEBUG=vk_validation (the ctest entry does, and fails on "VUID-"):
+ * a layout the backend's tracking and the recorded barriers disagree on is
+ * a VUID-vkCmdDraw-None-09600 / VUID-VkImageMemoryBarrier2-oldLayout-01197
+ * from the validation layer. Mercenaries (c1e02752, --vk-validate) drew
+ * into a target whose depth buffer lay over the bytes of a target the same
+ * draw sampled: the pass's surfsync (dt_check) wrote the sampled one back
+ * after the texture loop had taken it to shader read, and the draw read it
+ * in TRANSFER_SRC_OPTIMAL. Each case: 64x64 A8R8G8B8 targets A cleared red
+ * and B cleared green after it (pitch 256), then one quad into A showing
+ * stage 0's texel:
+ *   self      stage 0 samples A (the self copy)
+ *   self x2   stages 0 and 1 both sample A
+ *   other     stage 0 samples B, stage 1 A (both paths in one draw)
+ *   zeta      stage 0 samples B; A's depth buffer lies over B's bytes
+ *   decode    stage 0 samples B as drawn, stage 1 B's bytes swizzled
+ *             (decoded from memory: B written back inside the texture loop)
+ * Returns the failures (the texel the quad shows). */
+#define VKL_A 0x03000000u
+#define VKL_B 0x03010000u
+#define VKL_Z 0x03020000u   /* a zeta of its own, where none lies over B */
+
+static void vkl_surf(uint32_t color, uint32_t zeta)
+{
+    identity_composite();
+    M(0x0200, 64u << 16);
+    M(0x0204, 64u << 16);
+    M(0x0208, 0x00000128u);
+    M(0x020C, (256u << 16) | 256u);
+    M(0x0210, color);
+    M(0x0214, zeta);
+    M(0x0304, 0);
+    M(0x1B0C, 0);
+    M(0x1B4C, 0);
+    clear_rect(0, 0, 63, 63);
+}
+
+static void vkl_stage(uint32_t k, uint32_t off, int swz)
+{
+    uint32_t s = 0x40u * k;
+    M(0x1B00 + s, off);
+    if (swz)       /* A8R8G8B8 swizzled, 64x64 (log2 6) */
+        M(0x1B04 + s, (6u << 24) | (6u << 20) | (1u << 16) | (0x06u << 8) | (2u << 4) | 2u);
+    else           /* LIN_A8R8G8B8, IMAGE_RECT 64x64, pitch 256 */
+        M(0x1B04 + s, (1u << 16) | (0x12u << 8) | (2u << 4) | 2u);
+    M(0x1B08 + s, 0x00030303u);
+    M(0x1B0C + s, 0x40000000u);
+    M(0x1B10 + s, 256u << 16);
+    M(0x1B14 + s, 0x01010000u);
+    M(0x1B1C + s, (64u << 16) | 64u);
+}
+
+/* s0 / s1: what stages 0 and 1 sample: 0 nothing, 'A', 'B', 'S' B's bytes
+ * swizzled, 'Z' B with A's depth buffer over B's bytes. */
+static int vkl_case(const struct nv2a_pb_backend *b, const char *who, const char *name,
+                    int s0, int s1)
+{
+    static const float uv[4][2] = {{0, 0}, {64, 0}, {64, 64}, {0, 64}};
+    const int zeta = s0 == 'Z';
+    const uint32_t want = s0 == 'A' ? 0xFFFF0000u : 0xFF00FF00u;
+    uint32_t got;
+    int a, k;
+
+    memset(guest(VKL_A), 0x55, 64u * 256u);
+    memset(guest(VKL_B), 0x55, 64u * 256u);
+    nv2a_pb_set_backend(b);
+    /* A, red, and its depth (cleared: the depth's generation is A's). */
+    vkl_surf(VKL_A, zeta ? VKL_B : VKL_Z);
+    M(0x1D8C, 0xFFFFFF00u);
+    M(0x1D90, 0xFFFF0000u);
+    M(0x1D94, 0xF3);
+    /* B, green, drawn after it: newer than a depth over its bytes. */
+    vkl_surf(VKL_B, VKL_Z);
+    M(0x1D90, 0xFF00FF00u);
+    M(0x1D94, 0xF0);
+    /* The draw into A: a program quad, oT0 = oT1 = v9, spare0 = t0. */
+    vkl_surf(VKL_A, zeta ? VKL_B : VKL_Z);
+    if (zeta) {
+        M(0x030C, 1);                          /* DEPTH_TEST_ENABLE: the pass takes the depth */
+        M(0x0354, 0x207);                      /* ALWAYS */
+        M(0x035C, 0);
+    }
+    for (a = 0; a < 16; a++)
+        M(0x1760 + 4 * a, a == 0 ? 0x42u : a == 3 ? 0x40u : a == 9 ? 0x22u : 0x02u);
+    M(0x1E9C, 0);
+    for (k = 0; k < 4; k++) {
+        uint32_t i = k >= 2 ? 9u : k ? 3u : 0u;
+        uint32_t o = k == 3 ? 10u : k == 2 ? 9u : k ? 3u : 0u;
+        M(0x0B00 + 16 * k + 0, 0);
+        M(0x0B00 + 16 * k + 4, (1u << 21) | (i << 9) | 0x1Bu);
+        M(0x0B00 + 16 * k + 8, 2u << 26);
+        M(0x0B00 + 16 * k + 12, (0xFu << 12) | (1u << 11) | (o << 3) | (k == 3 ? 1u : 0u));
+    }
+    M(0x1EA0, 0);
+    M(0x1E94, 2);                              /* EXECUTION_MODE: program */
+    vkl_stage(0, s0 == 'A' ? VKL_A : VKL_B, 0);
+    if (s1)
+        vkl_stage(1, s1 == 'A' ? VKL_A : VKL_B, s1 == 'S');
+    M(0x1E70, 1u | (s1 ? 1u << 5 : 0u));       /* stage 0 (and 1) PROJECT2D */
+    M(0x1E60, 1);
+    M(0x0AC0, 0x08200000u);
+    M(0x0260, 0x18200000u);
+    M(0x1E40, 0x000000C0u);
+    M(0x0AA0, 0x000000C0u);
+    M(0x0288, 0x0000000Cu);
+    M(0x028C, 0x00001C00u);
+    for (a = 0; a < 2; a++) {   /* twice: the second's barrier is the 01197 */
+        M(0x17FC, 8);
+        for (k = 0; k < 4; k++)
+            vertex_uv(k == 1 || k == 2 ? 64.0f : 0.0f, k >= 2 ? 64.0f : 0.0f, 0xFFFFFFFFu,
+                      uv[k]);
+        M(0x17FC, 0);
+    }
+    M(0x1E94, 0);
+    M(0x1E70, 0);
+    M(0x1E60, 0);
+    M(0x1B0C, 0);
+    M(0x1B4C, 0);
+    M(0x030C, 0);
+    M(0x1760 + 4 * 9, 0x02u);
+    if (b->sync_guest)
+        b->sync_guest(VKL_A, 256, 64, 64);
+    got = ((const uint32_t *)guest(VKL_A))[32 * 64 + 32];
+    nv2a_pb_set_backend(NULL);
+    fprintf(stderr, "[backend-smoke] vklayout %s %-7s: 0x%08X (want 0x%08X) %s\n", who, name,
+            got, want, got == want ? "PASS" : "FAIL");
+    return got != want;
+}
+
+static int vklayout_case(const struct nv2a_pb_backend *b, const char *who)
+{
+    int f = 0;
+    f += vkl_case(b, who, "self", 'A', 0);
+    f += vkl_case(b, who, "self x2", 'A', 'A');
+    f += vkl_case(b, who, "other", 'B', 'A');
+    f += vkl_case(b, who, "zeta", 'Z', 0);
+    f += vkl_case(b, who, "decode", 'B', 'S');
+    surf_clip(BUF0, 0, 0, W, H);
+    clear_rect(0, 0, W - 1, H - 1);
+    return f;
+}
+
 /* A depth buffer read back as a texture (the Double-S.T.E.A.L 2 read,
  * dt_for_zcolor): a Z24S8 zeta cleared to 1000.0 (e8m16 0x88F400) or, fixed,
  * to 0x88F400, a program quad over its left half at window z 2.0 (LESS),
@@ -4343,6 +4486,7 @@ int main(int argc, char **argv)
     int flat = argc > 1 && !strcmp(argv[1], "flat");
     int zseed = argc > 1 && !strcmp(argv[1], "zseed");
     int wbuf = argc > 1 && !strcmp(argv[1], "wbuf");
+    int vklayout = argc > 1 && !strcmp(argv[1], "vklayout");
 
     setvbuf(stderr, NULL, _IONBF, 0);
     {
@@ -4477,6 +4621,15 @@ int main(int argc, char **argv)
             failures += stipple_case(nvr_backend(), "nvr", 1, 2);
             failures += zminmax_case(nvr_backend(), "nvr");
         }
+#endif
+        return failures ? 1 : 0;
+    }
+    if (vklayout) {
+        /* Render-to-texture layouts: the GPU renderers only (vklayout_case). */
+        failures = vklayout_case(gpu, which);
+#ifdef XBOXRECOMP_HAVE_VULKAN
+        if (nvr_backend())
+            failures += vklayout_case(nvr_backend(), "nvr");
 #endif
         return failures ? 1 : 0;
     }

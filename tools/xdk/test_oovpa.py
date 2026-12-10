@@ -230,6 +230,153 @@ def test_a_thunk_and_its_body_agree():
     assert len(OM.compare(hk, oo, img)["agree_thunk"]) == 1
 
 
+def test_ltcg_names_give_the_convention_and_merge_keeps_it():
+    from tools.xdk import ltcg
+    secs = [(".text", 0x00011000, b"\xC3" + b"\xCC" * 15),
+            ("D3D", D3D, code() + b"\xF4\xC2\x08\x00".ljust(0x10, b"\xCC")),
+            (".rdata", 0x00034000, testxbe.thunks([3, 1]))]
+    img = Image.from_bytes(testxbe.build(secs, [("D3D8", 4134, 0)], kernel=(".rdata", [3, 1])))
+    with tempfile.TemporaryDirectory() as tmp:
+        oo = OM.match_oovpa(img, db_dir=make_db(tmp))
+    va = D3D + 0x50
+    assert oo.matches[va].name == "D3DDevice_Thing"
+    assert oo.conventions == {va: {"name": "D3DDevice_Thing", "oovpa": "D3DDevice_Thing_8__LTCG_eax1"}}
+    hk = _res([(D3D, "Bar")])
+    hk.conventions[D3D] = {"name": "Bar", "measured": {"regs": ["eax"], "pops": [0],
+                                                       "ref_regs": [], "ref_pops": [4]}}
+    img.sweep()
+    merged, _ = OM.merge(hk, oo, img)
+    assert set(merged.conventions) == {D3D, va}
+    c = ltcg.parse("D3DDevice_Thing_8__LTCG_eax1")
+    assert (c.stack, c.args) == (8, [("eax", 1)])
+    assert ltcg.check(merged, known={})["oovpa_only"] == 1
+
+
+def test_ltcg_parse_and_shape():
+    from tools.xdk import ltcg
+    assert ltcg.parse("D3DDevice_SetTexture_4") is None, "a standard name"
+    c = ltcg.parse("D3D_CreateTexture_28__LTCG_dl8_edi9")
+    assert c.stack == 28 and c.args == [("dl", 8), ("edi", 9)] and c.regs() == ["edx", "edi"]
+    c = ltcg.parse("CDevice_KickOff__LTCG_edx1")
+    assert c.stack is None and c.regs() == ["edx"]
+    assert ltcg.base_name("D3DDevice_SetTransform_0__LTCG_eax1_edx2") == "D3DDevice_SetTransform"
+    c = ltcg.parse("D3DDevice_SetTransform_0__LTCG_eax1_edx2")
+    assert ltcg.shape_agrees(c, ["eax", "edx"], [0]) == (True, "")
+    ok, why = ltcg.shape_agrees(c, ["eax"], [8])
+    assert not ok and "does not read edx" in why and "pops 8, the name says 0" in why
+    # a measured shape with no OOVPA match is held against the name's variants
+    from tools.xdk.match import Result
+    r = Result(5233, [])
+    r.conventions[0x10] = {"name": "D3DDevice_SetTransform",
+                           "measured": {"regs": ["eax", "edx"], "pops": [0]}}
+    r.conventions[0x20] = {"name": "D3D_Other", "measured": {"regs": ["esi"], "pops": [0]}}
+    known = {"D3DDevice_SetTransform": [("D3DDevice_SetTransform_0__LTCG_eax1_edx2", [3911], c)]}
+    out = ltcg.check(r, known)
+    assert out["functions"][0]["fits"] == ["D3DDevice_SetTransform_0__LTCG_eax1_edx2"]
+    assert out["functions"][1]["fits"] == [] and out["measured_fits"] == 1
+
+
+# -- DSound's manual pass -------------------------------------------------------
+
+DS_TABLE = """
+// SPDX-License-Identifier: ODbL-1.0
+#include "OOVPA_databases.h"
+#include "DSound/3911.inl"
+static OOVPATable DSound_OOVPA_manual_Table[] = {
+    REGISTER_OOVPAS_M(SYM_FUN(CDirectSoundStream_AddRef, CALL(std), STACK(/*default*/), PARAMS(PARAM(psh, pThis))), SYM_SIG(0)),
+    REGISTER_OOVPAS_M(SYM_FUN(CDirectSoundStream_Release, CALL(std), STACK(/*default*/), PARAMS(PARAM(psh, pThis))), SYM_SIG(0)),
+    REGISTER_OOVPAS_M(SYM_FUN(CDirectSoundStream_GetInfo, CALL(std), STACK(/*default*/), PARAMS(PARAM(psh, pThis))), SYM_SIG(0)),
+    REGISTER_OOVPAS_M(SYM_FUN(CDirectSoundStream_GetStatus, CALL(std), STACK(/*default*/), PARAMS(PARAM(psh, pThis))), SYM_SIG(0)),
+    REGISTER_OOVPAS_M(SYM_FUN(CDirectSoundStream_Process, CALL(std), STACK(/*default*/), PARAMS(PARAM(psh, pThis))), SYM_SIG(0)),
+    REGISTER_OOVPAS_M(SYM_FUN(CDirectSoundStream_Discontinuity, CALL(std), STACK(/*default*/), PARAMS(PARAM(psh, pThis))), SYM_SIG(0)),
+    REGISTER_OOVPAS_M(SYM_FUN(CDirectSoundStream_Flush, CALL(std), STACK(/*default*/), PARAMS(PARAM(psh, pThis))), SYM_SIG(0)),
+    REGISTER_OOVPAS_M(SYM_FUN(CDirectSoundStream_Constructor, CALL(thi), STACK(/*default*/), PARAMS(PARAM(ecx, this), PARAM(psh, pdssd))),
+                      SYM_SIG(3911)),
+};
+OOVPATableList DSound_OOVPA_manual = { XBSDB_ARRAY_SIZE(DSound_OOVPA_manual_Table), DSound_OOVPA_manual_Table };
+"""
+
+DS_INL = """
+// SPDX-License-Identifier: ODbL-1.0
+OOVPA_SIG_HEADER_NO_XREF(CDirectSoundStream_Constructor,
+                         3911)
+OOVPA_SIG_MATCH(
+    OV_MATCH(0x00, 0x56, 0x8B, 0xF1, 0x57),
+    OV_MATCH(0x08, 0x8D, 0x7E, 0x04),
+    OV_MATCH(0x12, 0xC7, 0x07),
+    OV_MATCH(0x19, 0xC7, 0x06),
+    OV_MATCH(0x22, 0xC2, 0x04),
+);
+"""
+
+DSOUND = 0x00040000
+RDATA = 0x00048000
+
+
+def _ds_db(tmp):
+    src = os.path.join(tmp, "src", "OOVPADatabase")
+    os.makedirs(os.path.join(src, "DSound"))
+    os.makedirs(os.path.join(tmp, "include", "xref"))
+    with open(os.path.join(src, "DSound", "3911.inl"), "w") as f:
+        f.write(DS_INL)
+    with open(os.path.join(src, "DSound_OOVPA.c"), "w") as f:
+        f.write(DS_TABLE)
+    with open(os.path.join(tmp, "include", "xref", "list_xref.h"), "w") as f:
+        f.write(XREF_H)
+    return tmp
+
+
+def _ds_image(build, slots=None, stream_vt=RDATA + 0x10):
+    ctor = bytearray(b"\xCC" * 0x30)
+    ctor[0:4] = b"\x56\x8B\xF1\x57"
+    ctor[8:11] = b"\x8D\x7E\x04"
+    ctor[0x12:0x14] = b"\xC7\x07"
+    struct.pack_into("<I", ctor, 0x14, RDATA)            # the voice's vtable
+    ctor[0x19:0x1B] = b"\xC7\x06"
+    struct.pack_into("<I", ctor, 0x1B, stream_vt)        # the stream's
+    ctor[0x22:0x25] = b"\xC2\x04\x00"
+    code = bytes(0x100) + bytes(ctor)                    # the constructor at +0x100
+    slots = slots if slots is not None else [DSOUND + 0x10 * i for i in range(7)]
+    vt = b"\0" * 0x10 + b"".join(struct.pack("<I", s) for s in slots)
+    secs = [(".text", 0x00011000, b"\xC3" + b"\xCC" * 15), ("DSOUND", DSOUND, code),
+            (".rdata", RDATA, vt.ljust(0x40, b"\0"))]
+    return Image.from_bytes(testxbe.build(secs, [("DSOUND", build, 0)]))
+
+
+def test_dsound_manual_pass_names_the_stream_vtable():
+    with tempfile.TemporaryDirectory() as tmp:
+        db = _ds_db(tmp)
+        res = OM.match_oovpa(_ds_image(4134), db_dir=db)
+        names = {m.name: va for va, m in res.matches.items()}
+        assert names["CDirectSoundStream_Constructor"] == DSOUND + 0x100
+        for i, n in enumerate(OM._DSS_STREAM_VTABLE):
+            assert names[n] == DSOUND + 0x10 * i, n
+        status = res.matches[names["CDirectSoundStream_GetStatus"]]
+        assert status.source.endswith("CDirectSoundStream_GetStatus__r2") and status.build == 4134
+        assert all(m.lib == "DSOUND" for m in res.matches.values())
+        # before 4134 the database's first GetStatus
+        res = OM.match_oovpa(_ds_image(3911), db_dir=db)
+        st = [m for m in res.matches.values() if m.name == "CDirectSoundStream_GetStatus"][0]
+        assert st.source.endswith("__r1") and st.build == 3911
+
+
+def test_dsound_manual_pass_needs_the_vtable_and_real_targets():
+    with tempfile.TemporaryDirectory() as tmp:
+        db = _ds_db(tmp)
+        # the stream vtable outside every scanned section: the constructor only
+        res = OM.match_oovpa(_ds_image(4134, stream_vt=0x00090000), db_dir=db)
+        assert {m.name for m in res.matches.values()} == {"CDirectSoundStream_Constructor"}
+        # a slot pointing nowhere in the image is not named; the rest are
+        slots = [DSOUND + 0x10 * i for i in range(7)]
+        slots[2] = 0x7FFF0000
+        res = OM.match_oovpa(_ds_image(4134, slots), db_dir=db)
+        names = {m.name for m in res.matches.values()}
+        assert "CDirectSoundStream_GetInfo" not in names and "CDirectSoundStream_Flush" in names
+        # no DSOUND library and no DSOUND section: nothing
+        img = Image.from_bytes(testxbe.build([(".text", 0x00011000, b"\xC3")], [("XAPILIB", 4134, 0)]))
+        assert OM.match_oovpa(img, db_dir=db).matches == {}
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

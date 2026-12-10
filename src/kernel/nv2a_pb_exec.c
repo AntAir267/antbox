@@ -40,6 +40,7 @@
 #include "timeline_trace.h"       /* RECOMP_TRACE=timeline */
 #include "xbox_memory_layout.h"   /* xbox_Nv2aFrameCounterFlip */
 #include "xbox_gamma.h"           /* the present dumps go through the ramp */
+#include "xbox_pvideo.h"          /* and show the video overlay */
 #include "xbox_crash.h"           /* g_xbox_flip_count */
 /* The swizzle decoder the D3D8 layer already uses -- one implementation of
  * Morton order, not a second one that can disagree with it. */
@@ -1022,6 +1023,44 @@ static int write_present_bmp(const char *path)
         be->sync_guest(s_present.offset, s_present.pitch, s_present.w, s_present.h);
     /* What the display shows: through the title's gamma ramp, if any. */
     s_bmp_ramp_on = xbox_GammaRamp(s_bmp_ramp, NULL);
+    {
+        /* And the video overlay over it, as the Vulkan presenter's pass
+         * puts it (after the ramp, keyed on the ramp's colours). */
+        struct xbox_pvideo_frame pvf;
+        uint32_t *px;
+        if (xbox_PvideoFrame(&pvf)
+                && (px = (uint32_t *)malloc((size_t)s_present.w * s_present.h * 4u)) != NULL) {
+            const uint8_t *src = mem + dma_resolve(s_present.offset);
+            uint32_t x, y;
+            for (y = 0; y < s_present.h; y++)
+                for (x = 0; x < s_present.w; x++) {
+                    uint8_t r, g, b;
+                    if (bpp == 4) {
+                        uint32_t v = ((const uint32_t *)(src + (size_t)y * s_present.pitch))[x];
+                        b = (uint8_t)v; g = (uint8_t)(v >> 8); r = (uint8_t)(v >> 16);
+                    } else {
+                        uint16_t v = ((const uint16_t *)(src + (size_t)y * s_present.pitch))[x];
+                        b = (uint8_t)((v & 0x1F) << 3);
+                        g = (uint8_t)(((v >> 5) & 0x3F) << 2);
+                        r = (uint8_t)(((v >> 11) & 0x1F) << 3);
+                    }
+                    if (s_bmp_ramp_on) {
+                        b = s_bmp_ramp[512 + b];
+                        g = s_bmp_ramp[256 + g];
+                        r = s_bmp_ramp[r];
+                    }
+                    px[(size_t)y * s_present.w + x] = 0xFF000000u | (uint32_t)r << 16
+                                                    | (uint32_t)g << 8 | b;
+                }
+            xbox_pvideo_compose(&pvf, px, s_present.w, s_present.w, s_present.h,
+                                s_present.w, s_present.h);
+            s_bmp_ramp_on = 0;
+            ok = write_bmp_at(path, (const uint8_t *)px, s_present.w * 4u, s_present.w,
+                              s_present.h, 4, 0);
+            free(px);
+            return ok;
+        }
+    }
     ok = write_bmp_at(path, mem + dma_resolve(s_present.offset), s_present.pitch,
                       s_present.w, s_present.h, bpp, 0);
     s_bmp_ramp_on = 0;

@@ -70,6 +70,25 @@ def test_builds_limit_an_entry():
     assert out == {} and "not checked on XDK 4361" in notes[0]
 
 
+def test_plan_refuses_a_non_standard_convention():
+    # an LTCG title's copy takes its argument in a register: the handler, which
+    # reads a stdcall frame at g_esp, would read garbage (tools/xdk/ltcg.py)
+    fns = {0x1000: ("DeleteFiber", 0.9)}
+    ltcg = {0x1000: {"name": "DeleteFiber", "oovpa": "DeleteFiber_0__LTCG_eax1"}}
+    out, notes = H.plan(fns, TABLE[1:2], _image({}), conventions=ltcg)
+    assert out == {} and "LTCG convention (DeleteFiber_0__LTCG_eax1: eax=arg1, pops 0)" in notes[0]
+    moved = {0x1000: {"name": "DeleteFiber", "measured": {"regs": ["esi"], "pops": [0],
+                                                           "ref_regs": [], "ref_pops": [4]}}}
+    out, notes = H.plan(fns, TABLE[1:2], _image({}), conventions=moved)
+    assert out == {} and "reads esi, pops 0; reference reads none, pops 4" in notes[0]
+    # an entry written for register arguments says so
+    out, _ = H.plan(fns, [dict(TABLE[1], any_convention=True)], _image({}), conventions=ltcg)
+    assert list(out) == [0x1000]
+    # another address's convention changes nothing
+    out, _ = H.plan(fns, TABLE[1:2], _image({}), conventions={0x2000: ltcg[0x1000]})
+    assert list(out) == [0x1000]
+
+
 def test_shipped_table_reads():
     t = {e["name"]: e for e in H.load_table()}
     assert t["SwitchToFiber"]["handler"] == "xapi_fiber_switch"

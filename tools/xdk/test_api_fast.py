@@ -35,6 +35,15 @@ def test_plan_refuses_weak_ambiguous_or_missing_data():
     assert hooks == {} and "data not found: D3D_pDevice" in notes[0]
 
 
+def test_plan_refuses_a_moved_convention():
+    one = {0x1000: ("D3DDevice_SetVertexShaderConstant", 0.9)}
+    cv = {0x1000: {"name": "D3DDevice_SetVertexShaderConstant",
+                   "oovpa": "D3DDevice_SetVertexShaderConstant_8__LTCG_eax1"}}
+    hooks, notes = A.plan(4361, one, {"D3D_pDevice": 1}, TABLE[:1], cv)
+    assert hooks == {} and "LTCG convention" in notes[0]
+    assert list(A.plan(4361, one, {"D3D_pDevice": 1}, TABLE[:1], {})[0]) == [0x1000]
+
+
 def test_shipped_table_reads():
     t = A.load_table()
     assert any(e["name"] == "D3DDevice_SetVertexShaderConstant" and 4361 in e["builds"] for e in t)

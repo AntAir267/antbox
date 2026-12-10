@@ -4403,10 +4403,51 @@ static int draw_scissor(const struct nv2a_pb_gpu *g, const NvrTarget *t, VkRect2
     return 1;
 }
 
+/* The draw's pass open on t, with every image the draw samples (im: each
+ * stage's, or NULL) readable when it runs. The texture loop takes each to
+ * shader read as it binds it, but what follows can move one out again: a
+ * later stage's bind that writes a target back (a texture decoded from the
+ * bytes a target drew) and the pass's own surfsync (pass_begin -> dt_check
+ * -> dt_sync_colour: a colour target under the depth buffer written back)
+ * leave it in TRANSFER_SRC_OPTIMAL, and the draw sampled it there
+ * (VUID-vkCmdDraw-None-09600, then VUID-VkImageMemoryBarrier2-oldLayout-01197
+ * at the next barrier on it; the old backend's in Mercenaries, c1e02752)
+ * [verified: nv2a_backend_smoke vklayout]. Taken back to shader read, the
+ * pass opened again (its surfsync has nothing more to write back). A depth
+ * buffer the draw samples is not attached while it does. 0: no pass. */
+static uint64_t s_relayouts;
+static int pass_begin_sampling(NvrTarget *t, NvrDepth *sampled_dt, struct nvk_image *const im[4])
+{
+    NvrDepth *keep = t->dt;
+    int tries, k, began, moved;
+    for (tries = 0;; tries++) {
+        if (sampled_dt)
+            t->dt = NULL;
+        began = pass_begin(t);
+        t->dt = keep;
+        if (!began)
+            return 0;
+        if (tries == 2)
+            return 1;
+        for (k = moved = 0; k < 4; k++)
+            if (im[k] && im[k]->img && im[k]->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                to_sampled(im[k]);
+                moved = 1;
+            }
+        if (!moved)
+            return 1;
+        if (!s_relayouts++)
+            fprintf(stderr, LOGP "a sampled target was written back after its bind:"
+                    " taken back to shader read before the draw\n");
+    }
+}
+
 static void nvr_on_draw(const struct nv2a_pb_draw *d)
 {
     int wide = 0;                 /* BO-385: a line list drawn as quads (vs_pass) */
     NvrDepth *sampled_dt;
+    struct nvk_image *samp_im[4] = { NULL, NULL, NULL, NULL };   /* pass_begin_sampling */
+    uint64_t serial;
     float host_bias;
     static uint32_t *idx;
     static uint32_t idx_cap;
@@ -4675,6 +4716,7 @@ static void nvr_on_draw(const struct nv2a_pb_draw *d)
             if (!FS_IS_BASIC(fmod) && dt_for_texture(st) != NULL) {
                 NvrDepth *sd = dt_for_texture(st);
                 to_sampled(&sd->im);
+                samp_im[k] = &sd->im;
                 if (sd->zfloat)
                     pc.win_ctl[2] |= 1u << k;
                 view[k] = sd->sview;
@@ -4685,6 +4727,7 @@ static void nvr_on_draw(const struct nv2a_pb_draw *d)
             if (!FS_IS_BASIC(fmod) && st->raw_mode == 1 && dt_for_zcolor(st) != NULL) {
                 NvrDepth *sd = dt_for_zcolor(st);
                 to_sampled(&sd->im);
+                samp_im[k] = &sd->im;
                 if (sd->zfloat)
                     pc.win_ctl[2] |= 1u << k;
                 view[k] = sd->sview;
@@ -4703,6 +4746,8 @@ static void nvr_on_draw(const struct nv2a_pb_draw *d)
                 uint32_t sw, sh;
                 NvrTarget *src;
                 if ((st->mode == 3 || !sgn) && (src = rt_texture(st, t, &view[k], &sw, &sh)) != NULL) {
+                    samp_im[k] = view[k] == s_self.view || (s_self_gb && view[k] == s_self_gb)
+                               ? &s_self : &src->im;
                     /* BO-178: a reduction reads the title-size copy; the
                      * coordinates below are the same for it. */
                     if (src->im.img && view[k] != s_self.view
@@ -4711,6 +4756,7 @@ static void nvr_on_draw(const struct nv2a_pb_draw *d)
                         VkImageView gv = rt_reduced(src, view[k] == src->opaque, smp[k]);
                         if (gv) {
                             view[k] = gv;
+                            samp_im[k] = &src->gim;
                             s_reduce_binds++;
                         }
                     }
@@ -4726,6 +4772,11 @@ static void nvr_on_draw(const struct nv2a_pb_draw *d)
             if (s_bind_scale)
                 smp[k] = sampler(st, s_bind_scale);
         }
+        /* The pass before the rings too: its surfsync may write a target
+         * back, which submits the frame (the rings and the texture set are
+         * then the next slot's). */
+        if (!pass_begin_sampling(t, sampled_dt, samp_im))
+            return;
         tset = texture_set(view, smp);
         if (!tset) {
             s_draw_skips[SKIP_PSO]++;
@@ -4780,15 +4831,14 @@ static void nvr_on_draw(const struct nv2a_pb_draw *d)
                             (const uint8_t *)xbox_GetMemoryOffset(), vf);
         memcpy(ip, idx, (size_t)nidx * 4u);
     }
-    {
-        NvrDepth *keep = t->dt;
-        int began;
-        if (sampled_dt)
-            t->dt = NULL;
-        began = pass_begin(t);
-        t->dt = keep;
-        if (!began)
-            return;
+    /* Again, after a ring's submit ended it; nothing more is written back,
+     * so nothing submits (else the rings above were the last slot's). */
+    serial = s_next_serial;
+    if (!pass_begin_sampling(t, sampled_dt, samp_im))
+        return;
+    if (s_next_serial != serial) {
+        s_draw_skips[SKIP_RING]++;
+        return;
     }
     cb = s_frame[s_slot].cb;
     if (!(pso = pipeline(vmod, fmod, nf4, topo, pm_how == 2 ? pm.mode : NV2A_POLY_FILL))) {

@@ -47,6 +47,7 @@ set(KERNEL_SOURCES
     kernel_bridge.c
     xbox_gamma.c
     xbox_memory_layout.c
+    xbox_pvideo.c
     xbox_crash.c
     xbox_report.c
     icall_feedback.c

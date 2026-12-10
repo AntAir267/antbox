@@ -30,11 +30,11 @@ XbSDBi_CompareOOVPAToAddress, XbSDBi_OOVPATable_scan. In short:
     DSOUND);
   - a symbol is registered once: the first address found keeps its slot.
 
-Not reproduced: the scanner's hand-written manual passes (manual_*.h: D3D
-device offsets, DSound's manual table, XAPI's), so signatures that need an
-xref only those find (D3D_g_pDevice and its kin) stay unmatched here, and the
-D3D8 LTCG name variants whose argument registers the library reads from the
-manual pass.
+Of the scanner's hand-written manual passes (manual_*.h) only DSound's is
+reproduced (Scanner.manual_dsound: CDirectSoundStream's constructor, its
+vtables, and the seven stream methods named from the vtable). D3D's (device
+offsets) and XAPI's are not, so signatures that need an xref only those find
+(D3D_g_pDevice and its kin) stay unmatched here.
 
 The data is ODbL-1.0 (third_party/XbSymbolDatabase/NOTICE.md): every name
 this finds is ODbL-1.0-derived and is marked so in its output.
@@ -97,6 +97,12 @@ _DERIVE = (
 )
 DERIVE = "derive"
 PRELOAD = 2
+# CDirectSoundStream's vtable, slot by slot, as manual_dsound.h names it
+_DSS_STREAM_VTABLE = (
+    "CDirectSoundStream_AddRef", "CDirectSoundStream_Release", "CDirectSoundStream_GetInfo",
+    "CDirectSoundStream_GetStatus", "CDirectSoundStream_Process",
+    "CDirectSoundStream_Discontinuity", "CDirectSoundStream_Flush",
+)
 
 
 @dataclass
@@ -279,8 +285,82 @@ class Scanner:
                         self.found[sym.xref] = (last[0], sym, last[1], lib.name)
         return self._registered() - before
 
+    # -- DSound's manual pass (manual_dsound.h) ---------------------------------
+
+    def manual_dsound(self) -> int:
+        """manual_scan_section_dsound: CDirectSoundStream's constructor (the
+        manual table's one signature), the two vtables it stores (+0x14 the
+        voice's, +0x1B the stream's), and the stream's first seven methods
+        named from its vtable. The automatic table has no signature for
+        those seven, so without this pass no build's AddRef, Release,
+        GetInfo, GetStatus, Process, Discontinuity or Flush is ever named.
+        The scanner walks the image's sections in order (DSOUND, .rdata,
+        FLASHROM, .text only), twice. One addition: a vtable slot that is not
+        in a section of the image is not named. Returns the names added."""
+        lib = next((l for l in self.libs if l.name == "DSOUND"), None)
+        table = self.tables.get("DSound_OOVPA_manual")
+        if lib is None or table is None:
+            return 0
+        by = {s.name: s for s in table.symbols}
+        before = len(self.found)
+        secs = [b for b in self.bufs if b.name in ("DSOUND", ".rdata", "FLASHROM", ".text")]
+        for _loop in range(2):
+            if any(self._manual_dsound_section(lib, by, b) for b in secs):
+                break
+        return len(self.found) - before
+
+    def _register(self, sym: R.Symbol, va: int, ver: int, lib: str) -> None:
+        if not isinstance(self.xref.get(sym.xref), int):
+            self.xref[sym.xref] = va
+            self.found[sym.xref] = (va, sym, ver, lib)
+
+    def _manual_dsound_section(self, lib: Lib, by: Dict[str, R.Symbol], b: Buf) -> bool:
+        ctor = by.get("CDirectSoundStream_Constructor")
+        if ctor is None:
+            return False
+        if not isinstance(self.xref.get(ctor.xref), int):
+            last = None
+            for ver, o in ctor.revisions:
+                if o is None or lib.build < ver:
+                    continue
+                va = self.locate(o, b, True)
+                if va is not None:
+                    last = (va, ver)
+            if last is None:
+                return False
+            self._register(ctor, last[0], last[1], lib.name)
+            for x, off in (("XREF_DSS_VOICE_VTABLE", 0x14), ("XREF_DSS_STREAM_VTABLE", 0x1B)):
+                v = self.img.u32_at(last[0] + off)
+                if v is not None:
+                    self.xref[x] = v
+        vt = self.xref.get("XREF_DSS_STREAM_VTABLE")
+        if not isinstance(vt, int) or not isinstance(self.xref.get("XREF_DSS_VOICE_VTABLE"), int):
+            self.notes.append("DSound manual pass: CDirectSoundStream's vtables not read")
+            return False
+        first = by.get(_DSS_STREAM_VTABLE[0])
+        if first is not None and isinstance(self.xref.get(first.xref), int):
+            return True
+        if not (b.va <= vt and vt + 4 * len(_DSS_STREAM_VTABLE) <= b.va + len(b.data)):
+            return False
+        for i, name in enumerate(_DSS_STREAM_VTABLE):
+            sym = by.get(name)
+            target = struct.unpack_from("<I", b.data, vt - b.va + 4 * i)[0]
+            if sym is None or self.img.section_at(target) is None:
+                continue
+            ver = 3911
+            if name == "CDirectSoundStream_GetStatus":
+                # two revisions with one body in the database: the scanner
+                # tells them apart by the library's build
+                ver = 3911 if lib.build < 4134 else 4134
+                sym = R.Symbol(sym.xref, sym.name, sym.full + ("__r1" if ver == 3911 else "__r2"),
+                               sym.kind, sym.scan, sym.revisions)
+            self._register(sym, target, ver, lib.name)
+        return True
+
     def scan(self) -> None:
-        """XbSDBContext_ScanAllLibraryFilter."""
+        """XbSDBContext_ScanManual (DSound's part), then
+        XbSDBContext_ScanAllLibraryFilter."""
+        self.manual_dsound()
         done = set()
         first = {l.name: True for l in self.libs}
         names = {l.name for l in self.libs}
@@ -316,6 +396,9 @@ def match_oovpa(img: Image, tables: Optional[Dict[str, R.Table]] = None,
         sec = img.section_at(va)
         m = Match(va, sym.name, lib, ver, "oovpa", CONF_OOVPA, "function", 0,
                   "XbSymbolDatabase:" + sym.full)
+        if "__LTCG" in sym.full:
+            # the name says the convention (tools/xdk/ltcg.py)
+            res.conventions.setdefault(va, {"name": sym.name})["oovpa"] = sym.full
         by_va.setdefault(va, []).append(m)
     for va, ms in sorted(by_va.items()):
         if len(ms) > 1:
@@ -448,6 +531,13 @@ def merge(hk: Result, oo: Result, img: Optional[Image] = None) -> Tuple[Result, 
         out.matches[va] = o
     out.report = hk.report + report
     out.missing = hk.missing
+    out.drift = list(hk.drift)
+    # a convention is a fact about the address, whichever name survives
+    for src in (hk.conventions, oo.conventions):
+        for va, c in src.items():
+            d = out.conventions.setdefault(va, {})
+            for k, v in c.items():
+                d.setdefault(k, v)
     return out, report
 
 

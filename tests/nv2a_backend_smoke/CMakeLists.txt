@@ -62,6 +62,12 @@ set_tests_properties(nv2a_backend_smoke nv2a_backend_smoke_guard nv2a_backend_sm
 if(XBOXRECOMP_HAVE_VULKAN)
     add_test(NAME nv2a_backend_smoke_vshhw COMMAND nv2a_backend_smoke vshhw)
     set_tests_properties(nv2a_backend_smoke_vshhw PROPERTIES SKIP_RETURN_CODE 77)
+    # Render-to-texture image layouts (vklayout_case), the backend and the
+    # native renderer under VK_LAYER_KHRONOS_validation when it is installed:
+    # any VUID it prints fails the test.
+    add_test(NAME nv2a_backend_smoke_vklayout COMMAND nv2a_backend_smoke vklayout)
+    set_tests_properties(nv2a_backend_smoke_vklayout PROPERTIES SKIP_RETURN_CODE 77
+        ENVIRONMENT "RECOMP_DEBUG=vk_validation" FAIL_REGULAR_EXPRESSION "VUID-")
 endif()
 # The Vulkan column (MoltenVK on macOS, RADV on the Steam Deck).
 if(XBOXRECOMP_HAVE_VULKAN AND APPLE)

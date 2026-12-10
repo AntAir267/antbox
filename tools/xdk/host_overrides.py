@@ -66,6 +66,21 @@ class Override:
         return "int %s(%s);" % (self.handler, params)
 
 
+def describe_convention(cv: dict) -> str:
+    """Why a function with a non-standard convention is left alone."""
+    if cv.get("oovpa"):
+        from tools.xdk.ltcg import parse
+        c = parse(cv["oovpa"])
+        what = "LTCG convention (%s: %s)" % (cv["oovpa"], c.describe() if c else "?")
+    else:
+        me = cv.get("measured", {})
+        what = "convention moved (reads %s, pops %s; reference reads %s, pops %s)" % (
+            " ".join(me.get("regs", [])) or "none", "/".join(map(str, me.get("pops", []))) or "-",
+            " ".join(me.get("ref_regs", [])) or "none",
+            "/".join(map(str, me.get("ref_pops", []))) or "-")
+    return what + ": the handler reads a stack frame"
+
+
 def load_table(path: str = TABLE) -> List[dict]:
     with open(path, "rb") as f:
         return tomllib.load(f).get("function", [])
@@ -88,10 +103,16 @@ def _operands(entry: dict, va: int, read: Callable[[int, int], Optional[bytes]]
 
 
 def plan(functions: Dict[int, Tuple[str, float]], table: List[dict],
-         read: Callable[[int, int], Optional[bytes]], build: int = 0
+         read: Callable[[int, int], Optional[bytes]], build: int = 0,
+         conventions: Optional[Dict[int, dict]] = None
          ) -> Tuple[Dict[int, Override], List[str]]:
     """Overrides by function address, and a line per entry not taken.
-    functions: va -> (name, confidence 0..1); read(va, n): the image's bytes."""
+    functions: va -> (name, confidence 0..1); read(va, n): the image's bytes;
+    conventions: the matchers' Result.conventions, va -> a non-standard
+    calling convention known there (tools/xdk/ltcg.py). A handler reads the
+    function's stdcall frame at g_esp, so such a function is not overridden
+    unless its entry says `any_convention = true`."""
+    conventions = conventions or {}
     by_name: Dict[str, List[Tuple[int, float]]] = {}
     for va, (name, conf) in functions.items():
         by_name.setdefault(name, []).append((va, conf))
@@ -109,6 +130,10 @@ def plan(functions: Dict[int, Tuple[str, float]], table: List[dict],
                                      else "found %d times" % len(found)))
             continue
         va = found[0][0]
+        cv = conventions.get(va)
+        if cv and not e.get("any_convention"):
+            notes.append("%s at 0x%08X: %s" % (name, va, describe_convention(cv)))
+            continue
         args, why = _operands(e, va, read)
         if args is None:
             notes.append("%s at 0x%08X: %s" % (name, va, why))
@@ -141,7 +166,8 @@ def plan_xbe(xbe_path: str, table_path: str = TABLE
 
     fns = {va: (m.name, m.confidence) for va, m in res.matches.items()
            if getattr(m, "kind", "function") == "function"}
-    out, notes = plan(fns, load_table(table_path), read, getattr(res, "build", 0) or 0)
+    out, notes = plan(fns, load_table(table_path), read, getattr(res, "build", 0) or 0,
+                      getattr(res, "conventions", None))
     return out, notes, getattr(res, "build", 0) or 0
 
 

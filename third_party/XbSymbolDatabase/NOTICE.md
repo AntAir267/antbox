@@ -26,7 +26,10 @@ Two licences, kept as the files say (`SPDX-License-Identifier` in each):
 Never relabel the data MIT. AntBox does not compile or run any of it:
 `tools/xdk/oovpa_read.py` reads the macros as text, and
 `tools/xdk/oovpa_match.py` is AntBox's own matcher, written from the
-scanner's behaviour (libXbSymbolDatabase.c, MIT).
+scanner's behaviour (libXbSymbolDatabase.c and, for DirectSound's manual
+pass, manual_dsound.h, MIT). `tools/xdk/ltcg.py` reads the calling
+conventions the `__LTCG_` names spell out; what it prints is
+ODbL-1.0-derived too, and none of it is stored in the repository.
 
 ODbL is share-alike for databases. Anything AntBox derives from this data —
 names it finds with the OOVPA matcher, and any signature table signed from

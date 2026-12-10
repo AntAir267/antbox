@@ -109,6 +109,10 @@ class Result:
     report: List[str] = field(default_factory=list)
     drift: List[str] = field(default_factory=list)
     missing: List[str] = field(default_factory=list)
+    # va -> a non-standard calling convention known there (tools/xdk/ltcg.py):
+    # "measured": the drift below, {regs, pops, ref_regs, ref_pops};
+    # "oovpa": the XbSymbolDatabase __LTCG name the OOVPA matcher found there
+    conventions: Dict[int, dict] = field(default_factory=dict)
 
     def by_method(self) -> Dict[str, int]:
         r: Dict[str, int] = {}
@@ -124,6 +128,7 @@ class Result:
             "data": {k: "0x%08X" % v for k, v in sorted(self.data.items()) if v},
             "ambiguous": self.ambiguous, "report": self.report, "drift": self.drift,
             "missing": self.missing, "by_method": self.by_method(),
+            "conventions": {"0x%08X" % va: c for va, c in sorted(self.conventions.items())},
         }
 
 
@@ -404,6 +409,9 @@ def scan_table(img: Image, sf: T.SigFile, res: Result) -> Tuple[Dict[str, int], 
         c = shape_at(img, bounds, symbols[k])
         if moved(s, c):
             res.drift.append("%s at 0x%X %s; reference %s" % (k, symbols[k], convention(c), convention(s)))
+            res.conventions.setdefault(symbols[k], {"name": k})["measured"] = {
+                "regs": [REGS[i] for i in range(8) if c.regs >> i & 1], "pops": list(c.ret),
+                "ref_regs": [REGS[i] for i in range(8) if s.regs >> i & 1], "ref_pops": list(s.ret)}
     # data addresses
     for k, d in sorted(sf.data.items()):
         va = 0
