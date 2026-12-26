@@ -1,0 +1,34 @@
+antbox stub game 1
+main_ctx1 0x00001234
+main_ctx2 0x00005678
+int_lcg 0xe40f8e87
+int_mul64_lo 0x8226f1b7
+int_mul64_hi 0x899f7d0e
+int_idiv_q 0xfffdd1f7
+int_idiv_r 0xfffffffc
+int_sar 0xfffff6e5
+int_bsr 0x00000017
+x87_sqrt2_f32 0x3fb504f3
+x87_third_f64_lo 0x55555555
+x87_third_f64_hi 0x3fd55555
+x87_pi_x1000 0x00000c46
+x87_fcomip_above 0x00000001
+sse_mul_add 0x40bc0000
+sse_sqrt_div 0x407aaaab
+sse_cvttss2si 0x00000003
+sse_mulps_xor 0x7c100000
+switch_table 0xc6a689f3
+fn_pointers 0x066b7b67
+thread_create_status 0x00000000
+thread_wait_status 0x00000000
+thread_worker_sum 0x0175e4cc
+gpu_contiguous_alloc 0x00000001
+gpu_physical_address 0x00000001
+gpu_kicks_consumed 0x00000001
+gpu_pushbuffer_words 0x000000d2
+seh_except_block 0x00000009
+seh_finally_ran 0x00000001
+seh_chain_restored 0x00000001
+perf_counter_advanced 0x00000001
+tick_count_not_backwards 0x00000001
+end

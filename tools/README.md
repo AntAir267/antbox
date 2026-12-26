@@ -310,6 +310,113 @@ blocking kernel calls by guest call site, written at exit) and
 `RECOMP_TRACE=apu_binstat=levels.csv` (every mixbin's peak and RMS, per
 video frame). `RECOMP_TRACE=help` lists them all.
 
+### 9. The stub game — the whole chain with no game files
+
+`tests/stubgame` is a tiny Xbox program written for the toolkit (`stub.asm`,
+nasm), wrapped in an XBE header by `mkxbe.py`. It needs no game files and no
+Microsoft code. It calls xboxkrnl ordinals the way an XDK title does (DbgPrint,
+PsCreateSystemThreadEx for the main thread and a worker, NtWaitForSingleObject,
+KeQueryPerformanceCounter, KeTickCount, KeDelayExecutionThread,
+MmAllocateContiguousMemory, MmGetPhysicalAddress, NtCreateFile, NtWriteFile,
+NtClose, HalReturnToFirmware). It also does integer, x87 and SSE maths, a jump-table
+switch and calls through function pointers. It writes its own push buffer:
+two frames, each a clear and two Gouraud triangles, kicked through DMA PUT.
+
+`run.sh` runs the real pipeline over it (xbe_parser, disasm, func_id,
+abi_analysis, recomp), builds the generated C against the runtime with clang,
+runs it headless on the CPU backend (and on Vulkan when the build has it and a
+device comes up), and checks three things with `check.py`:
+
+- the result file it wrote must equal `expected_result.txt` byte for byte
+  (`tools/ci/test_stubgame.py` recomputes every value in Python);
+- the log must hold the kernel calls it expects and no crash or unresolved call;
+- each frame must match a reference rasterised from `stub.asm`'s own triangle
+  data. It compares every second pixel, skips 1.5 px around each edge, allows
+  8 per channel, and lets at most 0.1% of the compared pixels fail. The CPU
+  backend is within 1.
+
+```bash
+tests/stubgame/run.sh                 # about 10-15 s with the runtime build, 2 s after
+tools/ci/stub.sh [--all]              # from a fresh clone; --all adds pytest and the
+                                      # hardware-golden scenes (cpu); lists the apt packages
+```
+
+`tools/ci/stub.sh` is the nightly clean-clone job and the farm's `smoke` line
+(`.t7-needs`).
+
+`tools/ci/win.sh` is the same for Windows, cross-built from Linux with Zig:
+
+```bash
+tools/ci/win.sh --check-only          # src/ compiled for Windows (POSIX/Android files
+                                      # excused by name); seconds once cached
+tools/ci/win.sh                       # and stubgame.exe linked (SDL2, Vulkan, overlay) and packaged
+WINE_DIR=<wine> tools/ci/win.sh       # and run under that Wine, and checked
+```
+
+It downloads nothing: `tools/win/deps.sh` lists the sources it needs (Zig, SDL2,
+glslang, Vulkan-Headers) and where it looks. Without glslang's source the Vulkan
+backend is linked but cannot draw, and the script says so. To test on a Windows
+PC, copy `build/ci-win/pkg` there, run `run.cmd` in it, bring its `out` folder
+back and give that to `tests/stubgame/check_win.sh`: the same result file and
+log lines as on Linux, and the same CPU-backend frames to the bit
+(`expected_frames.txt`).
+
+### 10. difftest — the lifter against a reference CPU
+
+`tools/difftest` runs x86 through the lifter (compiled with clang, run in a
+small C harness) and through Unicorn (QEMU's x86, pip `unicorn`, a test-only
+dependency: see NOTICE) from the same random states, and compares every
+register, flag, x87/SSE/MMX register and written byte.
+
+- **Instruction level** (`forms.py`, `forms_fp.py`): about 1,500 forms:
+  integer ALU, shifts/rotates at the edge counts, mul/div with faults, bit
+  ops, string ops with rep and DF, cmov/setcc/jcc on all 16 conditions,
+  stack, lea, x87 under every PC/RC, SSE/SSE2 under MXCSR modes, MMX. The
+  states mix special values (0, ±1, sign edges, NaN, inf, denormals, float
+  midpoints). Flags are observed through pushfd, every setcc, every cmovcc
+  and every jcc, also fused with the instruction. Undefined flags are masked
+  per the SDM; AntBox's documented design limits (x87 RC, PC=64, exception
+  flags, empty tags, no #DE) are counted, not compared; understood open
+  classes are reported as "known" (`known.py`), each with census evidence.
+- **Function level** (`funcs.py`): real leaf functions from a game's XBE run
+  whole in both engines in a memory sandbox (the image's pages, a stack of
+  random arguments, a heap they point into).
+- **census**: how often game code reads a flag after each instruction form,
+  to rank what a divergence can reach.
+- **Sequences** (`seq.py`): the forms strung together and lifted as one
+  function, so what lives between instructions in the lift is compared too
+  (lazy flags carried past other instructions, partial flag writers, joins,
+  sub-register writes, x87/SSE/MMX state kept in locals). Modes: `random`
+  (mixes of integer/x87/SSE/MMX, flag readers favoured after a setter),
+  `pairs` (every flag writer x flag readers), `triples` (writer, a
+  flag-neutral instruction, reader), `neutral` (does each flag-neutral
+  instruction keep the setter before it), `pairs-x87|sse|mmx`. A sequence's
+  undefined results are not the union of its steps' masks: a differing case
+  is re-run in Unicorn with each step's undefined flags, register bits,
+  x87 condition bits and tolerances perturbed right after that step, and
+  only what no perturbation reaches is a divergence. Each divergence is
+  shrunk (steps dropped, then the state simplified) to a minimal repro
+  (JSON with the lifted C). Joins whose readers the lift leaves on its
+  `_flags` fallback are counted apart ("join"). Runs in shards on the farm
+  or the cloud workers (generated code only).
+
+```bash
+python -m tools.difftest                      # every form, 8 states, -O2 (about 40 s)
+python -m tools.difftest --long               # 64 states, -O2 and -O0 (about 5 min)
+python -m tools.difftest -k '^shld' -n 64 -v  # some forms, with examples
+python -m tools.difftest --list               # the catalogue
+python -m tools.difftest funcs XBE functions.json [-n 8] [--max 200]
+python -m tools.difftest census XBE functions.json [...]
+python -m tools.difftest seq --mode pairs --cc gcc --opt=-O0 -n 4 --shard 0/8 --out DIR
+python -m tools.difftest seq-report DIR... [--json groups.json]
+python -m tools.difftest seq-replay repro.json [--show-c]
+pytest tools/difftest                         # CI subset, seconds; skips without unicorn
+```
+
+The CI test also holds a regression for each lifter divergence difftest found
+(`REGRESSIONS`) and a negative control; the text-level versions are
+`tools/recomp/test_lifter_difftest_fixes.py`.
+
 ---
 
 ## After Recompilation

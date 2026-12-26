@@ -12,6 +12,7 @@ Maps the Xbox controller API to Windows XInput. The original Xbox used `XInputGe
 | `input_core.c` | The public API: connection cache, probe backoff, keyboard merge, shutdown |
 | `input_backend.h` | The seam between `input_core.c` and a host backend (tests swap it) |
 | `xinput_device.c` | Host backends: XInput (Windows, Proton) and SDL2 GameController |
+| `joy_map.h`, `joy_map.c` | A flight stick or HOTAS as a controller: the SDL mapping such a device lacks, and `input.joystick`. Pure |
 | `keyboard.c` | The key table and the one key map, every host |
 | `keyboard_sdl.c` | The SDL window's key and focus events into that table (POSIX) |
 | `touch_pad.h`, `touch_pad.c` | The on-screen controls (Android): two layouts, fingers, auto-hide, port 0's touch state. Pure |
@@ -243,6 +244,73 @@ calls it follows `RECOMP_USB_PADS`: more than one keeps a port per controller.
 are plugged in at start from `RECOMP_USB_PADS`. A title with local multiplayer sets
 `RECOMP_USB_PADS=2` and calls `xbox_InputSetPlayers(1)` at start. Ports then go by
 first press, so a second pad that presses first after the split becomes player 1.
+
+## Flight sticks and HOTAS
+
+SDL calls a device a game controller only when it has a mapping for it, and
+most flight sticks, throttles and pedals have none. `joy_map.c` writes the
+missing mapping and `xinput_device.c` gives it to SDL when such a device is
+found, at start or plugged in later; from there it is a controller like any
+other (merged into player 1 or a port at its first button, `input.background`,
+the overlay, deadzones). Devices SDL maps itself, wheels (those the
+`RECOMP_WHEEL_*` bindings name and any SDL knows as a wheel) and the keyboard
+are not touched. The SDL hosts only.
+
+| On the stick | Xbox control |
+|---|---|
+| Stick | Left stick (forward is up) |
+| Twist | Right stick, left and right |
+| Throttle | Right trigger: forward is full, back is nothing |
+| Hat | D-pad |
+| Button 0 (the trigger), 1 | Right trigger, left trigger |
+| Buttons 2, 3, 4, 5 | A, B, X, Y |
+| Buttons 6, 7 | Black, White |
+| Buttons 8, 9 | Start, Back |
+| Buttons 10, 11 | Left, right stick click |
+
+A device nobody has touched is not there: gamepads, the keyboard, prompts and
+ports are what they are without it. What is down or off centre in the first
+moments (a quarter of a second, or until the game first looks) is how it was
+left. A stick's axis counts from there, with
+nothing within 3000 of 32768 of it and all of its travel after that; a
+throttle left forward holds nothing until it is moved; a switch left on,
+nothing until it has been off. Its first real press or move brings it in, and
+noise never changes the prompts. (A stick held hard over while it is plugged
+in gives nothing at that end until it is plugged in again.)
+
+SDL numbers axes without saying what they are, so the twist and the throttle
+go by how many there are: 3 axes, the third is the throttle; 4 or 5, twist
+then throttle; 6 or more, the third is the throttle and the sixth the twist.
+That order is a guess from the usual devices. A device SDL knows as a throttle
+unit is only the throttle (and its hat); one named pedals or rudder is only
+the right stick's left and right. A device with no buttons (a motion sensor),
+or with under two axes, is not used, nor is a wheel SDL has no type for: one
+by its name or maker, or by a pedal at rest where a stick has X or Y (the log
+says so).
+
+`input.joystick` in settings.toml (`RECOMP_INPUT_JOYSTICK`; after a restart)
+changes it, as `control=input,input;...`:
+
+- controls: `lx ly rx ry lt rt a b x y black white start back l3 r3 up down
+  left right`, and `dpad` for a whole hat;
+- inputs: `b0` a button, `a2` an axis (`a2~` turned round, `+a2` or `-a2` half
+  of it), `h0.1` a hat's direction (1 up, 2 right, 4 down, 8 left), `h0` with
+  `dpad`;
+- `044F:B10A:rt=a3` is for the device with that vendor and product id only;
+- `rt=` leaves a control with nothing; `off` (or `044F:B10A:off`) leaves the
+  devices alone.
+
+A control not named keeps its default; an input that is given away leaves the
+control it was on. Example, a stick whose twist and throttle are the other way
+round: `rx=a3;rt=b0,a2~`. The log names each device with its axis, button and
+hat counts and the mapping it got, and `RECOMP_TRACE=input_diag` prints the
+number of what is pressed or moved.
+
+With more than one player a stick and a separate throttle are two devices, and
+each takes a port of its own (a throttle with nothing bound but its lever when
+that is moved); pedals, having no buttons, take none. Without a window
+gamepads come before sticks: one plugged in later takes the stick's port, and
+the stick moves up.
 
 ## The first controller's player
 

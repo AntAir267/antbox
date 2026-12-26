@@ -81,7 +81,7 @@ extern "C" {
     X(PB_EXEC,           CONFIG, "RECOMP_PB_EXEC",           NULL, "pushbuffer executor (draws frames); default on, 0: off, open: starts open, toggle=<s>,...: opens and closes at those seconds, file=<path>: whenever that file appears, aa_cycle=<s>: steps the AA setting every s seconds (scripted runs)") \
     X(PB_BACKEND,        CONFIG, "RECOMP_PB_BACKEND",        NULL, "executor backend: cpu (default), metal, vulkan, native, d3d11, null") \
     X(FIX,               CONFIG, "RECOMP_FIX",               NULL, "per-game fixes (recomp_fixes.h), applied after the game's own choice: name,-name,none; help lists them") \
-    X(GPU_CPU_READS,     CONFIG, "RECOMP_GPU_CPU_READS",     NULL, "WxH[,WxH...]: pitch render targets of these sizes the title reads back with the CPU (exposure, focus probes); the Vulkan backend writes them to guest memory at every flip") \
+    X(GPU_CPU_READS,     CONFIG, "RECOMP_GPU_CPU_READS",     NULL, "WxH[,WxH...]: pitch render targets of these sizes the title reads back with the CPU (exposure, focus probes); the Vulkan backend writes them to guest memory at every flip. release in the list: a target up to 256x256 is written back before each semaphore release too, for a title that reads it once its fence is done (TOCA Race Driver 2 and 3; a GPU wait each)") \
     X(EXEC_UCLAMP,       CONFIG, "RECOMP_EXEC_UCLAMP",       NULL, "Linux: the executor thread's minimum utilisation clamp, 0..1024 (CPU clock boost without spinning)") \
     X(PRESENT_CROP,      CONFIG, "RECOMP_PRESENT_CROP",      NULL, "present.crop (enhancements), off (stock) or clip: the window shows only the part of the frame the title's draws are clipped to, for a title that keeps its HD picture inside the TV-safe area") \
     X(PRESENT_OVERSCAN,  CONFIG, "RECOMP_PRESENT_OVERSCAN",  NULL, "crop: show the 640x448 area a TV showed (y 16..464), cropping the sides alike so the aspect holds; fill: that area at the full 640 width, stretched to the picture's height (about 7% taller, no side crop) (Vulkan, Metal, D3D11 windows)") \
@@ -97,6 +97,7 @@ extern "C" {
     X(SAVE_BACKUPS,      CONFIG, "RECOMP_SAVE_BACKUPS",      NULL, "save backups kept in <save dir>/backup, one per start that found the saves changed (recomp_save_backup; default 5, 0 none)") \
     X(HANG_WATCHDOG,     CONFIG, "RECOMP_HANG_WATCHDOG",     NULL, "seconds without a flip before a hang report in <save dir>/crash (default 15, 0 off; 60 before the first flip)") \
     X(MMIO_DIRECT,       CONFIG, "RECOMP_MMIO_DIRECT",       NULL, "constant-address device registers by call, not fault; default on, 0: every access traps") \
+    X(SEH,               CONFIG, "RECOMP_SEH",               NULL, "guest SEH dispatch (xbox_seh.c): default C++ throws only; 1: every RtlRaiseException/RtlRaiseStatus code runs the title's __except/__finally; 2: also host faults in lifted code (Linux x86-64)") \
     X(AC97_READY,        CONFIG, "RECOMP_AC97_READY",        NULL, "emulated APU and audio; default on (x86-64 Windows/Proton, macOS/Linux arm64), 0: off") \
     X(VBLANK,            CONFIG, "RECOMP_VBLANK",            NULL, "deliver the vblank interrupt") \
     X(VBLANK_SYNC,       CONFIG, "RECOMP_VBLANK_SYNC",       NULL, "=display: the emulated vblank follows the display's refresh (reported by the present path) when within 5% of 60 Hz; default: its own 60.000 Hz timer") \
@@ -120,9 +121,12 @@ extern "C" {
     X(KEYBOARD_KEYS,     CONFIG, "RECOMP_KEYBOARD_KEYS",     NULL, "key bindings that differ from the defaults: action=KEY,KEY;...") \
     X(INPUT_RUMBLE,      CONFIG, "RECOMP_INPUT_RUMBLE",      NULL, "forward the title's rumble (USB output report) to the host pad; default 1, 0: off") \
     X(INPUT_CONTROL_SCHEME, CONFIG, "RECOMP_INPUT_CONTROL_SCHEME", NULL, "the driving controls, for a title that offers a second layout: xbox (default, the title's own), ps2 (the PlayStation 2 version's layout while driving; menus are not changed)") \
+    X(VK_DEVICE,         CONFIG, "RECOMP_VK_DEVICE",         NULL, "Vulkan renderer: a part of the name of the graphics card to use (graphics.device; any case, e.g. RTX or 780M), on a PC with more than one; unset or matching none: a discrete card first, then an integrated one") \
+    X(INPUT_BACKGROUND,  CONFIG, "RECOMP_INPUT_BACKGROUND",  NULL, "the pads while the window is not in front: play (default: the title reads them as always) or neutral (it reads nothing pressed, as with the keys, until the window is back and the buttons are let go)") \
     X(INPUT_FIRST_PAD,   CONFIG, "RECOMP_INPUT_FIRST_PAD",   NULL, "the first controller's player: player1 (default; the keyboard adds to it) or player2 (the keyboard is player 1 alone, controllers from player 2: keyboard split screen)") \
     X(INPUT_FACE_LAYOUT, CONFIG, "RECOMP_INPUT_FACE_LAYOUT", NULL, "the host pad's face buttons: xbox (default), nintendo (A and B, X and Y change places: a pad printed the Nintendo way)") \
     X(INPUT_GLYPHS,      CONFIG, "RECOMP_INPUT_GLYPHS",      NULL, "the button prompts the title draws: auto (default: those of the pad last used; a diamond-of-dots positional set for a pad nothing is known about, the title's own with no pad), xbox (the title's own, nothing replaced), xbox_modern (LB RB LT RT), playstation, playstation5 (DualSense: uncoloured symbols), nintendo, steam (the Steam Deck and Valve's controllers), positional (any pad: a diamond of four dots, the one to press filled), keyboard (key caps; auto picks it while the keyboard was the last device used)") \
+    X(INPUT_JOYSTICK,    CONFIG, "RECOMP_INPUT_JOYSTICK",    NULL, "flight sticks and HOTAS SDL has no controller mapping for: bindings that differ from the defaults, control=input,input;... (src/input/joy_map.h; e.g. rt=b0,a2~;a=b1), VID:PID: before an entry for one device; off: such devices are not used") \
     X(INPUT_WHEEL_STEER, CONFIG, "RECOMP_WHEEL_STEER",       NULL, "racing wheel, steering axis: VID:PID:AXIS of a joystick (hex ids, SDL axis index; e.g. 044F:B696:0). Setting any of the three RECOMP_WHEEL_ axes turns the wheel on (the SDL host)") \
     X(INPUT_WHEEL_THROTTLE, CONFIG, "RECOMP_WHEEL_THROTTLE", NULL, "racing wheel, throttle pedal axis, VID:PID:AXIS (a trailing ! for a pedal that reads high at rest); may be another device than the steering") \
     X(INPUT_WHEEL_BRAKE, CONFIG, "RECOMP_WHEEL_BRAKE",       NULL, "racing wheel, brake pedal axis, VID:PID:AXIS (a trailing ! for a pedal that reads high at rest)") \
@@ -186,7 +190,7 @@ extern "C" {
     X(OVERLAY_PERF_STEPS, CONFIG, "RECOMP_OVERLAY_PERF_STEPS", NULL, "1: the frame-time graph also marks frames in which the title ran more than one simulation step (default off)") \
     X(OVERLAY_TEST,      CONFIG, "RECOMP_OVERLAY_TEST",      NULL, "=file: a test drives the overlay through it, one line each as appended: key <up|down|left|right|enter|esc|f1|pgup|pgdn|del>, pad <a|b|y|up|down|left|right|lb|rb|back+start> (SDL events pushed into the window's loop), shot <path> (the window as presented, BMP), burst <n> <prefix> (the next n new frames as <prefix><flip>.bmp), state <path> (the open page's rows as text)") \
     X(SETTINGS_FILE,     CONFIG, "RECOMP_SETTINGS",          NULL, "the overlay's settings file: a path, or none (default: <save dir>/settings.toml)") \
-    X(GFX_ANISO,         CONFIG, "RECOMP_GFX_ANISO",         NULL, "anisotropic filtering of mipmapped, linearly minified textures: off (default), 2, 4, 8, 16 (Metal, Vulkan; clamped to the device's limit)") \
+    X(GFX_ANISO,         CONFIG, "RECOMP_GFX_ANISO",         NULL, "anisotropic filtering of mipmapped, linearly minified textures: off (default: the game's own setting), 2, 4, 8, 16 (in its place), none (not the game's either) (Metal, Vulkan, cpu; clamped to the device's limit)") \
     X(GFX_AA,            CONFIG, "RECOMP_GFX_AA",            NULL, "post-process anti-aliasing of the frame at the game's resolution, before the scale to the window: off (default), fxaa, smaa (Metal, Vulkan windows)") \
     X(GFX_HDR,           CONFIG, "RECOMP_GFX_HDR",           NULL, "1: HDR output (BO-110; macOS EDR on Metal, HDR10 on Vulkan where the surface offers it: gamescope with HDR on): the scene keeps light past paper white, the HUD and menus at their own white (default 0, off: the SDR path)") \
     X(GFX_HDR_PEAK,      CONFIG, "RECOMP_GFX_HDR_PEAK",      NULL, "HDR: the display's peak brightness in nits; 0 (default) what the display reports (macOS: its EDR headroom, 100 nits = the system's SDR white)") \
@@ -222,6 +226,7 @@ extern "C" {
     X(AUDIO_MENU_SOUNDS, CONFIG, "RECOMP_AUDIO_MENU_SOUNDS", NULL, "audio.menu_sounds: 1 (default) the overlay plays the title's own menu sounds, for a title whose port names them (xbox_OverlaySetMenuSounds); 0 silent") \
     X(AUDIO_MIXER_FILE,  CONFIG, "RECOMP_AUDIO_MIXER_FILE",  NULL, "the mixer's preset file (default: mixer.toml beside settings.toml)") \
     X(AUDIO_FX_LEVEL,    CONFIG, "RECOMP_AUDIO_FX_LEVEL",    NULL, "5.1: level of the title's effect-send bins, 0..1 (default 0.25)") \
+    X(AUDIO_DRY_SENDS,   CONFIG, "RECOMP_AUDIO_DRY_SENDS",   NULL, "the effect sends (bins 10-31) without a GP model: 1 or legacy_dry plays them dry on the front pair (the default), 0 or discard leaves them out (as on a console whose effect never ran); overrides the game's own policy (mcpx_apu_set_send_policy); unset: the game's, else legacy_dry") \
     X(AUDIO_LFE_LOWPASS, CONFIG, "RECOMP_AUDIO_LFE_LOWPASS", NULL, "low-pass on the LFE (subwoofer) feed of a title whose effects image is modelled: 120 (default: what the console's Dolby Digital encoder did), 100, 80, or off (the full-range feed)") \
     X(APU_HRTF,          CONFIG, "RECOMP_APU_HRTF",          NULL, "the voice processor's HRTF, the ear filters of 3D voices with an HRTF entry: 1 on (default, as the console does), 0 off (the ears hear the voice unfiltered)") \
     X(CONSOLE_HDKEY,     CONFIG, "RECOMP_CONSOLE_HDKEY",     NULL, "console.hdd_key: the HDD key of an original Xbox, 32 hex digits, so its saves load as they are (kernel_console_keys.h); default empty, the port's own zero keys") \
@@ -279,6 +284,7 @@ extern "C" {
     X(APU_TRACE,         TRACE, "apu",             "RECOMP_APU_TRACE",         "APU register and frame trace; [APU-IRQ] line every 5 s") \
     X(APU_TRAP_LOSE,     DEBUG, "apu_trap_lose",   NULL,                       "the Nth front end trap loses its interrupt, to test the recovery") \
     X(AUDIO_HOST,        TRACE, "audio_host",      NULL,                       "host audio playback vs wall clock; [AUDIO-HOST] starve lines (on with apu)") \
+    X(APU_ORDER,         TRACE, "apu_order",       NULL,                       "the idle-voice trap window: a voice-list link the title wrote while the front end was trapped into a voice no list reaches (its VOICE_ON still queued): [APU-ORDER]") \
     X(AUDIO_CHANNELS,    TRACE, "audio_channels",  NULL,                       "level of every APU mixbin and output channel, once a second: [AUDIO-CH]") \
     X(APU_BINSTAT,       TRACE, "apu_binstat",     NULL,                       "=file.csv (=1: apu_binstat.csv): every mixbin's peak and RMS (dBFS) and the clipped samples, one row per apu_binstat_frames APU frames; whole-run [APU-BINSTAT] lines at exit (apu_binstat.h)") \
     X(APU_BINSTAT_FRAMES, TRACE, "apu_binstat_frames", NULL,                   "=n: APU frames (32 samples each) per apu_binstat row (default 25, about one 60 Hz video frame)") \
@@ -308,7 +314,15 @@ extern "C" {
     /* ── debug: RECOMP_DEBUG=key[=value],... ─────────────────────────── */ \
     X(PB_VSH,            DEBUG, "pb_vsh",          "RECOMP_PB_VSH",            "=0: no vertex-program interpreter") \
     X(HEAP_SPLIT,        DEBUG, "heap_split",      "RECOMP_HEAP_SPLIT",        "=1: split a reused heap block with 64 KB or more to spare (off: Wreckless DSOUND)") \
+    X(CONTIG_PIN_SHARED, DEBUG, "contig_pin_shared", NULL,                     "=1: MmAllocateContiguousMemoryEx at a fixed address hands out (and zeroes) pages a live block owns, as before, instead of returning NULL as the console does") \
+    X(TIB_FREE,          DEBUG, "tib_free",        NULL,                       "=0: an ended guest thread's TIB and TLS block stay allocated, as before (later heap addresses are the old ones)") \
     X(PHYS_RAM_ALIAS,    DEBUG, "phys_ram_alias",  "RECOMP_PHYS_RAM_ALIAS",    "=0: MmGetPhysicalAddress gives heap pages their own numbers, as the window's") \
+    X(MEM_ALIAS,         DEBUG, "mem_alias",       NULL,                       "=1: the contiguous window and tiled aperture show RAM's own pages where the runtime does not use them, as on the console (xbox_memory_layout.c)") \
+    X(ZETA_WINDOW,       DEBUG, "zeta_window",     NULL,                       "on by default; =0: a zeta whose offset resolves into the contiguous window is read and written in RAM at its low 27 bits, as before 2026-12-11, not in the window where its colour targets are (nv2a_zeta_base)") \
+    X(ZSEED_GPU,         DEBUG, "zseed_gpu",       NULL,                       "=0: a colour target drawn over a zeta's bytes seeds the depth through a write-back and the CPU, not on the card (Vulkan; A/B); =check: test the conversion on all 2^24 depths first") \
+    X(RT_SEED16,         DEBUG, "rt_seed16",       NULL,                       "on by default; =0: a new 16-bit colour target starts black, as before 2026-12-23, not as what guest memory holds (Vulkan)") \
+    X(ZETA_RELAYOUT,     DEBUG, "zeta_relayout",   NULL,                       "on by default; =0: a depth buffer reused at its address and size with another Z format, float mode or pitch keeps the layout it was made with, as before 2026-12-23 (Vulkan, native)") \
+    X(APU_ORPHANS,       DEBUG, "apu_orphans",     "RECOMP_APU_ORPHANS",       "=1: a stop-gap, not hardware: voices cut off from their list for two frames go back after its end, whole and in link order, and an active self-linked voice is cut out instead of ending the walk (sp00nznet PR #402's idea; off by default, D5)") \
     X(APU_SSL_ADVANCE,   DEBUG, "apu_ssl_advance", "RECOMP_APU_SSL_ADVANCE",   "=1: a stream voice passes through an empty segment list (DirectSound 5849's expectation; off by default)") \
     X(PB_RC,             DEBUG, "pb_rc",           "RECOMP_PB_RC",             "=0: no register combiners (MODULATE)") \
     X(PB_FAST,           DEBUG, "pb_fast",         "RECOMP_PB_FAST",           "=0: CPU raster without fast paths") \
@@ -334,7 +348,7 @@ extern "C" {
     X(PB_FF_PROG,        DEBUG, "pb_ff_prog",      NULL,                       "=0: fixed-function batches from vertex arrays drawn as screen space, as before (no composite transform; A/B)") \
     X(PB_FF_SKIN,        DEBUG, "pb_ff_skin",      NULL,                       "=0: fixed-function batches under SET_SKIN_MODE drawn unskinned, as before (MODELVIEW0 only, the composite on v0; A/B)") \
     X(PB_FF_LIGHT,       DEBUG, "pb_ff_light",     NULL,                       "=0: fixed-function batches under SET_LIGHTING_ENABLE drawn unlit, as before (the vertex colours passed through; A/B)") \
-    X(PB_GPU_REWRITE,    DEBUG, "pb_gpu_rewrite",  NULL,                       "=0: CYLWRAP and flat-shaded quad batches go to the GPU renderers as they are, as before (no per-triangle coordinate shift; flat quads split on the provoking diagonal; A/B)") \
+    X(PB_GPU_REWRITE,    DEBUG, "pb_gpu_rewrite",  NULL,                       "=0: CYLWRAP and flat-shaded quad batches go to the GPU renderers as they are, as before (no per-triangle coordinate shift; flat quads split on the provoking diagonal; A/B). =cpu: a W-buffered draw's polygon offset slope is worked out by the executor, not in a geometry shader. =double: the geometry shader takes every triangle in doubles, not only the unusual ones") \
     X(PB_IMM,            DEBUG, "pb_imm",          NULL,                       "=0: immediate-mode vertex methods (SET_VERTEX3F/4F, SET_VERTEX_DATA*) go a word at a time through the executor's whole method dispatch, as before BO-282.12 (A/B)") \
     X(PB_CONST,          DEBUG, "pb_const",        NULL,                       "=0: SET_TRANSFORM_CONSTANT runs (0x0B80..0x0BFC) go a word at a time through the executor's whole method dispatch, as before (A/B)") \
     X(PB_RECORD,         DEBUG, "pb_record",       NULL,                       "=path: the pushbuffer walks (start, end and the words each read) from pb_record_at on, pb_record_n of them, for tests/nv2a_pb_walk (BO-282)") \
@@ -363,6 +377,7 @@ extern "C" {
     X(CPU_SETTLE_MS,     DEBUG, "cpu_settle_ms",   "RECOMP_CPU_SETTLE_MS",     "=ms: with cpu=one, how long a signaller waits for the threads it woke to come back from their host waits (default 2)") \
     X(CPU_DUMP,          DEBUG, "cpu_dump",        "RECOMP_CPU_DUMP",          "=1: with cpu=one, every guest thread as the scheduler has it, each [CPU] report and every 5 s") \
     X(GUEST_PRIORITY,    DEBUG, "guest_priority",  NULL,                       "=0: KeSetBasePriorityThread leaves host thread priorities alone (A/B; default 1: the title's priorities reach its host threads)") \
+    X(THREAD_PRIO,       DEBUG, "thread_prio",     "RECOMP_THREAD_PRIO",       "=1: Linux, a guest thread at priority -2 or below runs SCHED_IDLE on the host, so it gets the guest core only while the others block (as on the console; one-way without CAP_SYS_NICE); =2: also -1 at nice 10 (default 0: priorities only recorded; kernel_thread.c)") \
     X(HOST_PRIORITY,     DEBUG, "host_priority",   NULL,                       "Windows: the process's priority class while the title's threads are pinned to one core: above (default), high, normal, or keep (as started); never lowered") \
     X(CS_MODE,           DEBUG, "cs_mode",         "RECOMP_CS_MODE",           "=single: one lock for every guest lock") \
     X(ASYNC_IO,          DEBUG, "async_io",        "RECOMP_ASYNC_IO",          "asynchronous file I/O") \
@@ -382,6 +397,8 @@ extern "C" {
     X(METAL_NO_RTT,      DEBUG, "metal_no_rtt",    "RECOMP_METAL_NO_RTT",      "Metal decodes render targets from memory (implies metal_writeback=always)") \
     X(WINDOW_DISPLAY,    DEBUG, "window_display",  NULL,                       "=n: open the window centred on display n (0 = main)") \
     X(DETSEED,           DEBUG, "detseed",         NULL,                       "=1: test: the guest's clocks start from fixed values at process start (TSC, performance counter, system time, KeTickCount, interrupt time), so two runs boot on the same numbers (kernel_hal.c)") \
+    X(DATE_SLEEP,        DEBUG, "date_sleep",      NULL,                       "=0: the title's system time does not move on over the machine's sleep, as before (Linux; kernel_hal.c)") \
+    X(PERF_HOST,         DEBUG, "perf_host",       NULL,                       "=1: KeQueryPerformanceCounter and its frequency are the host's own, as before, not 3,375,000 Hz from the first read") \
     X(LOCKSTEP,          DEBUG, "lockstep",        NULL,                       "=1|2: test: the determinism gate's clock: one vblank per flip released, the guest's clocks a fixed step per vblank (1: held between ticks; 2: up to the next edge), implies detseed; with a trace of the declared state per tick (host_time.h, lockstep.h, docs/pipeline/lockstep.md)") \
     X(LOCKSTEP_TRACE,    DEBUG, "lockstep_trace",  NULL,                       "=path: with lockstep, the per-tick state hashes go here (default lockstep.trace); tools/lockstep/compare.py compares two") \
     X(LOCKSTEP_RANGES,   DEBUG, "lockstep_ranges", NULL,                       "=lo-hi,va+len,...: with lockstep, the guest ranges hashed, over the title's own (xbox_LockstepDeclare) and the XBE's .data/.bss") \
@@ -407,10 +424,12 @@ extern "C" {
     X(VK_POINT,          DEBUG, "vk_point",        NULL,                       "Vulkan point sampling") \
     X(ZCLAMP,            DEBUG, "zclamp",          NULL,                       "=0: Vulkan and Metal clip depth at the near and far planes as before BO-332, instead of clamping it and culling outside the title's SET_CLIP_MIN/MAX (xemu)") \
     X(VSH_EXACT,         DEBUG, "vsh_exact",       NULL,                       "Vulkan and NVR vertex programs: every MAC op one component at a time by the hardware's rules (nv2a_vsh_alu.h), with the two the fast forms leave out: a finite overflow saturates to FLT_MAX, arithmetic NaNs are 0x7FFFFFFF; and denormals flushed by hand. 4-6x the instructions per vertex, for A/B") \
+    X(VSH_TRUNC,         DEBUG, "vsh_trunc",       NULL,                       "Vulkan and NVR vertex programs: MUL, ADD, MAD, DST and the dot products truncated as the hardware's MAC does (its multiplier and 29-bit adder window, nv2a_vsh_alu.h), bit for bit the CPU interpreter's, instead of rounded by the GPU. ~4x the vertex shader's instructions; for a title that needs it (Rugby 2005's z, xemu #2388) or A/B") \
     X(VSH_FC,            DEBUG, "vsh_fc",          NULL,                       "=0: Vulkan and NVR vertex programs without SPIR-V float controls (DenormFlushToZero, SignedZeroInfNanPreserve), the driver's defaults instead") \
     X(VK_NO_RTT,         DEBUG, "vk_no_rtt",       NULL,                       "Vulkan decodes render targets from memory (implies vk_writeback=always)") \
     X(VK_WRITEBACK,      DEBUG, "vk_writeback",    NULL,                       "=lazy|always: Vulkan writes guest memory when a dump reads it (default) or at every flip") \
     X(VK_DEVICE_LOST,    DEBUG, "vk_device_lost",  NULL,                       "=<flip>: Vulkan backend treats its first submit after that flip as VK_ERROR_DEVICE_LOST (a test of what the player is told when the driver gives up)") \
+    X(VK_SPIN_US,        DEBUG, "vk_spin_us",      NULL,                       "=<us>: Vulkan backend, a GPU wait (fence or timeline) polls without blocking for up to that long first, to skip the driver's sleep and wake-up on short submissions (default 0: off; at most 10000)") \
     X(VK_WAIT_LIMIT,     DEBUG, "vk_wait_limit",   NULL,                       "=<ms>: a Vulkan GPU wait (fence or timeline) that keeps timing out gives up after this long, and the run ends as for a lost device (default 10000)") \
     X(VK_WAIT_FAULT,     DEBUG, "vk_wait_fault",   NULL,                       "=<site>:<kind>[:<n>]: test hook, the Vulkan GPU wait after n (default 300) at site serial|frame|upload|present|shot|slot fails as kind: retry (two timeouts, then done), timeout (for good), lost (VK_ERROR_DEVICE_LOST)") \
     X(VK_POLL,           DEBUG, "vk_poll",         NULL,                       "=0|1: Vulkan backend asks the timeline semaphore how far the GPU is (1: default off Android) or never asks and learns it from a fence per frame, waited for when the frame's slot is reused (0: default on Android, where Turnip on KGSL answers the question by waiting for the GPU)") \
@@ -523,7 +542,7 @@ extern "C" {
     X(FRAMETIME_HOST_MS, TRACE, "frametime_host_ms", NULL,                     "=ms: the m_host a frame needs for frametime_host to write its stacks (4)") \
     X(LATENCY_TRACE,     TRACE, "latency",         NULL,                       "=file: input-to-photon CSV: pad report changes, guest ISR, swap, vblank release, executor done, GPU done + frame signature, drawable acquire/present/on-glass (tools/perf/latency.py)") \
     X(PB_SPLIT,          TRACE, "pb_split",        NULL,                       "=<file>: one CSV line per flip, where the executor's busy time goes (BO-282.12): method headers and words by class with a sampled quarter of them timed, vk_on_draw's parts timed on a sampled quarter of the draws, texture rehashes, uploads (count, bytes), render-target ownership hashes and cube copies; =<file>:<n> times 1 in n instead of 1 in 4") \
-    X(API_FAST,          DEBUG, "api_fast",        NULL,                       "=<list>: the API fast path (nv2a_pb_api.h): XDK functions run natively, their methods handed to the executor as pre-decoded records in order with the stream; vsconst (SetVertexShaderConstant), all, none; replaces the game's choice; needs code generated with tools/recomp --api-fast; default off") \
+    X(API_FAST,          DEBUG, "api_fast",        NULL,                       "=<list>: the API fast path (nv2a_pb_api.h): XDK functions run natively, their methods handed to the executor as pre-decoded records in order with the stream; vsconst (SetVertexShaderConstant), vshader (LoadVertexShader), pshader (SetPixelShader), texture (SetTexture), all, none; replaces the game's choice; needs code generated with tools/recomp --api-fast; default off") \
     X(API_FAST_CHECK,    DEBUG, "api_fast_check",  NULL,                       "=1 with api_fast: the taken-over functions also write their methods after the marker, and the walker compares each record with them ([API] line at exit); frames as without the fast path") \
     X(PB_WRITERS,        TRACE, "pb_writers",      NULL,                       "=<prefix>: which recompiled function wrote each pushbuffer method header the executor runs (the API fast-path pilot, nv2a_pb_writers.h): the ring's pages are trapped, one fault and one single-step per store, counts by method class per writer in <prefix>.<program>.<start ms>.csv every 60 flips and at exit; Linux x86-64; slow, a measurement only") \
     X(PB_WRITERS_FROM,   TRACE, "pb_writers_from", NULL,                       "=n: pb_writers counts from flip n (tracking starts at the first walk)") \
@@ -540,6 +559,7 @@ extern "C" {
     X(PACING_TRACE,      TRACE, "pacing",          NULL,                       "[PACING] flip intervals, vblank gaps, CPU and spin-wait sites every 600 flips; =all also every flip") \
     X(TIMER_SPIN,        DEBUG, "timer_spin_us",   NULL,                       "=us: the timer thread spins this long before each vblank edge instead of sleeping to it (default 600 on Linux, 0 elsewhere; 0: sleep, as before)") \
     X(VBLANK_CLOCK,      DEBUG, "vblank_clock",    NULL,                       "=ms: the old millisecond vblank schedule and timer loop (A/B)") \
+    X(PTIMER_TRACE,      TRACE, "ptimer",          NULL,                       "[PTIMER] one line per step of each NV2A timer alarm (D3D's timer callback): armed, raised, serviced, chain ended, with how late each was") \
     X(PTIMER_ALARM,      DEBUG, "ptimer_alarm",    NULL,                       "=0: no NV2A PTIMER (TIME not counting, no alarm interrupt, so no D3D timer callback), as before (A/B)") \
     X(MISSING,           TRACE, "missing",         NULL,                       "missing game files, one line each and an exit summary; default on, =0 off, =all also absent directories, other trees, probes, every FAILED repeat and NtOpenFile/IoCreateFile successes") \
     X(MISSING_LIST,      DEBUG, "missing_list",    NULL,                       "=path: the unique missing files with their attempt counts, written once by the first summary") \
@@ -575,7 +595,9 @@ void recomp_env_init(void);
  * RECOMP_STDIO_LOG redirect); otherwise they are printed at exit. */
 void recomp_env_flush_notes(void);
 
-/* Tests that setenv() a variable after the first lookup re-read with this. */
+/* Read the environment again: a host or a test that called setenv() after the
+ * first lookup. What recomp_env_set gave stays where the environment doesn't
+ * name the key. */
 void recomp_env_reload(void);
 
 /* Override a value from code (NULL clears it). Takes a copy. */

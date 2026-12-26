@@ -90,7 +90,7 @@ BRIDGE_MEM16(XBOX_KERNEL_DATA_BASE + KDATA_KRNL_VERSION + 2) = 0;     // Minor
 BRIDGE_MEM16(XBOX_KERNEL_DATA_BASE + KDATA_KRNL_VERSION + 4) = 5849;  // Build (XDK version)
 
 // KeTickCount - updated every ~1ms by a background thread
-BRIDGE_MEM32(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT) = GetTickCount();
+BRIDGE_MEM32(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT) = xbox_GuestTickCount();   // from a small fixed start, not the PC's uptime
 ```
 
 ## Per-Ordinal Bridge Functions
@@ -247,8 +247,8 @@ Frame" in `docs/pipeline/06-debugging.md` and `RECOMP_AC97_READY`.
 | HalReadSMCTrayState | Returns "disc present" |
 | HalReadWritePCISpace | Returns 0 (no PCI) |
 | KeBugCheck / KeBugCheckEx | Logs and continues (does not crash) |
-| KeQueryPerformanceCounter | QueryPerformanceCounter |
-| KeQueryPerformanceFrequency | QueryPerformanceFrequency |
+| KeQueryPerformanceCounter | The guest clock since the first read, at the console's rate |
+| KeQueryPerformanceFrequency | 3,375,000 |
 | RtlEnterCriticalSection | No-op (single-threaded) |
 
 ## Implementation Breakdown

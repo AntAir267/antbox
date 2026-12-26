@@ -369,32 +369,24 @@ static uint32_t hw_expected(const HwRecord *e)
     return marker_bits(e->hw_addr);
 }
 
-/* Outputs the hardware computes with its own reduced-precision
- * approximations of 2^x, log2 x and 1/sqrt(x), which the interpreter does
- * with libm. There are too few measurements to model them (one RSQ of a
- * non-power-of-two, 1/sqrt(14), one ulp under the rounded result; ~16 EXPP
- * points that suggest a 64-segment table), so these match if finite, normal,
- * of hardware's sign and within the relative error given, the largest
- * measured being well inside it. Exact zeros, infinities, NaNs and denormals
- * in these outputs must still match bit for bit. */
+/* Outputs within a tolerance of the hardware. EXPP.z and LOGP.z follow the
+ * ILU's tables bit for bit (nv2a_vsh_alu.h); LIT.z goes through the same
+ * tables, but N.H sqrt(2), power -127.9961 is one table step (8.5e-5
+ * relative) off. RSQ is libm's,
+ * one ulp under at 1/sqrt(14). These match if finite, normal, of hardware's
+ * sign and within the relative error given; exact zeros, infinities, NaNs
+ * and denormals must still match bit for bit. */
 static const struct { const char *op; int component; double max_rel; } k_approx[] = {
-    { "EXPP", 2, 1.0 / 4096 },              /* 2^x: 1.1e-4 */
-    { "LOGP", 2, 1.0 / 1024 },              /* log2 x: 1.9e-4 at 1.5 */
-    { "LIT", 2, 1.0 / 256 },                /* N.H^p: 2.4e-3 at sqrt(2)^128 */
+    { "LIT", 2, 1.0 / 8192 },               /* N.H^p: 8.5e-5 at sqrt(2)^-128 */
     { "rsq(d2)", 0, 1.0 / (1 << 20) },      /* 1/sqrt(14): 1 ulp, 1.3e-7 */
     { "d2 * rsq(d2)", 0, 1.0 / (1 << 20) }, /* 14 times that */
 };
 
 /* Records the interpreter does not match even approximately, and why. Each
- * must still fail (a stale entry is reported). */
+ * must still fail (a stale entry is reported). None since the ILU tables:
+ * the LIT overflow edge (N.H 2, power 128 or +inf: 0x7F7FF88A, not +inf)
+ * is the tables' log2(2) * 128 falling just short of 128. */
 static const struct { const char *op, *case_name; int component; } k_known[] = {
-    /* N.H^p overflowing exactly at 2^128: hardware's log2(2) * 128 falls
-     * just short and gives 0x7F7FF88A, where powf gives +inf; yet hardware
-     * gives +inf for 4^64 and 0.5^-128, so whether the edge overflows
-     * depends on the approximations' error, unmodelled here (as in
-     * abaire/nv2a_vsh_cpu's kUnverifiedApproximations). */
-    { "LIT", "N.L 1, N.H 2, power +inf", 2 },
-    { "LIT", "N.L 1, N.H 2, power 128", 2 },
     { NULL, NULL, 0 }
 };
 

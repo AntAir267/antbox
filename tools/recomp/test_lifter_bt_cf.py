@@ -23,8 +23,8 @@ not count the bt family as CF producers -- CF_TRACKED is only add/sub/adc/sbb/
 shl/shr/sar -- so for a function whose sole carry consumer followed a `bts`,
 the capture was never even emitted. Both halves are fixed; this pins both.
 
-Plain `bt` keeps the re-read deliberately: it is exact, and it avoids forcing
-_cf emission across a whole function for the common read-only case.
+Plain `bt` answers from _cf too (sweep 2026-12-13 L238): its re-read was
+exact only while nothing wrote the base or the offset before the consumer.
 """
 import unittest
 
@@ -80,11 +80,13 @@ class BitTestCarryTest(unittest.TestCase):
             with self.subTest(mnemonic=mnemonic):
                 self.assertIn("if (!_cf)", _reg_block(mnemonic, "jae"))
 
-    def test_plain_bt_still_reads_the_bit(self):
-        # bt does not modify, so the re-read is exact and is kept -- otherwise
-        # every function containing a bt would be forced to publish _cf.
+    def test_plain_bt_answers_from_the_snapshot_too(self):
+        # Sweep 2026-12-13 L238: a re-read sees whatever was written to the
+        # base or the offset in between (`bt eax, 3; mov eax, ebx; jc` tested
+        # ebx; test_sw_lifter.py runs it).
         generated = _reg_block("bt", "jb")
-        self.assertIn("(edx >> (eax & 31)) & 1", generated.splitlines()[-1])
+        self.assertIn("if (_cf)", generated)
+        self.assertNotIn(">>", generated.splitlines()[-1])
 
     def test_bit_string_form_also_answers_from_the_snapshot(self):
         # bts with a memory base and a register offset is the strpbrk shape.
@@ -112,9 +114,14 @@ class BitTestCarryTest(unittest.TestCase):
                         _insns(mnemonic, "jb")),
                     "a carry branch after %s must publish _cf" % mnemonic)
 
-    def test_plain_bt_does_not_force_cf_publication(self):
-        self.assertFalse(
+    def test_plain_bt_publishes_cf_for_a_carry_reader(self):
+        self.assertTrue(
             FunctionTranslator._function_needs_cf(_insns("bt", "jb")))
+
+    def test_a_bt_below_its_carry_reader_publishes_cf(self):
+        # A loop: the jc comes first in address order.
+        bit, branch = _insns("bt", "jb")
+        self.assertTrue(FunctionTranslator._function_needs_cf([branch, bit]))
 
 
 if __name__ == "__main__":

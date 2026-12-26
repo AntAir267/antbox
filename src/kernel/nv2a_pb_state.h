@@ -172,6 +172,13 @@ struct nv2a_pb_gpu {
      * 0xF005 REVERSE_SUBTRACT_SIGNED, 0xF006 ADD_SIGNED). 0, never written,
      * is ADD, the reset state. */
     uint32_t blend_equation;
+    /* SET_LOGIC_OP_ENABLE / SET_LOGIC_OP (0x17BC / 0x17C0; xemu nv2a_regs.h,
+     * stored as NV_PGRAPH_BLEND bits 16 and 12-15). logic_op is the GL code's
+     * low nibble (0x1500 CLEAR .. 0x150F SET), which is VkLogicOp's order.
+     * When enabled it replaces blending and still lets depth and stencil be
+     * written: the Logic_op hardware goldens (BlendPrecedence,
+     * NoopDepthStencil). xemu stores both and draws neither. */
+    uint32_t logic_op_enable, logic_op;
     /* SET_COLOR_MASK, inverted: the ARGB bits a draw leaves alone. 0 (the
      * reset state) writes every channel; 0xFFFFFFFF writes none, as for a
      * stencil- or depth-only pass. */
@@ -284,6 +291,14 @@ struct nv2a_pb_vsh {
     int      stencil_enable;
     uint32_t stencil_func, stencil_ref, stencil_rmask, stencil_wmask;
     uint32_t stencil_op[3];
+    /* SET_TEXGEN_VIEW_MODEL (0x09CC: 0 local viewer, 1 infinite viewer;
+     * Nv2aFfpConfig.infinite_viewer). Stored for later work, not drawn
+     * yet (ANTBOX.md "Sweep 2026-12-13 batch 2: renderer"):
+     * SET_COLOR_KEY_COLOR (0x0AE0 + 4i, stage i's key, ARGB) and
+     * SET_DITHER_ENABLE (0x0310). */
+    uint32_t color_key[4];
+    uint32_t texgen_view_model;
+    int      dither_enable;
     /* SET_CLIP_MIN / SET_CLIP_MAX (floats, window z) and SET_ZMIN_MAX_CONTROL
      * (bits 7:4 ZCLAMP_EN: 0 cull fragments outside [clip_min, clip_max],
      * 1 clamp), as xemu keeps them (BO-332); clip_set once either is set. */
@@ -304,6 +319,13 @@ struct nv2a_pb_vsh {
      * (nv2a_line_width). */
     uint32_t line_width, line_width_set;
     int      ff_prog;
+    /* A W-buffered draw with a polygon offset slope: 1, the batch's program
+     * leaves its triangle's offset (raw w) in oPts.y (nv2a_pb_exec.c
+     * tri_rewrite_draw); 2, the backend works it out itself (tri_slope),
+     * from wbuf_tri: the clip rectangle x0 y0 x1 y1 and the pixels a
+     * surface pixel is across and down (nv2a_aa_factor). */
+    int      wbuf_tri_offset;
+    float    wbuf_tri[6];
     /* SET_EYE_VECTOR (0x181C, three floats): the eye the texture shader's
      * DOT_RFLCT_SPEC_CONST reflects (nxdk_pgraph_tests
      * texture_cubemap_tests.cpp; d3d8_combiners_parse.h). */
@@ -513,6 +535,19 @@ struct nv2a_pb_backend {
      * the GPU draws it during the hold rather than after it (BO-74: the
      * frame is done by the vblank, as the console's would be). Ack thread. */
     void (*on_flip_ready)(void);
+    /* guest_write (optional): the executor writes guest bytes [lo, lo + n)
+     * itself (a 2D blit; lo physical, & 0x07FFFFFF). after 0, before the
+     * write: a backend holding a target or depth buffer over them writes
+     * it back now, so what the write leaves alone survives; after 1: it
+     * forgets its images of those bytes, and their next use takes the
+     * guest's (nxdk_pgraph_tests Image_blit DirtyOverlappedDestSurf,
+     * BlitRenderBlit; xemu #950). Ack thread. NULL: guest memory is the
+     * only copy (CPU). */
+    void (*guest_write)(uint32_t lo, uint32_t n, int after);
+    /* tri_slope (optional): 1 when the backend adds a W-buffered triangle's
+     * polygon offset slope itself (nv2a_pb_vsh.wbuf_tri_offset 2). Without
+     * it, or at 0, the executor runs the vertex programs of such draws. */
+    int  (*tri_slope)(void);
 };
 
 /* Route the executor's events to `backend`. NULL restores the CPU rasteriser.

@@ -26,6 +26,7 @@
 #include "xbox_memory_layout.h"
 #include "recomp_env.h"
 #include "platform/recomp_restart.h"   /* recomp_restart_stdio */
+#include "hang_watch.h"
 #include "apu/apu.h"           /* mcpx_apu_dump_state, for the hang report */
 
 #include <stdio.h>
@@ -1539,44 +1540,47 @@ static void hang_report(unsigned stalled_s)
 
 static void hang_loop(void)
 {
-    uint32_t last = g_xbox_flip_count;
-    uint64_t start = now_ms(), t_last = start, next_note = 0;
-    int reported = 0;
+    uint64_t start = now_ms(), next_frame = start;
+    hang_watch w;
+
+    hang_watch_init(&w, start, g_xbox_flip_count);
 
     xbox_crash_thread_register("hang-watchdog");
     for (;;) {
         uint64_t now;
-        uint32_t c;
-        unsigned limit;
+        unsigned stalled;
 
         sleep_ms(250);
         now = now_ms();
+        next_frame += hang_watch_gap(&w, now);
         if (s_test_mode && s_test_secs != ~0u && now - start >= s_test_secs * 1000ull) {
             s_test_secs = ~0u;
             g_xbox_crash_test = 1;
         }
+        /* Diagnostics on (headless, or a debug run): the game's own frame
+         * count, every 5 s, so a check can see it still rising at the end of
+         * the log. Frame dumps go on while the game is frozen, and the report
+         * below needs s_hang_secs first (DS2, 2026-12-21). */
+        if (g_xr_log_diag && now >= next_frame) {
+            fprintf(stderr, "[FRAME] flip %u at %llu s\n", (unsigned)g_xbox_flip_count,
+                    (unsigned long long)((now - start) / 1000));
+            next_frame = now + 5000;
+        }
         if (!s_hang_secs)
             continue;
-        c = g_xbox_flip_count;
-        if (c != last) {
-            if (reported)
-                fprintf(stderr, "[HANG] flips resumed after %llu s\n",
-                        (unsigned long long)((now - t_last) / 1000));
-            last = c;
-            t_last = now;
-            reported = 0;
-            continue;
-        }
-        /* Boot to the first flip loads and decodes; give it longer. */
-        limit = c ? s_hang_secs : (s_hang_secs > 60 ? s_hang_secs : 60);
-        if (!reported && now - t_last >= limit * 1000ull) {
-            hang_report((unsigned)((now - t_last) / 1000));
-            reported = 1;
-            next_note = now + s_hang_secs * 1000ull;
-        } else if (reported && now >= next_note) {
-            fprintf(stderr, "[HANG] still no flip after %llu s\n",
-                    (unsigned long long)((now - t_last) / 1000));
-            next_note = now + s_hang_secs * 1000ull;
+        switch (hang_watch_step(&w, now, g_xbox_flip_count, s_hang_secs, &stalled)) {
+        case HANG_WATCH_REPORT:
+            hang_report(stalled);
+            w.prev = now_ms();          /* the report's own seconds are no gap */
+            break;
+        case HANG_WATCH_STILL:
+            fprintf(stderr, "[HANG] still no flip after %u s\n", stalled);
+            break;
+        case HANG_WATCH_RESUMED:
+            fprintf(stderr, "[HANG] flips resumed after %u s\n", stalled);
+            break;
+        case HANG_WATCH_QUIET:
+            break;
         }
     }
 }
@@ -1600,7 +1604,7 @@ void xbox_crash_watchdog_start(void)
         fprintf(stderr, "[CRASH] crash_test=%s armed: %s in %u s\n", test,
                 s_test_mode == 1 ? "fault" : "hang", s_test_secs);
     }
-    if (!s_hang_secs && !s_test_mode)
+    if (!s_hang_secs && !s_test_mode && !g_xr_log_diag)
         return;
     {
 #if defined(_WIN32)

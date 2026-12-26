@@ -112,6 +112,28 @@ extern "C" {
     "    vec4 fog_fn; uvec4 fog_fctl;\n" \
     "} pc;\n"
 
+/** SET_CONTROL0's colour-space conversion (nv2a_csc_mode, nv2a_csc_apply8
+ * in nv2a_backend_common.h: the same integer sums), on the pixel the final
+ * combiner made, before the alpha test: pc.sprite.w the mode, 0 none, 1
+ * studio swing, 2 full range. A uniform branch, so one shader serves all
+ * three. GLSL's >> of a negative int would sign-extend; a negative sum is
+ * clamped to 0 first anyway. */
+#define D3D8_GLSL_CSC \
+    "vec3 nv_csc(vec3 c) {\n" \
+    "    if (pc.sprite.w == 0u) return c;\n" \
+    "    ivec3 q = ivec3(clamp(c, 0.0, 1.0) * 255.0 + 0.5);\n" \
+    "    int cb = q.g - 128, cr = q.b - 128;\n" \
+    "    ivec3 v;\n" \
+    "    if (pc.sprite.w == 1u) {\n" \
+    "        int l = 298 * (q.r - 16);\n" \
+    "        v = ivec3(l - 3 * cb + 408 * cr - 176, l - 96 * cb - 205 * cr + 208, l + 516 * cb + cr - 226);\n" \
+    "    } else {\n" \
+    "        int l = q.r << 8;\n" \
+    "        v = ivec3(l - cb + 358 * cr, l - 88 * cb - 182 * cr + 188, l + 455 * cb + cr);\n" \
+    "    }\n" \
+    "    return vec3(clamp(v, ivec3(0), ivec3(255 * 256)) >> 8) / 255.0;\n" \
+    "}\n"
+
 /** The fog factor of the fog distance a vertex program wrote (o_fog),
  * interpolated: the hardware evaluates the fog function per pixel, as the
  * CPU rasteriser's nv2a_fog_factor (nv2a_backend_common.h) [verified: the
@@ -296,6 +318,12 @@ extern "C" {
 #define D3D8_GLSL_DENORM_FTZ   0x4
 #define D3D8_GLSL_SZ_INF_NAN   0x8
 #define D3D8_GLSL_VSH_EXACT    0x10
+/* MUL, ADD, MAD, DST and the dot products truncated as the hardware's MAC
+ * (its multiplier and 29-bit adder window; d3d8_vsh_glsl.c k_alu_fast_rz)
+ * instead of rounded by the GPU: RECOMP_DEBUG=vsh_trunc. Bit for bit the
+ * CPU interpreter's; ~4x the vertex shader's instructions, so off by
+ * default. */
+#define D3D8_GLSL_VSH_RZ       0x40
 
 int d3d8_vsh_generate_glsl(const NV2AVshProgram *program, unsigned flags,
                            char *buf, int bufsize);

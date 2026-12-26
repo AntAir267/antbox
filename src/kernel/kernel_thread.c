@@ -19,6 +19,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <sys/resource.h>        /* RLIMIT_NICE: thread_prio */
+#endif
 #if defined(__APPLE__)
 #include <mach-o/getsect.h>
 #include <mach-o/ldsyms.h>
@@ -201,17 +204,11 @@ NTSTATUS __stdcall xbox_KeDelayExecutionThread(
     } else {
         /* Positive = absolute time. Calculate relative delay from now. */
         LARGE_INTEGER now;
-        /* Lockstep: on the system time the title reads (kernel_sync.c). */
-        if (xbox_LockstepMode() > 0) {
-            xbox_KeQuerySystemTime(&now);
-        } else {
-            GetSystemTimeAsFileTime((LPFILETIME)&now);
-            now.QuadPart += (LONGLONG)(xbox_GuestSkewNs() / 100u);  /* the guest's clock */
-        }
+        xbox_KeQuerySystemTime(&now);   /* the clock the title reads (kernel_sync.c) */
         LONGLONG diff = Interval->QuadPart - now.QuadPart;
         if (diff <= 0)
             return STATUS_SUCCESS; /* Already past */
-        ms = (DWORD)(diff / 10000);
+        ms = (DWORD)((diff + 9999) / 10000);
     }
 
     /* A run that does not wait for the clock (host_time.h): the delay is on
@@ -275,6 +272,62 @@ static LONG win32_priority_to_xbox(int priority)
     }
 }
 
+#if !defined(_WIN32)
+/* RECOMP_DEBUG=thread_prio: a guest thread's priority on the host scheduler.
+ *
+ * On Windows SetThreadPriority is the system's, and its scheduler already
+ * runs a higher-priority thread first on the guest core. On POSIX the call
+ * only records the priority (win32_compat.c), so the guest threads share
+ * their one pinned core equally: Maximum Chase's priority -2 thread spins
+ * `while (!flag) count++` and took 89-99.7% of its stage-1 lifted-code
+ * samples (ANTBOX.md, sweep 2026-12-13). With thread_prio=1 a guest thread
+ * at -2 or below (LOWEST, IDLE) is put in SCHED_IDLE: it runs only while no
+ * other guest thread on the core can, as on the console. thread_prio=2 also
+ * puts -1 (BELOW_NORMAL) at nice 10. Normal and above are left: raising
+ * needs privileges. Lowering is one-way without CAP_SYS_NICE (sched(7),
+ * RLIMIT_NICE): a thread raised again stays lowered, logged once
+ * (w32_thread_host_class). Off by default; cpu=one has its own scheduler
+ * and never comes here (kernel_bridge.c). */
+static int thread_prio_mode(void)
+{
+    static int s_mode = -1;
+    if (s_mode < 0) {
+        long m = recomp_env_int(RENV_THREAD_PRIO, 0);
+        s_mode = m < 0 ? 0 : m > 2 ? 2 : (int)m;
+        if (s_mode) {
+            struct rlimit rl;
+            long cur = getrlimit(RLIMIT_NICE, &rl) == 0 ? (long)rl.rlim_cur : -1;
+            fprintf(stderr, "[THREAD] thread_prio=%d: guest threads at priority"
+                    " -2 and below run SCHED_IDLE on the host%s (%s: RLIMIT_NICE"
+                    " %ld)\n", s_mode,
+                    s_mode >= 2 ? ", -1 at nice 10" : "",
+                    cur >= 20 ? "reversible" : "one-way", cur);
+        }
+    }
+    return s_mode;
+}
+
+static void host_class_for_priority(HANDLE h, LONG increment)
+{
+    int mode = thread_prio_mode(), cls;
+    static volatile LONG s_logged;
+    int got;
+
+    if (!mode)
+        return;
+    cls = increment <= -2 ? 2 : (increment == -1 && mode >= 2) ? 1 : 0;
+    got = w32_thread_host_class(h, cls);
+    /* got != cls for a thread that has not started yet: it gets the class
+     * when it does. */
+    if (cls && got >= 0 && InterlockedIncrement(&s_logged) <= 16)
+        fprintf(stderr, "[THREAD] thread_prio: thread %p (set by %lu) at"
+                " priority %ld: %s on the host%s\n", (void *)h,
+                (unsigned long)GetCurrentThreadId(), (long)increment,
+                cls == 2 ? "SCHED_IDLE" : "nice 10",
+                got == cls ? "" : " (when it starts)");
+}
+#endif
+
 LONG __stdcall xbox_KeSetBasePriorityThread(PVOID Thread, LONG Increment)
 {
     HANDLE hThread = (HANDLE)Thread;
@@ -286,6 +339,9 @@ LONG __stdcall xbox_KeSetBasePriorityThread(PVOID Thread, LONG Increment)
 
     int new_win32 = xbox_priority_to_win32(Increment);
     SetThreadPriority(hThread, new_win32);
+#if !defined(_WIN32)
+    host_class_for_priority(hThread, Increment);
+#endif
 
     xbox_log(XBOX_LOG_DEBUG, XBOX_LOG_THREAD,
         "KeSetBasePriorityThread: thread=%p, increment=%d (win32=%d), prev=%d",

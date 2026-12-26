@@ -43,20 +43,16 @@ static DWORD xbox_nt_timeout_to_ms(PLARGE_INTEGER Timeout)
         return ms;
     }
 
-    /* Absolute: compute delta from now */
+    /* Absolute: compute delta from now, on the system time the title reads
+     * (kernel_hal.c). The host's date is another clock once either is set, the
+     * machine has slept, or in a detseed or lockstep run: every such wait was
+     * then over at once, or hours long. */
     LARGE_INTEGER now;
-    /* Lockstep: the title's absolute times are on the system time it reads
-     * (kernel_hal.c), which is not the host's date there. */
-    if (xbox_LockstepMode() > 0) {
-        xbox_KeQuerySystemTime(&now);
-    } else {
-        GetSystemTimeAsFileTime((LPFILETIME)&now);
-        now.QuadPart += (LONGLONG)(xbox_GuestSkewNs() / 100u);  /* the guest's clock */
-    }
+    xbox_KeQuerySystemTime(&now);
     LONGLONG diff = Timeout->QuadPart - now.QuadPart;
     if (diff <= 0)
         return 0;
-    return (DWORD)(diff / 10000);
+    return (DWORD)((diff + 9999) / 10000);   /* not before it is due */
 }
 
 /* A wait with a time-out, in a run that does not wait for the clock
@@ -350,13 +346,20 @@ NTSTATUS __stdcall xbox_KeWaitForMultipleObjects(
 /* Global timer queue - created lazily on first timer use */
 static HANDLE g_timer_queue = NULL;
 static CRITICAL_SECTION g_timer_cs;
-static BOOL g_timer_cs_init = FALSE;
+static volatile LONG g_timer_cs_init = 0;   /* 0 none, 1 being made, 2 ready */
 
 static void xbox_ensure_timer_queue(void)
 {
-    if (!g_timer_cs_init) {
-        InitializeCriticalSection(&g_timer_cs);
-        g_timer_cs_init = TRUE;
+    /* Once, for every thread: two first timers at once each initialised
+     * the section, one while the other was inside it (sweep L240). */
+    if (g_timer_cs_init != 2) {
+        if (InterlockedCompareExchange(&g_timer_cs_init, 1, 0) == 0) {
+            InitializeCriticalSection(&g_timer_cs);
+            InterlockedExchange(&g_timer_cs_init, 2);
+        } else {
+            while (g_timer_cs_init != 2)
+                Sleep(0);
+        }
     }
 
     if (!g_timer_queue) {
@@ -469,9 +472,9 @@ BOOLEAN __stdcall xbox_KeSetTimerEx(
         due_ms = 0;
     } else {
         LARGE_INTEGER now;
-        GetSystemTimeAsFileTime((LPFILETIME)&now);
+        xbox_KeQuerySystemTime(&now);
         LONGLONG diff = DueTime.QuadPart - now.QuadPart;
-        due_ms = (diff > 0) ? (DWORD)(diff / 10000) : 0;
+        due_ms = (diff > 0) ? (DWORD)((diff + 9999) / 10000) : 0;
     }
 
     period_ms = (Period > 0) ? (DWORD)Period : 0;

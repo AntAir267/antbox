@@ -78,10 +78,44 @@ extern size_t g_xbox_total_ram;
 extern size_t g_xbox_map_size;
 void xbox_SetMapSize(size_t bytes);
 
+/* The reservation table above RAM (ANTBOX.md "Sweep 2 decisions (2026-12-21):
+ * memory and timers", D10). On only when the title has raised its map
+ * (xbox_SetMapSize) AND asked for the table with this call, both before
+ * xbox_MemoryLayoutInit(). A raised map alone changes nothing: the heap serves
+ * the whole map and xbox_ReserveAlloc is the old bump allocator.
+ *
+ * On, a MEM_RESERVE above RAM gets the address it asks for or a conflict, one
+ * the heap cannot hold gets the smallest free run that fits, a released range
+ * is used again, and NtQueryVirtualMemory describes what is really there. RAM
+ * keeps VA = PA, and the ordinary heap still grows into the map above RAM, up
+ * to the lowest live reservation. Pages above RAM are the map's own, not the
+ * console's 64 MB: committing them is not charged against RAM. */
+void xbox_SetReservationTable(int on);
+int xbox_ReservationTableOn(void);
+
+/* The NtAllocate / NtFree / NtQueryVirtualMemory halves, for addresses at or
+ * above RAM with the table on. Sizes and addresses are rounded as NT rounds
+ * them and written back on success; each returns an NTSTATUS. */
+/* MEM_RESERVE (with commit: also MEM_COMMIT). *base 0: the table picks. */
+uint32_t xbox_ReservePlace(uint32_t *base, uint32_t *size, int commit,
+                           uint32_t protect);
+uint32_t xbox_ReserveCommit(uint32_t *base, uint32_t *size, uint32_t protect);
+/* release: the whole reservation, *base its base; else decommit. */
+uint32_t xbox_ReserveFree(uint32_t *base, uint32_t *size, int release);
+/* The 7 dwords of the guest's MEMORY_BASIC_INFORMATION. */
+uint32_t xbox_ReserveQuery(uint32_t va, uint32_t info[7]);
+/* Whether va is above RAM and not in the part of the map the heap has used. */
+int xbox_ReserveOwns(uint32_t va);
+
 /* Carve a pure address-space reservation from the mapped range above RAM.
  * Returns 0 if the mapping is no larger than RAM, or if it is exhausted.
- * See the implementation for why reservations must not come from the heap. */
+ * See the implementation for why reservations must not come from the heap.
+ * With the reservation table on it comes from the table (align up to 64 KB). */
 uint32_t xbox_ReserveAlloc(uint32_t size, uint32_t align);
+
+/* The end of what the heap has handed out so far. Takes no lock: another
+ * thread's allocation may be moving it. */
+uint32_t xbox_HeapEnd(void);
 
 /* Bounds of the guest's executable sections, derived from the XBE at load.
  *
@@ -200,8 +234,9 @@ uint32_t xbox_ContiguousAlloc(uint32_t size, uint32_t alignment);
  * to a power of two. */
 uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
                                 uint32_t phys_lo, uint32_t phys_hi);
-/* Record a block the caller placed itself, so it is not handed out again. */
-void xbox_ContiguousClaim(uint32_t va, uint32_t size);
+/* Record a block the caller placed itself, so it is not handed out again. 0:
+ * refused, a live block's pages or past the window. */
+int xbox_ContiguousClaim(uint32_t va, uint32_t size);
 /* Release a block; 1 if va starts one this arena handed out, else 0. */
 int xbox_ContiguousFree(uint32_t va);
 /* Bytes from va to the end of its block, 0 if va is not allocated. */
@@ -214,12 +249,21 @@ const volatile uint8_t *xbox_ContiguousPageMap(void);
 /* The physical number MmGetPhysicalAddress gives a RAM address (one outside
  * the window): a heap page below 64 MB gets its alias in the first RAM mirror
  * (va + xbox_PhysRamAlias()), so no window page shares the number; anything
- * else, or every address when there is no alias, is the identity. */
+ * else, or every address when there is no alias, is the identity (always with
+ * mem_alias: the window shows the heap's own pages). */
 uint32_t xbox_PhysRamName(uint32_t va);
 /* What xbox_PhysRamName adds to a heap page: the RAM size when the first
- * mirror is mapped and RECOMP_PHYS_RAM_ALIAS is not 0, else 0. */
+ * mirror is mapped and RECOMP_PHYS_RAM_ALIAS is not 0, else 0 (0 with
+ * mem_alias). */
 uint32_t xbox_PhysRamAlias(void);
 uint32_t xbox_ContiguousInUseBytes(void);
+/* RECOMP_DEBUG=mem_alias=1 (xbox_memory_layout.c, alias_plan): 1 when the
+ * contiguous window and tiled aperture show RAM's own pages where this
+ * runtime keeps nothing of its own there. */
+int xbox_MemAliasOn(void);
+/* 1 when physical page pa (below 64 MB) is the same bytes in RAM and in the
+ * window; 0 where the window keeps its own, or with aliasing off. */
+int xbox_MemAliasPage(uint32_t pa);
 
 int xbox_Nv2aMirrorFence(uint32_t device_ptr_va,
                          uint32_t put_off, uint32_t get_ptr_off);
@@ -316,7 +360,6 @@ void xbox_WatchInit(void);
 #define KDATA_FILE_OBJ_TYPE     0x0C0  /* IoFileObjectType (4 bytes) */
 #define KDATA_TIME_INCREMENT    0x0D0  /* KeTimeIncrement (4 bytes) */
 #define KDATA_BOOT_SMC_VIDEO    0x0E0  /* HalBootSMCVideoMode (4 bytes) */
-#define KDATA_IDEX_CHANNEL      0x500  /* IDE_CHANNEL_OBJECT (512-byte reserved region) */
 #define KDATA_HD_KEY            0x100  /* XboxHDKey (16 bytes) */
 #define KDATA_SIGNATURE_KEY     0x110  /* XboxSignatureKey (16 bytes) */
 #define KDATA_LAN_KEY           0x120  /* XboxLANKey (16 bytes) */
@@ -335,6 +378,25 @@ void xbox_WatchInit(void);
  * it to work out the running image's path. The struct was declared without
  * anything to point at, so Buffer held whatever was in that page. */
 #define KDATA_XE_IMAGE_BUF      0x4B0  /* image path text (up to 64 bytes) */
+#define KDATA_IDEX_CHANNEL      0x500  /* IDE_CHANNEL_OBJECT: all of 0x500-0x6FF is its */
+/* KeInterruptTime (120) and KeSystemTime (154): KSYSTEM_TIME, LowPart (+0),
+ * High1Time (+4), High2Time (+8) [verified: nxdk xboxkrnl.h], kept current
+ * with KeTickCount by xbox_KeTimeDataUpdate. At 0x520, inside the IDE channel,
+ * High2Time overwrote its queue's list head every tick (DS2's crash). */
+#define KDATA_INTERRUPT_TIME    0x700  /* KSYSTEM_TIME (12 bytes) */
+#define KDATA_SYSTEM_TIME       0x710  /* KSYSTEM_TIME (12 bytes) */
+/* Placeholders with room for the console's structure (sizes: nxdk xboxkrnl.h). */
+#define KDATA_MMGLOBAL          0x720  /* MmGlobalData (32 bytes) */
+#define KDATA_OBJ_DIR_TYPE      0x740  /* ObDirectoryObjectType (28 bytes) */
+#define KDATA_OBJ_SYM_LINK_TYPE 0x760  /* ObSymbolicLinkObjectType (28 bytes) */
+#define KDATA_OBJ_HANDLE_TABLE  0x780  /* ObpObjectHandleTable (48 bytes) */
+#define KDATA_BUGCHECK_DATA     0x7B0  /* KiBugCheckData (5 ULONGs) */
+/* Free from 0x7D0. A new slot goes here and in tests/kernel_data_layout, which
+ * checks that no two overlap. */
+
+/* KeTickCount, KeInterruptTime and KeSystemTime from the guest's clocks
+ * (xbox_memory_layout.c; the 1 ms ke-tick thread calls it). */
+void xbox_KeTimeDataUpdate(void);
 
 /** Size of the simulated Xbox stack (8 MB).
  *  Increased from 1 MB because failed RECOMP_ICALL indirect calls
@@ -541,6 +603,15 @@ uint32_t xbox_HeapAlloc(uint32_t size, uint32_t alignment);
 void xbox_HeapFree(uint32_t xbox_va);
 
 /**
+ * A title changed the protection of heap pages (an NT PAGE_ value): remember
+ * the ones it can no longer write. xbox_HeapReprotect gives those among
+ * [va, va + size) this protection instead and leaves every other page alone;
+ * it costs a test when no page was ever protected.
+ */
+void xbox_HeapNoteProtect(uint32_t va, uint32_t size, uint32_t protect);
+void xbox_HeapReprotect(uint32_t va, uint32_t size, uint32_t protect);
+
+/**
  * Bytes remaining in the heap block containing this guest address, or 0 if the
  * heap never handed it out. Backs MmQueryAllocationSize and
  * ExQueryPoolBlockSize -- the host cannot answer either, since VirtualQuery on
@@ -567,9 +638,11 @@ HANDLE xbox_GetMappingHandle(void);
 #endif
 
 
-/* Carve a simulated stack for a spawned thread. Returns the Xbox VA of the
- * stack top, or 0 when the pool is exhausted. */
-uint32_t xbox_AllocThreadStack(void);
+/* Carve a simulated stack for a spawned thread from the guest heap: 512 KB,
+ * or want (the title's KernelStackSize) when larger, smaller when the heap is
+ * short. Returns the Xbox VA of the stack top, or 0 when the heap has no
+ * room. */
+uint32_t xbox_AllocThreadStack(uint32_t want);
 
 /* A TIB and TLS block for a newly spawned guest thread, copied from the
  * template the loader built. Returns the new TIB's Xbox VA, or 0. Every host
@@ -601,10 +674,8 @@ uint32_t xbox_ThreadObjectForTib(void);
 
 /**
  * Return a worker's stack when the worker ends. Takes the value
- * xbox_AllocThreadStack returned. Without this the pool counts threads ever
- * created rather than threads alive, and a title that cycles workers exhausts
- * it -- after which PsCreateSystemThreadEx runs them inline, which deadlocks
- * any caller that then waits for the worker it thought it had spawned.
+ * xbox_AllocThreadStack returned. Without this a title that cycles workers
+ * would use up the guest heap one stack at a time.
  */
 void xbox_FreeThreadStack(uint32_t stack_top);
 

@@ -385,6 +385,18 @@ Once the game boots and shows something on screen, you're past the hardest part.
 - **Optimize** — profile, find bottlenecks, add proper shader support
 - **Mod** — the generated C code is yours to modify. Add HD support, widescreen, new features.
 
+## Game checks: look check and timing runs
+
+Once the game has a check of its own, two things belong in it
+([runtime/game-checks.md](runtime/game-checks.md) has the details):
+
+- **A look check.** `tools/look/look_check.sh BIN [ARGS]` runs the game in a window with
+  window shots and frame dumps at the same flips (`LOOK_AT`), and fails if the dumps don't
+  look like what the window showed. Counting dumps can't catch a dump that decodes the frame
+  wrong. It needs a display.
+- **Timing runs with dumps off.** `RECOMP_TRACE=frametime` warns at startup when any dump
+  setting is on, and its CSV's `dump` column marks the frames that had one, to skip.
+
 ## Tips
 
 - **Start with a simple game** — pick something small with a known engine (RenderWare games are good targets)

@@ -32,7 +32,7 @@ under 4:3 pictures) is indented, with a short dash.
 | Page | Rows, in order |
 |---|---|
 | Display | Fullscreen (not Android), Aspect ratio, Filter, Overscan, Present fit (only on a 16:10 window with Aspect ratio 16:9), HDR and its levels (only on an HDR display); FRAME RATE: High refresh rate, Frame presentation (Metal) or Frame pacing (Vulkan, Linux and Windows), Power mode, Performance overlay |
-| Graphics | Render scale, Anisotropic filtering, Anti-aliasing, Sharpening; SHARPER ART: Menu and HUD upscaling, Texture upscale and its three, Film upscale; EFFECTS AND DETAIL: Bloom, Motion blur, Soft-body damage (PR #88), Vehicle detail distance, Scenery detail distance, Texture sharpness (LOD bias); the shader build's line and row; Android: the driver in use and the port's driver rows (`xbox_OverlaySetHostRows`) |
+| Graphics | Resolution (`graphics.render_scale`, shown as a size: `xbox_SettingsBaseSize`), Anisotropic filtering, Anti-aliasing, Sharpening; SHARPER ART: Menu and HUD upscaling, Texture upscale and its three, Film upscale; EFFECTS AND DETAIL: Bloom, Motion blur, Soft-body damage (PR #88), Vehicle detail distance, Scenery detail distance, Texture sharpness (LOD bias); the shader build's line and row; Android: the driver in use and the port's driver rows (`xbox_OverlaySetHostRows`) |
 | Game | Language (only when the disc has more than one, PR #5); the title's own switches (guest patches, each only when the title enabled it): Widescreen HUD, 4:3 pictures, Crash Nav map, Ultrawide, Score board, Rival marker switch, Speed units; FRAME RATE AND SPLIT SCREEN: 60 fps crash cameras, 60 fps split screen, Music in split screen, Potato mode |
 | Audio | Master volume, Mute, Mute in the background, Speakers, Menu sounds; CUSTOM MUSIC: the folder (its status and notes), Custom music at start, Custom music loudness; SPEAKERS AND MIXER: Surround effects level, the Mixer page, the two speaker tests |
 | Controls | Driving controls (where the title offers them), Face buttons, First controller (not Android; PR #7, `input.first_pad`), Button prompts, Rumble strength, (Android: Vibration), Stick deadzone, Trigger deadzone; Android: Touch controls and its three; "Keyboard keys..." (not on a Steam Deck, not under gamescope, never on Android), which opens the keyboard's sub-page (below) |
@@ -51,7 +51,7 @@ line):
 
 | Tag | Meaning | Rows |
 |---|---|---|
-| RESTART | read when the game starts (the table's `XS_RESTART`; also counts for the Restart row); yellow while the value differs from the one the game started with | Aspect ratio, Render scale, Speakers, Language, Soft-body damage, Online play, Vibration (Android) |
+| RESTART | read when the game starts (the table's `XS_RESTART`; also counts for the Restart row); yellow while the value differs from the one the game started with | Aspect ratio, Resolution, Speakers, Language, Soft-body damage, Online play, Vibration (Android) |
 | NEXT RACE | read when a race starts | Speed units, Widescreen HUD, Ultrawide, 60 fps split screen, Music in split screen, Potato mode |
 | NEXT START | read at the start, but nothing waits for a restart; yellow while a change waits | Custom music at start; each mod of the Mods tab |
 
@@ -467,7 +467,7 @@ title's defaults when those change. Keys it does not know are kept.
 | `display.overscan` (`off`, `crop`, `fill`) | `RECOMP_PRESENT_OVERSCAN` | yes |
 | `display.fit` (`letterbox`, `fill16x10`) | `RECOMP_PRESENT_FIT` | yes; Display page, only on a 16:10 window with `display.aspect` 16:9 (the one case where it changes anything) |
 | `graphics.render_scale` | `RECOMP_RENDER_SCALE` | restart |
-| `graphics.aniso` (`off`, `2x` .. `16x`) | `RECOMP_GFX_ANISO` | yes (the sampler caches key on the level) |
+| `graphics.aniso` (`off`, `2x` .. `16x`) | `RECOMP_GFX_ANISO` | yes (the sampler caches key on the level); `off` leaves the game's own level |
 | `graphics.aa` (`off`, `fxaa`, `smaa`) | `RECOMP_GFX_AA` | yes |
 | `graphics.sharpen` (0..1) | `RECOMP_GFX_SHARPEN` | yes |
 | `graphics.lod_bias` (`off`, `auto`, `-0.5`, `-1`, `-1.5`) | `RECOMP_GFX_LOD_BIAS` (`0`, `auto` or a number) | yes (a per-draw constant) |
@@ -507,6 +507,7 @@ title's defaults when those change. Keys it does not know are kept.
 | `graphics.vehicle_detail` (`original`, `far`, `farthest`) | `RECOMP_GFX_VEHICLE_DETAIL` | live, from the next frame; the distances at which the title swaps its vehicle models for simpler ones, scaled by a guest patch (2x, 4x); Graphics page, only when the title enabled a guest patch for it |
 | `graphics.scenery_detail` (`original`, `far`) | `RECOMP_GFX_SCENERY_DETAIL` | live, from the next frame; the distance at which the title swaps a scenery object's detailed model for its simple one (Burnout 3: trees, signs and the other track props with two models), scaled by a guest patch at `far` (the factor is the title's: 4x in Burnout 3); Graphics page, row "Scenery detail distance", only when the title enabled a guest patch for it |
 | `input.deadzone`, `input.trigger_deadzone` | `RECOMP_PAD_DEADZONE`, `RECOMP_PAD_TRIGGER_DEADZONE` | yes |
+| `input.joystick` (text, default empty) | `RECOMP_INPUT_JOYSTICK` | a text setting, no row in the overlay; after a restart. Bindings of a flight stick or HOTAS SDL has no controller mapping for, where they differ from the defaults (`rt=b0,a2~;a=b1`), or `off`: src/input/README.md, "Flight sticks and HOTAS" |
 | `input.rumble` (strength, 0 to 3 in steps of 0.25; 1 the original, 0 off; motor = (speed / peak) ^ (1 / strength), see src/input/README.md) | `RECOMP_INPUT_RUMBLE_GAIN` | yes |
 | `input.glyphs` (`auto`, `xbox`, `xbox_modern`, `playstation`, `playstation5`, `nintendo`, `steam`, `positional`, `keyboard`) | `RECOMP_INPUT_GLYPHS` | live: the title's button prompts drawn for the pad in use (`src/input/pad_glyphs.h`). `auto` follows the pad that last pressed a button (the keyboard counts, and shows key caps); `xbox` is the title's own picture, nothing replaced; `positional` is for any pad (no letters: a diamond of four dots, the one to press filled; `auto` picks it for a pad of unknown family, and the title's own picture while no pad has been used). Only a title that registers its prompt textures and brings pictures for them has anything to change (`src/kernel/nv2a_texrep.h`; Metal and Vulkan backends) |
 | `power.mode` (`stock`, `performance`, `battery`, `auto`) | `RECOMP_PRESENT_PACING` + `RECOMP_PRESENT_SPIN_LEAD` (`auto`: `sleep` + `auto`) | yes; Display page, FRAME RATE section |
@@ -551,6 +552,28 @@ locks the row. The choice is one table, `k_stock_hidden` in
 `src/overlay/xbox_settings.c` (BO-75; set an entry to 0 to offer Maximum
 again); `xbox_PowerModeAtLoad(host, stored)` is the rule, testable per host
 (`tests/overlay_settings`).
+
+### The same settings in the title's own options menu
+
+`src/overlay/xbox_settings_rows.h` gives a title everything the overlay knows
+about a row: its label and help, the text of a value ("2x", "SMAA"), the step
+to the next value this host offers, whether the row is offered here at all,
+and whether a change waits for a restart. The overlay's pages use the same
+calls, and both set and save through `xbox_settings.h`, so the two menus stay
+in step. The header's first comment is a whole row. A title has up to 16
+settings of its own (`xbox_SettingsAddTitle`). There is no V-sync row: the
+Vulkan presenter's setting for that is `display.frame_pacing`. A menu that
+leaves a choice out passes it as `skip`; a list or slider that says where it
+landed uses `xbox_SettingRowSet`.
+
+A host has to name the settings file, or nothing the player changes is kept:
+`xbox_SettingsInit("title")`, or `xbox_SettingsInitAt(save_dir)` for a host
+with its own save folder, before its `env_default` calls;
+`xbox_SettingsGameDefault` beside each of them; `xbox_SettingsFinish` after the
+last (and after `xbox_enhance_init`, which reads the environment again, so it
+sees those defaults). A host that calls none of them gets a
+line in the log and one on every page of the overlay. The rows are all in
+the overlay's library: a build without `XBOXRECOMP_OVERLAY` has none of it.
 
 ## Restart
 
@@ -626,8 +649,10 @@ and the foot's "Restart now to apply 1 change". At the next start the
 port calls `recomp_save_import_apply` before anything else looks at the save
 root: the save in use is copied to
 `<save root>/save-before-import/<date-time>/` (a folder of its own, which
-the start-up backups' rotation never deletes), then replaced; if the copy
-fails the old save is put back. The result is in the log (`[SAVE] Imported
+the start-up backups' rotation never deletes), the import copied beside it
+(`<title id>.~import`), then the folders are swapped by renames. If a copy
+fails the save in use was not touched; a start that ends in the middle is
+finished or undone by the next (`save-import-progress.txt`). The result is in the log (`[SAVE] Imported
 the save from ...`) and under the rows for that run.
 
 Messages, not silence: nothing to export yet, no export found, the target
@@ -678,7 +703,12 @@ start with); at its last close a thread of the guard's own flushes it
 the old name (`rename`, `MoveFileExW` with replace and write-through). The
 title's close returns at once; a later open of the same file waits until
 the rename is done. Same bytes as before: the new file is dropped and
-nothing is renamed. Listings never show a `.~new`; one left by a process
+nothing is renamed. The disk refused a part of it (full, an error) and the
+title did not write that part again: the new file is dropped, the old one
+stays and the overlay says so. A title that flushes a save it keeps open
+(`NtFlushBuffersFile`) gets a copy as of the flush in `<name>.~pend`, put in
+place on the way out, or by the next start after a crash, when no close came
+after it or the close's own save was refused by the disk. Listings never show a `.~new`; one left by a process
 that ended mid-save is removed at the next enable (the old file beside it
 is the save). Every way out (`exit`, and the exit hooks of the windows that
 end with `ExitProcess`) waits up to two seconds for a save on its way.

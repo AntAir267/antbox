@@ -255,8 +255,14 @@ typedef struct _SIZE  { LONG cx, cy; }                   SIZE,  *PSIZE,  *LPSIZE
 #ifndef NULL
 #define NULL ((void *)0)
 #endif
+/* The size of the runtime's host path buffers on POSIX: PATH_MAX, not
+ * Windows' 260. A game folder deep in a home directory, with a long name,
+ * put "<game>/base/textures/x.xbx" past 260 bytes, and the snprintf that
+ * built it cut it to a parent folder or another file's name
+ * (MisterAlex95/Xrecomp 76a620a7, MIT). A path that still does not fit is
+ * refused by kernel_path.c, never cut. */
 #ifndef MAX_PATH
-#define MAX_PATH 260
+#define MAX_PATH 4096
 #endif
 #ifndef INVALID_HANDLE_VALUE
 #define INVALID_HANDLE_VALUE ((HANDLE)(LONG_PTR)-1)

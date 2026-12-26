@@ -8,6 +8,7 @@
 #   keyboard_sdl.c  the SDL window's key events into that table (POSIX)
 #   touch_pad.c     the on-screen controls as a port-0 pad (Android; pure)
 #   touch_pad_sdl.c the SDL window's fingers into them
+#   joy_map.c       a flight stick or HOTAS as a controller: its SDL mapping (pure)
 #   wheel_pad.h     a racing wheel and pedals as a port-0 pad (pure, header)
 #   wheel_sdl.c     their joysticks and force feedback (SDL haptics)
 
@@ -19,6 +20,7 @@ add_library(xbox_input STATIC
     xinput_device.c
     keyboard.c
     touch_pad.c
+    joy_map.c
 )
 
 target_include_directories(xbox_input PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
@@ -71,5 +73,10 @@ if(XR_SDL_HOST)
         # while held, an end by itself, stopped at every exit.
         add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/input_rumble_sdl
                          ${CMAKE_CURRENT_BINARY_DIR}/input_rumble_sdl)
+        add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/input_pad_claim
+                         ${CMAKE_CURRENT_BINARY_DIR}/input_pad_claim)
+        # Flight sticks and HOTAS (joy_map.c) as controllers.
+        add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/input_joystick
+                         ${CMAKE_CURRENT_BINARY_DIR}/input_joystick)
     endif()
 endif()

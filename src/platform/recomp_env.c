@@ -46,6 +46,7 @@ static char *dup_str(const char *s)
  * prints whatever a host never flushed. */
 static char *s_notes;
 static size_t s_notes_len, s_notes_cap;
+static size_t s_notes_shown;         /* printed up to here; kept, so a reload says nothing twice */
 
 static void note(const char *fmt, ...)
 {
@@ -60,6 +61,9 @@ static void note(const char *fmt, ...)
         return;
     if ((size_t)n >= sizeof line)
         n = (int)sizeof line - 1;
+    for (const char *p = s_notes_len ? strstr(s_notes, line) : NULL; p; p = strstr(p + 1, line))
+        if (p == s_notes || p[-1] == '\n')
+            return;                  /* said at an earlier load */
     if (s_notes_len + (size_t)n + 1 > s_notes_cap) {
         size_t cap = s_notes_cap ? s_notes_cap * 2 : 4096;
         char *b;
@@ -78,11 +82,11 @@ static void note(const char *fmt, ...)
 
 void recomp_env_flush_notes(void)
 {
-    if (s_notes_len) {
-        fputs(s_notes, stderr);
+    if (s_notes_shown < s_notes_len) {
+        fputs(s_notes + s_notes_shown, stderr);
         fflush(stderr);
     }
-    s_notes_len = 0;
+    s_notes_shown = s_notes_len;
 }
 
 /* Keys whose values contain commas. In a list, a fragment that is not a key
@@ -223,6 +227,10 @@ static void default_on(const char **values, int id, int supported)
     values[id] = on ? (v ? v : "1") : NULL;
 }
 
+/* Values recomp_env_set gave: they outlive a reload (load, below). */
+static const char   *s_code_value[RENV_COUNT];
+static unsigned char s_from_code[RENV_COUNT];
+
 static void load(void)
 {
     const char *values[RENV_COUNT];
@@ -286,9 +294,17 @@ static void load(void)
 #undef RENV_GAME_DEFAULT
 #endif
 
+    /* What the code set stays, unless the environment names the key: a file's
+     * language or texture filter (enhance.c) was lost at the settings' reload. */
+    for (i = 0; i < RENV_COUNT; i++)
+        if (s_from_code[i] && !set[i])
+            values[i] = s_code_value[i];
+
     /* Generated code (the recompiler's unresolved-stub file) reads its
-     * switch with getenv and only changes on a regen; hand it the value. */
-    if (set[RENV_STUB_LOG] && !getenv("RECOMP_STUB_LOG"))
+     * switch with getenv and only changes on a regen; hand it the value,
+     * a game default from recomp_env_game.h included (values[] holds it even
+     * though set[] stays 0 for defaults). */
+    if (values[RENV_STUB_LOG] && values[RENV_STUB_LOG][0] && !getenv("RECOMP_STUB_LOG"))
         set_process_env("RECOMP_STUB_LOG", values[RENV_STUB_LOG]);
 
     for (i = 0; i < RENV_COUNT; i++)
@@ -336,8 +352,10 @@ void recomp_env_reload(void)
 void recomp_env_set(recomp_env_id id, const char *value)
 {
     recomp_env_init();
-    if ((unsigned)id < RENV_COUNT)
-        recomp_env_value_[id] = value ? dup_str(value) : NULL;
+    if ((unsigned)id < RENV_COUNT) {
+        recomp_env_value_[id] = s_code_value[id] = value ? dup_str(value) : NULL;
+        s_from_code[id] = 1;
+    }
 }
 
 long recomp_env_int(recomp_env_id id, long def)

@@ -49,6 +49,9 @@
 #else
 #include <sys/sysinfo.h>
 #endif
+#if defined(__linux__)
+#include <sys/syscall.h>          /* SYS_gettid: w32_thread_host_class */
+#endif
 
 #if defined(__ANDROID__)
 /* bionic has pthread_[gs]etaffinity_np from API 36 only, and no
@@ -120,6 +123,31 @@ VOID  SetLastError(DWORD code)      { t_last_error = code; }
 #define GC_SIGNAL    SIGUSR2
 #define GC_SLICE_NS  1000000L
 
+/* The clock every timed wait here counts on: CLOCK_MONOTONIC, so a wait's
+ * length does not change when the wall clock is set (NTP, a suspend, the
+ * user): a 200 ms wait taken while the date went back an hour lasted an
+ * hour, and one taken while it went forward ended at once (Xrecomp 26579eef,
+ * MIT). Each condition variable is made on it (w32_cond_init). macOS has no
+ * pthread_condattr_setclock: there it stays the wall clock, as before. */
+#if defined(__APPLE__)
+#define W32_CLOCK CLOCK_REALTIME
+#else
+#define W32_CLOCK CLOCK_MONOTONIC
+#endif
+
+static void w32_cond_init(pthread_cond_t *c)
+{
+#if defined(__APPLE__)
+    pthread_cond_init(c, NULL);
+#else
+    pthread_condattr_t a;
+    pthread_condattr_init(&a);
+    pthread_condattr_setclock(&a, W32_CLOCK);
+    pthread_cond_init(c, &a);
+    pthread_condattr_destroy(&a);
+#endif
+}
+
 typedef struct {
     int holding;                    /* has the token */
     int urgent;                     /* interrupts the holder at once */
@@ -130,7 +158,9 @@ typedef struct {
 } gc_thread;
 
 static pthread_mutex_t gc_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t  gc_cond = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t  gc_cond;         /* on W32_CLOCK: gc_cond_once */
+static pthread_once_t  gc_cond_once = PTHREAD_ONCE_INIT;
+static void gc_cond_make(void) { w32_cond_init(&gc_cond); }
 static uint64_t  gc_next, gc_serving;   /* tickets: issued, allowed to run */
 static pthread_t gc_holder;
 static int       gc_held;
@@ -163,6 +193,7 @@ static uintptr_t gc_context_pc(void *uctx)
 static void gc_release(gc_thread *t)
 {
     t->busy = 1;
+    pthread_once(&gc_cond_once, gc_cond_make);
     pthread_mutex_lock(&gc_lock);
     t->holding = 0;
     gc_held = 0;
@@ -179,6 +210,7 @@ static void gc_acquire(gc_thread *t, int waited)
     int timed = waited;     /* a thread that should have run at once */
 
     t->busy = 1;
+    pthread_once(&gc_cond_once, gc_cond_make);
     if (timed)
         clock_gettime(CLOCK_MONOTONIC, &t0);
     pthread_mutex_lock(&gc_lock);
@@ -192,7 +224,7 @@ static void gc_acquire(gc_thread *t, int waited)
             pthread_kill(gc_holder, GC_SIGNAL);
             gc_kicks++;
         }
-        clock_gettime(CLOCK_REALTIME, &ts);
+        clock_gettime(W32_CLOCK, &ts);
         ts.tv_nsec += GC_SLICE_NS;
         if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
         if (pthread_cond_timedwait(&gc_cond, &gc_lock, &ts) == ETIMEDOUT)
@@ -428,6 +460,33 @@ VOID InitializeCriticalSection(LPCRITICAL_SECTION cs)
     cs->LockSemaphore = m;
 }
 
+/* A CRITICAL_SECTION used before InitializeCriticalSection (a zeroed
+ * static one) gets its mutex on first use. Two threads arriving at once
+ * each made one and the second store won: the first thread then held a
+ * mutex nobody else would ever take, and both ran inside the section
+ * (Xrecomp cb1887b8, MIT). Published once, under a lock, as for SRWLOCK. */
+static pthread_mutex_t *cs_lazy(LPCRITICAL_SECTION cs)
+{
+    pthread_mutex_t *m = __atomic_load_n((pthread_mutex_t **)&cs->LockSemaphore,
+                                         __ATOMIC_ACQUIRE);
+    if (!m) {
+        static pthread_mutex_t init_lock = PTHREAD_MUTEX_INITIALIZER;
+        pthread_mutexattr_t attr;
+        pthread_mutex_lock(&init_lock);
+        m = (pthread_mutex_t *)cs->LockSemaphore;
+        if (!m) {
+            m = (pthread_mutex_t *)malloc(sizeof(pthread_mutex_t));
+            pthread_mutexattr_init(&attr);
+            pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+            pthread_mutex_init(m, &attr);
+            pthread_mutexattr_destroy(&attr);
+            __atomic_store_n((pthread_mutex_t **)&cs->LockSemaphore, m, __ATOMIC_RELEASE);
+        }
+        pthread_mutex_unlock(&init_lock);
+    }
+    return m;
+}
+
 VOID InitializeCriticalSectionAndSpinCount(LPCRITICAL_SECTION cs, DWORD spin)
 {
     InitializeCriticalSection(cs);
@@ -436,11 +495,11 @@ VOID InitializeCriticalSectionAndSpinCount(LPCRITICAL_SECTION cs, DWORD spin)
 
 VOID EnterCriticalSection(LPCRITICAL_SECTION cs)
 {
-    if (!cs->LockSemaphore) InitializeCriticalSection(cs);
-    if (pthread_mutex_trylock((pthread_mutex_t *)cs->LockSemaphore) != 0) {
+    pthread_mutex_t *m = cs_lazy(cs);
+    if (pthread_mutex_trylock(m) != 0) {
         /* Its owner may need the guest CPU to get as far as leaving. */
         int blocked = gc_block();
-        pthread_mutex_lock((pthread_mutex_t *)cs->LockSemaphore);
+        pthread_mutex_lock(m);
         gc_unblock(blocked);
     }
     cs->RecursionCount++;
@@ -455,8 +514,7 @@ VOID LeaveCriticalSection(LPCRITICAL_SECTION cs)
 
 BOOL TryEnterCriticalSection(LPCRITICAL_SECTION cs)
 {
-    if (!cs->LockSemaphore) InitializeCriticalSection(cs);
-    if (pthread_mutex_trylock((pthread_mutex_t *)cs->LockSemaphore) == 0) {
+    if (pthread_mutex_trylock(cs_lazy(cs)) == 0) {
         cs->RecursionCount++;
         return TRUE;
     }
@@ -569,13 +627,20 @@ BOOL InitOnceExecuteOnce(PINIT_ONCE once, PINIT_ONCE_FN fn, PVOID param, PVOID *
 /* Forward decl; the definition lives further down with the wait helpers. */
 static void deadline_from_ms(DWORD ms, struct timespec *ts);
 
+/* A CONDITION_VARIABLE_INIT one is made on first use, published once:
+ * a waker does not hold the paired lock, so a wake and a sleep arriving
+ * together each made their own and the wake was lost (cb1887b8). */
 static void cv_lazy_init(PCONDITION_VARIABLE cv)
 {
-    if (!cv->Ptr) {
-        pthread_cond_t *c = (pthread_cond_t *)malloc(sizeof(pthread_cond_t));
-        pthread_cond_init(c, NULL);
-        /* Race window OK for typical Win32 usage (the CS is held). */
-        cv->Ptr = c;
+    if (!__atomic_load_n((pthread_cond_t **)&cv->Ptr, __ATOMIC_ACQUIRE)) {
+        static pthread_mutex_t init_lock = PTHREAD_MUTEX_INITIALIZER;
+        pthread_mutex_lock(&init_lock);
+        if (!cv->Ptr) {
+            pthread_cond_t *c = (pthread_cond_t *)malloc(sizeof(pthread_cond_t));
+            w32_cond_init(c);
+            __atomic_store_n((pthread_cond_t **)&cv->Ptr, c, __ATOMIC_RELEASE);
+        }
+        pthread_mutex_unlock(&init_lock);
     }
 }
 
@@ -588,9 +653,8 @@ VOID InitializeConditionVariable(PCONDITION_VARIABLE cv)
 BOOL SleepConditionVariableCS(PCONDITION_VARIABLE cv, PCRITICAL_SECTION cs, DWORD ms)
 {
     cv_lazy_init(cv);
-    if (!cs->LockSemaphore) InitializeCriticalSection(cs);
     pthread_cond_t  *c = (pthread_cond_t  *)cv->Ptr;
-    pthread_mutex_t *m = (pthread_mutex_t *)cs->LockSemaphore;
+    pthread_mutex_t *m = cs_lazy(cs);
     int blocked = gc_block();
     if (ms == INFINITE) {
         pthread_cond_wait(c, m);
@@ -662,6 +726,14 @@ typedef struct w32_object {
     LPTHREAD_START_ROUTINE start;
     LPVOID          start_param;
     int             priority;
+    /* The host scheduling class asked for by w32_thread_host_class (zero:
+     * none asked; else class + 1) and the one the host thread has (class
+     * + 1, zero: as created), and its kernel id once it runs (0 before:
+     * the trampoline applies what was asked). Under ->lock. */
+    int             host_want;
+    int             host_have;
+    long            ktid;
+    int             host_told;     /* a refused raise was logged */
     PAPCFUNC        apc_func[W32_MAX_APC];
     ULONG_PTR       apc_data[W32_MAX_APC];
     int             apc_count;
@@ -720,8 +792,8 @@ static w32_object *obj_alloc(w32_kind kind)
     o->kind     = kind;
     o->refcount = 1;
     pthread_mutex_init(&o->lock, NULL);
-    pthread_cond_init(&o->cond, NULL);
-    pthread_cond_init(&o->gate, NULL);
+    w32_cond_init(&o->cond);
+    w32_cond_init(&o->gate);
     return o;
 }
 
@@ -899,8 +971,14 @@ static void obj_release(w32_object *o)
             struct stat st;
             if (stat(o->file_path, &st) == 0
                 && (!(o->fd_dev || o->fd_ino)
-                    || (st.st_dev == o->fd_dev && st.st_ino == o->fd_ino)))
-                unlink(o->file_path);
+                    || (st.st_dev == o->fd_dev && st.st_ino == o->fd_ino))) {
+                /* A directory's mark removes the directory: unlink()
+                 * refuses one (MisterAlex95/Xrecomp f6775f90, MIT). */
+                if (S_ISDIR(st.st_mode))
+                    rmdir(o->file_path);
+                else
+                    unlink(o->file_path);
+            }
         }
         free(o->file_path);
     } else if (o->kind == K_FILEMAP) {
@@ -1050,12 +1128,35 @@ BOOL CloseHandle(HANDLE h)
     return TRUE;
 }
 
+/* The calling thread's object, made on first need for a thread this shim
+ * did not create (the process's main thread, a library's thread). Without
+ * one, duplicating the current-thread pseudo handle copied the pseudo
+ * handle itself, which names whoever uses it: the main thread's
+ * "own handle", passed to another thread, named that other thread -- an APC
+ * queued to it, a priority or an affinity set through it, went to the
+ * wrong thread (Xrecomp 0e95bd99, MIT). Kept for the thread's life: such a
+ * thread does not end through this shim. */
+static w32_object *self_thread_object(void)
+{
+    w32_object *o = t_self_obj;
+    if (o)
+        return o;
+    o = obj_alloc(K_THREAD);
+    o->tid    = GetCurrentThreadId();
+    o->thread = pthread_self();
+#if defined(__linux__)
+    o->ktid   = (long)syscall(SYS_gettid);
+#endif
+    t_self_obj = o;
+    return o;
+}
+
 BOOL DuplicateHandle(HANDLE srcProc, HANDLE src, HANDLE dstProc, PHANDLE dst,
                      DWORD access, BOOL inherit, DWORD options)
 {
     (void)srcProc; (void)dstProc; (void)access; (void)inherit;
     if (!dst) return FALSE;
-    if (src == PSEUDO_CURRENT_THREAD)  src = GetCurrentThread();
+    if (src == PSEUDO_CURRENT_THREAD)  src = self_thread_object();
     if (src == PSEUDO_CURRENT_PROCESS) { *dst = src; return TRUE; }
     if (src == PSEUDO_CURRENT_THREAD || !src) { *dst = src; return TRUE; }
     w32_object *o = (w32_object *)src;
@@ -1069,7 +1170,7 @@ BOOL DuplicateHandle(HANDLE srcProc, HANDLE src, HANDLE dstProc, PHANDLE dst,
 /* ---- deadline helper -------------------------------------------------- */
 static void deadline_from_ms(DWORD ms, struct timespec *ts)
 {
-    clock_gettime(CLOCK_REALTIME, ts);
+    clock_gettime(W32_CLOCK, ts);
     ts->tv_sec  += ms / 1000;
     ts->tv_nsec += (long)(ms % 1000) * 1000000L;
     if (ts->tv_nsec >= 1000000000L) { ts->tv_sec++; ts->tv_nsec -= 1000000000L; }
@@ -1109,7 +1210,7 @@ static int waitable_due(w32_object *o)
     struct timespec now;
     if (o->waitable_triggered) return 1;
     if (!o->waitable_armed) return 0;
-    clock_gettime(CLOCK_REALTIME, &now);
+    clock_gettime(W32_CLOCK, &now);
     if (timespec_before(&now, &o->waitable_due_time)) return 0;
     o->waitable_triggered = 1;
     /* Periodic: the next due time, past now. Ticks missed while nobody
@@ -1241,6 +1342,68 @@ static int manual_event_gen(HANDLE h, unsigned *gen)
     return manual;
 }
 
+/* Wait-all, one pass: every object signalled at once, or none taken.
+ * Taking them one by one (a zero wait each) consumed an auto-reset event
+ * or a semaphore unit whenever another object of the set was not ready
+ * yet: the wait went on, and the signal was gone for everyone else
+ * (Xrecomp 260e709d, MIT; sweep L201). Locks every distinct object in
+ * address order, tests all, then takes all. 1 if it took them. */
+static int wait_all_once(DWORD count, const HANDLE *handles)
+{
+    w32_object *o[64];
+    DWORD n = 0, i, j;
+    int all = 1;
+
+    for (i = 0; i < count && i < 64; i++) {
+        w32_object *x = (w32_object *)handles[i];
+        if (!x || handles[i] == PSEUDO_CURRENT_THREAD || handles[i] == PSEUDO_CURRENT_PROCESS)
+            continue;                       /* as WaitForSingleObject: ready */
+        for (j = 0; j < n && o[j] != x; j++) { }
+        if (j == n)
+            o[n++] = x;
+    }
+    for (i = 1; i < n; i++)                 /* address order: no lock cycle */
+        for (j = i; j > 0 && (uintptr_t)o[j - 1] > (uintptr_t)o[j]; j--) {
+            w32_object *t = o[j]; o[j] = o[j - 1]; o[j - 1] = t;
+        }
+    for (i = 0; i < n; i++)
+        pthread_mutex_lock(&o[i]->lock);
+    for (i = 0; i < n && all; i++) {
+        w32_object *x = o[i];
+        switch (x->kind) {
+        case K_EVENT:  all = x->signaled; break;
+        case K_THREAD: all = x->exited; break;
+        case K_SEM:    all = x->sem_count > 0; break;
+        case K_MUTEX:  all = x->mtx_owner == 0 || x->mtx_owner == GetCurrentThreadId(); break;
+        case K_WAITABLE_TIMER: all = waitable_due(x); break;
+        default:       break;
+        }
+    }
+    if (all) {
+        for (i = 0; i < n; i++) {
+            w32_object *x = o[i];
+            switch (x->kind) {
+            case K_EVENT:
+                if (!x->manual_reset) x->signaled = 0;
+                x->taker = GetCurrentThreadId();
+                break;
+            case K_WAITABLE_TIMER:
+                if (!x->waitable_manual_reset) {
+                    x->waitable_triggered = 0;
+                    if (x->waitable_period_ms <= 0) x->waitable_armed = 0;
+                }
+                break;
+            case K_SEM:   x->sem_count--; break;
+            case K_MUTEX: x->mtx_owner = GetCurrentThreadId(); x->mtx_recursion++; break;
+            default: break;
+            }
+        }
+    }
+    for (i = n; i > 0; i--)
+        pthread_mutex_unlock(&o[i - 1]->lock);
+    return all;
+}
+
 DWORD WaitForMultipleObjectsEx(DWORD count, const HANDLE *handles, BOOL waitAll,
                                DWORD ms, BOOL alertable)
 {
@@ -1263,10 +1426,8 @@ DWORD WaitForMultipleObjectsEx(DWORD count, const HANDLE *handles, BOOL waitAll,
             return WAIT_IO_COMPLETION;
 
         if (waitAll) {
-            DWORD got = 0;
-            for (DWORD i = 0; i < count; i++)
-                if (WaitForSingleObject(handles[i], 0) == WAIT_OBJECT_0) got++;
-            if (got == count) return WAIT_OBJECT_0;
+            if (wait_all_once(count, handles))
+                return WAIT_OBJECT_0;
         } else {
             for (DWORD i = 0; i < count; i++) {
                 unsigned gen;
@@ -1280,7 +1441,7 @@ DWORD WaitForMultipleObjectsEx(DWORD count, const HANDLE *handles, BOOL waitAll,
 
         if (timed) {
             struct timespec now;
-            clock_gettime(CLOCK_REALTIME, &now);
+            clock_gettime(W32_CLOCK, &now);
             if (now.tv_sec > ts.tv_sec ||
                 (now.tv_sec == ts.tv_sec && now.tv_nsec >= ts.tv_nsec))
                 return WAIT_TIMEOUT;
@@ -1524,12 +1685,23 @@ static void altstack_release(void *m)
     munmap(m, W32_ALTSTACK_BYTES + (size_t)sysconf(_SC_PAGESIZE));
 }
 
+static void host_class_apply_locked(w32_object *o);
+
 static void *thread_trampoline(void *arg)
 {
     w32_object *o = (w32_object *)arg;
     void *alt;
     t_self_obj = o;
     t_tid      = o->tid;
+
+#if defined(__linux__)
+    /* Its kernel id, for w32_thread_host_class; a class asked for before
+     * it ran (a suspended thread's) is applied now. */
+    pthread_mutex_lock(&o->lock);
+    o->ktid = (long)syscall(SYS_gettid);
+    host_class_apply_locked(o);
+    pthread_mutex_unlock(&o->lock);
+#endif
 
     alt = altstack_install();
     /* Released on return and on ExitThread's pthread_exit alike. */
@@ -1707,6 +1879,112 @@ BOOL SetThreadPriority(HANDLE h, int priority)
     if (t_gc && (h == PSEUDO_CURRENT_THREAD || (o && o == t_self_obj)))
         t_gc->urgent = priority >= THREAD_PRIORITY_TIME_CRITICAL;
     return TRUE;   /* real RT priorities need privileges; tracked only */
+}
+
+/* ---- guest priorities on the host scheduler (RECOMP_DEBUG=thread_prio) ----
+ *
+ * SetThreadPriority above only records the priority: raising one needs
+ * privileges this process does not have. But every guest thread shares one
+ * host core (xbox_GuestThreadPin), so under the host's fair scheduler a
+ * low-priority guest thread that never blocks takes an equal share of the
+ * guest core from the title's other threads, where on the console it runs
+ * only while they all block. Maximum Chase's counting thread (priority -2,
+ * `while (!flag) count++`) took 89-99.7% of the lifted-code samples in
+ * stage 1 that way (ANTBOX.md, sweep 2026-12-13). Lowering needs no
+ * privilege: class 2 is SCHED_IDLE (sched(7): runs only when nothing else
+ * on its core is runnable, weight 3 against a normal thread's 1024), class 1
+ * nice 10 (weight 110), class 0 the thread as created.
+ *
+ * Lowering is one-way without CAP_SYS_NICE: leaving SCHED_IDLE, or taking a
+ * nice value back down, needs RLIMIT_NICE to allow nice 0 (20; Ubuntu's
+ * default is 0). A thread that is raised again after that stays lowered;
+ * the first such refusal per thread is logged and counted
+ * (w32_thread_host_class_counts). The kernel layer asks only for guest
+ * threads and only under RECOMP_DEBUG=thread_prio (kernel_thread.c).
+ * Linux only: elsewhere it does nothing and returns 0. */
+static volatile long s_host_class_set, s_host_class_stuck;
+
+static void host_class_apply_locked(w32_object *o)
+{
+#if defined(__linux__)
+    struct sched_param sp;
+    int want, have, rc = 0;
+
+    if (!o->host_want || !o->ktid || o->exited || o->host_want == o->host_have)
+        return;
+    want = o->host_want - 1;
+    have = o->host_have ? o->host_have - 1 : 0;
+    memset(&sp, 0, sizeof sp);
+    if (want == 2) {
+        rc = sched_setscheduler((pid_t)o->ktid, SCHED_IDLE, &sp);
+    } else {
+        if (have == 2)
+            rc = sched_setscheduler((pid_t)o->ktid, SCHED_OTHER, &sp);
+        if (rc == 0)
+            rc = setpriority(PRIO_PROCESS, (id_t)o->ktid, want == 1 ? 10 : 0);
+    }
+    if (rc == 0) {
+        o->host_have = want + 1;
+        __atomic_add_fetch(&s_host_class_set, 1, __ATOMIC_RELAXED);
+    } else if (want < have) {
+        /* A raise the host refused: the thread stays where it is. */
+        struct rlimit rl;
+        long cur = getrlimit(RLIMIT_NICE, &rl) == 0 ? (long)rl.rlim_cur : -1;
+        __atomic_add_fetch(&s_host_class_stuck, 1, __ATOMIC_RELAXED);
+        if (!o->host_told++)
+            fprintf(stderr, "[THREAD] thread %lu: the title raised its priority,"
+                    " but the host keeps it %s (%s; RLIMIT_NICE %ld: leaving"
+                    " needs 20 or CAP_SYS_NICE)\n", (unsigned long)o->tid,
+                    have == 2 ? "SCHED_IDLE" : "at nice 10", strerror(errno), cur);
+        o->host_want = o->host_have;   /* asked once; not again per call */
+    } else {
+        fprintf(stderr, "[THREAD] thread %lu: host class %d not applied (%s)\n",
+                (unsigned long)o->tid, want, strerror(errno));
+        o->host_want = o->host_have;
+    }
+#else
+    (void)o;
+#endif
+}
+
+/* The calling thread when it has no w32 object (the process's main thread):
+ * the same state, its own. */
+static __thread w32_object t_self_host;
+
+int w32_thread_host_class(HANDLE h, int cls)
+{
+#if defined(__linux__)
+    w32_object *o = (h == PSEUDO_CURRENT_THREAD) ? t_self_obj : (w32_object *)h;
+    int have;
+
+    if (cls < 0) cls = 0;
+    if (cls > 2) cls = 2;
+    if (h == PSEUDO_CURRENT_THREAD && !o) {
+        o = &t_self_host;
+        o->ktid = (long)syscall(SYS_gettid);
+        o->tid  = GetCurrentThreadId();
+        o->host_want = cls + 1;
+        host_class_apply_locked(o);
+        return o->host_have ? o->host_have - 1 : 0;
+    }
+    if (!o || o->kind != K_THREAD)
+        return -1;
+    pthread_mutex_lock(&o->lock);
+    o->host_want = cls + 1;
+    host_class_apply_locked(o);
+    have = o->host_have ? o->host_have - 1 : 0;
+    pthread_mutex_unlock(&o->lock);
+    return have;
+#else
+    (void)h; (void)cls;
+    return 0;
+#endif
+}
+
+void w32_thread_host_class_counts(long *set, long *stuck)
+{
+    if (set)   *set   = __atomic_load_n(&s_host_class_set, __ATOMIC_RELAXED);
+    if (stuck) *stuck = __atomic_load_n(&s_host_class_stuck, __ATOMIC_RELAXED);
 }
 
 int GetThreadPriority(HANDLE h)
@@ -1939,7 +2217,7 @@ BOOL SetWaitableTimer(HANDLE h, const LARGE_INTEGER *dueTime, LONG period,
      * FILETIME. period, in ms, re-signals the timer every period after the
      * first (NtSetTimerEx: a title's 50 ms stream-service tick). */
     if (dueTime->QuadPart <= 0) {
-        clock_gettime(CLOCK_REALTIME, &o->waitable_due_time);
+        clock_gettime(W32_CLOCK, &o->waitable_due_time);
         LONGLONG ns = -dueTime->QuadPart * 100LL;
         o->waitable_due_time.tv_sec  += (time_t)(ns / 1000000000LL);
         o->waitable_due_time.tv_nsec += (long)(ns % 1000000000LL);
@@ -1948,10 +2226,18 @@ BOOL SetWaitableTimer(HANDLE h, const LARGE_INTEGER *dueTime, LONG period,
             o->waitable_due_time.tv_nsec -= 1000000000L;
         }
     } else {
-        /* FILETIME epoch is 1601-01-01; Unix is 1970-01-01. */
+        /* FILETIME epoch is 1601-01-01; Unix is 1970-01-01. The date is
+         * the wall clock's: taken onto W32_CLOCK as "this far from now". */
         LONGLONG unix100ns = dueTime->QuadPart - 116444736000000000LL;
-        o->waitable_due_time.tv_sec  = (time_t)(unix100ns / 10000000LL);
-        o->waitable_due_time.tv_nsec = (long)((unix100ns % 10000000LL) * 100LL);
+        struct timespec wall, mono;
+        long long ns;
+        clock_gettime(CLOCK_REALTIME, &wall);
+        clock_gettime(W32_CLOCK, &mono);
+        ns = unix100ns * 100LL - ((long long)wall.tv_sec * 1000000000LL + wall.tv_nsec);
+        if (ns < 0) ns = 0;
+        ns += (long long)mono.tv_sec * 1000000000LL + mono.tv_nsec;
+        o->waitable_due_time.tv_sec  = (time_t)(ns / 1000000000LL);
+        o->waitable_due_time.tv_nsec = (long)(ns % 1000000000LL);
     }
     o->waitable_period_ms = period > 0 ? period : 0;
     o->waitable_armed = 1;
@@ -2459,6 +2745,75 @@ HANDLE CreateFileW(LPCWSTR name, DWORD access, DWORD share,
     int len = WideCharToMultiByte(CP_UTF8, 0, name, -1, buf, sizeof(buf), NULL, NULL);
     if (len <= 0) buf[0] = '\0';
     return CreateFileA(buf, access, share, sa, disp, flags, templ);
+}
+
+/* Names are Windows-style (backslashes), as CreateFileA takes them. */
+static int w32_norm_path(char *out, size_t n, LPCSTR name)
+{
+    if (!name) return 0;
+    snprintf(out, n, "%s", name);
+    xbox_path_normalize(out);
+    return 1;
+}
+
+static void w32_set_errno_error(void)
+{
+    SetLastError(errno == ENOENT ? ERROR_FILE_NOT_FOUND
+               : errno == EEXIST ? ERROR_ALREADY_EXISTS
+               : errno == ENOTEMPTY ? 145u /* ERROR_DIR_NOT_EMPTY */
+               : errno == EACCES || errno == EPERM ? ERROR_ACCESS_DENIED
+               : ERROR_GEN_FAILURE);
+}
+
+BOOL CreateDirectoryA(LPCSTR path, LPSECURITY_ATTRIBUTES sa)
+{
+    char norm[1024];
+    (void)sa;
+    if (!w32_norm_path(norm, sizeof norm, path)) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (mkdir(norm, 0755) == 0) return TRUE;
+    w32_set_errno_error();
+    return FALSE;
+}
+
+BOOL RemoveDirectoryA(LPCSTR path)
+{
+    char norm[1024];
+    if (!w32_norm_path(norm, sizeof norm, path)) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (rmdir(norm) == 0) return TRUE;
+    w32_set_errno_error();
+    return FALSE;
+}
+
+BOOL DeleteFileA(LPCSTR path)
+{
+    char norm[1024];
+    if (!w32_norm_path(norm, sizeof norm, path)) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (unlink(norm) == 0) return TRUE;
+    w32_set_errno_error();
+    return FALSE;
+}
+
+DWORD GetFileAttributesA(LPCSTR path)
+{
+    char norm[1024];
+    struct stat st;
+    if (!w32_norm_path(norm, sizeof norm, path) || stat(norm, &st) != 0) {
+        w32_set_errno_error();
+        return INVALID_FILE_ATTRIBUTES;
+    }
+    return S_ISDIR(st.st_mode) ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+}
+
+DWORD GetTempPathA(DWORD size, LPSTR buf)
+{
+    const char *t = getenv("TMPDIR");
+    char tmp[512];
+    int n;
+    if (!t || !*t) t = "/tmp";
+    n = snprintf(tmp, sizeof tmp, "%s%s", t, t[strlen(t) - 1] == '/' ? "" : "/");
+    if (n < 0 || (DWORD)n + 1 > size) return (DWORD)n + 1;   /* needed, with the NUL */
+    memcpy(buf, tmp, (size_t)n + 1);
+    return (DWORD)n;
 }
 
 BOOL ReadFile(HANDLE h, LPVOID buf, DWORD len, LPDWORD nread, void *overlapped)

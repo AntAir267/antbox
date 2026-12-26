@@ -1,8 +1,8 @@
 # XbSymbolDatabase (Cxbx-Reloaded) — OOVPA signature data
 
 Source: https://github.com/Cxbx-Reloaded/XbSymbolDatabase, commit 20eced5
-(fetched 2026-12-01 into ~/DevWork/borrow/sweep-2026-12-01, copied unchanged).
-Ant approved its use, in this folder only, on 2026-12-01.
+(fetched 2026-12-01, copied unchanged).
+The maintainer approved its use, in this folder only, on 2026-12-01.
 
 What is here:
 

@@ -2276,7 +2276,8 @@ int fbv_upload(int k, const uint8_t *src, uint32_t w, uint32_t h, uint32_t pitch
         return 0;
     if (s->format == HDR_SLOT_FMT) {
         /* BO-110: a 10-bit HDR slot: the bytes as the backend's map leaves
-         * a frame (the title's encoding at the HUD's white, gamma 2.2 or
+         * a frame (through the title's gamma ramp, which post_run applies to
+         * 8-bit slots only; the title's encoding at the HUD's white, gamma 2.2 or
          * sRGB, BT.709 to BT.2020, PQ). Read from src and written to the
          * mapping once, in order: s_up_buf is write-combined (uncached), and
          * converting there in place read every pixel back at ~100 ms a
@@ -2284,8 +2285,9 @@ int fbv_upload(int k, const uint8_t *src, uint32_t w, uint32_t h, uint32_t pitch
         static float lin8[256], lv[3];
         static uint16_t pq[4097];
         static int srgb_was = -1;
-        float pk, pw, hw, sh, hl;
-        int srgb;
+        float pk, pw, hw, sh, hl, lin[3][256];
+        uint8_t ramp[768];
+        int srgb, ramped = xbox_GammaRamp(ramp, NULL);
         uint32_t i;
         nv2a_host_hdr_levels(&pk, &pw, &hw);
         nv2a_host_hdr_tone(&sh, &hl, &srgb);
@@ -2305,6 +2307,8 @@ int fbv_upload(int k, const uint8_t *src, uint32_t w, uint32_t h, uint32_t pitch
             srgb_was = srgb;
             lv[0] = hw;
         }
+        for (i = 0; i < 768; i++)
+            lin[i >> 8][i & 0xFF] = lin8[ramped ? ramp[i] : i & 0xFF];
         for (y = 0; y < h; y++) {
             const uint8_t *row = src + (size_t)y * pitch;
             uint32_t *o = (uint32_t *)s_up_buf.map + (size_t)y * w;
@@ -2318,9 +2322,9 @@ int fbv_upload(int k, const uint8_t *src, uint32_t w, uint32_t h, uint32_t pitch
                     v = (((p16 >> 11) & 0x1F) << 19) | (((p16 >> 5) & 0x3F) << 10)
                         | ((p16 & 0x1F) << 3);
                 }
-                r = lin8[(v >> 16) & 0xFF];
-                g = lin8[(v >> 8) & 0xFF];
-                b = lin8[v & 0xFF];
+                r = lin[0][(v >> 16) & 0xFF];
+                g = lin[1][(v >> 8) & 0xFF];
+                b = lin[2][v & 0xFF];
                 c[0] = 0.6274f * r + 0.3293f * g + 0.0433f * b;
                 c[1] = 0.0691f * r + 0.9195f * g + 0.0114f * b;
                 c[2] = 0.0164f * r + 0.0880f * g + 0.8956f * b;
@@ -2476,16 +2480,18 @@ static const char *const s_smaa_main[3] = {
 };
 
 enum { PP_FXAA, PP_CAS, PP_SM_EDGES, PP_SM_WEIGHTS, PP_SM_BLEND, PP_PQ, PP_PAT, PP_PVIDEO,
-       PP_GAMMA, PP_COUNT };
+       PP_GAMMA, PP_CONV, PP_COUNT };
 /* Targets: 0 FXAA's and SMAA's result, 1 CAS's, 2 edges, 3 weights, 4 the
- * frame with the video overlay, 5 the frame through the gamma ramp. */
-enum { TG_AA, TG_CAS, TG_EDGES, TG_WEIGHTS, TG_OVL, TG_GAMMA, TG_COUNT };
+ * frame with the video overlay, 5 the frame through the gamma ramp, 6 the
+ * frame in the swapchain's kind (HDR or SDR), just after a switch. */
+enum { TG_AA, TG_CAS, TG_EDGES, TG_WEIGHTS, TG_OVL, TG_GAMMA, TG_CONV, TG_COUNT };
 static const VkFormat s_tg_fmt[TG_COUNT] = { VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM,
                                              VK_FORMAT_R8G8_UNORM, VK_FORMAT_R8G8B8A8_UNORM,
-                                             VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM };
+                                             VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM,
+                                             VK_FORMAT_B8G8R8A8_UNORM };
 static const char *const s_pp_name[PP_COUNT] = { "fxaa", "cas", "smaa edges", "smaa weights",
                                                  "smaa blend", "hdr pq", "hdr pattern", "pvideo",
-                                                 "gamma" };
+                                                 "gamma", "hdr switch" };
 
 /* The display's gamma ramp (xbox_gamma.h) over the frame, as the DAC applied
  * it at scanout: tex1 is the ramp, 256x1, each channel through its own. */
@@ -2521,6 +2527,9 @@ static const char s_post_pvideo[] =
     "        c = vec4(texture(tex1, q).rgb, 1.0);\n"
     "    outColor = c;\n"
     "}\n";
+static const char s_post_pvideo_hdr[] = HDR_PVIDEO_GLSL;    /* the same over a PQ frame */
+/* The frame in the other kind (PP_CONV): to SDR, and to PQ. */
+static const char s_post_to_sdr[] = HDR_TO_SDR_GLSL, s_post_from_sdr[] = HDR_FROM_SDR_GLSL;
 
 /* BO-110: the settings overlay over an HDR10 frame: s_hcomp holds it
  * premultiplied over transparent black; its colour is decoded (gamma 2.2),
@@ -2544,10 +2553,10 @@ static const char s_post_pat[] =
     "    outColor = vec4(vec3((in1 ? a : b) / 1023.0), 1.0);\n"
     "}\n";
 static VkRect2D *s_pp_scissor;             /* post_pass: draw only here (the patterns) */
-static uint32_t s_pp_pc_bytes = 16;        /* post_pass: push constant bytes (the overlay's 32) */
+static uint32_t s_pp_pc_bytes = 16;        /* post_pass: push constant bytes (the overlay's 32 or 64) */
 static int s_pp_blend;                     /* post_pipeline: alpha blending (the overlay's encode) */
 static int s_pp_load;                      /* post_pass: keep the target's contents */
-static int s_pp_half;                      /* this frame's passes run on the 10-bit HDR slot (BO-110) */
+static int s_pp_half;                      /* this frame's passes write 10-bit PQ (BO-110) */
 #define PP_TS 16                           /* timestamp slots a frame */
 
 static struct {
@@ -2762,7 +2771,7 @@ static int post_init(void)
     li.pBindings = lb;
     memset(&pcr, 0, sizeof pcr);
     pcr.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
-    pcr.size = 32;                      /* 16 for most passes; the overlay's 32 */
+    pcr.size = 64;                      /* 16 for most passes; the overlay's 32, over PQ 64 */
     memset(&sci, 0, sizeof sci);
     sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
     sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
@@ -2807,6 +2816,9 @@ static int post_init(void)
     fs[PP_CAS] = post_module(NVK_STAGE_FRAGMENT, s_post_cas, "CAS");
     if (vs) {
         VkShaderModule ov = post_module(NVK_STAGE_FRAGMENT, s_post_pvideo, "video overlay");
+        VkShaderModule oh = post_module(NVK_STAGE_FRAGMENT, s_post_pvideo_hdr, "HDR video overlay");
+        VkShaderModule cs = post_module(NVK_STAGE_FRAGMENT, s_post_to_sdr, "HDR to SDR");
+        VkShaderModule ch = post_module(NVK_STAGE_FRAGMENT, s_post_from_sdr, "SDR to HDR");
         for (i = 0; i < 2; i++)
             if (fs[i]) {
                 P.pso[i] = post_pipeline(vs, fs[i], VK_FORMAT_B8G8R8A8_UNORM);
@@ -2814,8 +2826,19 @@ static int post_init(void)
             }
         if (ov) {
             P.pso[PP_PVIDEO] = post_pipeline(vs, ov, VK_FORMAT_B8G8R8A8_UNORM);
-            P.hpso[PP_PVIDEO] = post_pipeline(vs, ov, HDR_SLOT_FMT);
             vkDestroyShaderModule(C->dev, ov, NULL);
+        }
+        if (oh) {
+            P.hpso[PP_PVIDEO] = post_pipeline(vs, oh, HDR_SLOT_FMT);
+            vkDestroyShaderModule(C->dev, oh, NULL);
+        }
+        if (cs) {
+            P.pso[PP_CONV] = post_pipeline(vs, cs, VK_FORMAT_B8G8R8A8_UNORM);
+            vkDestroyShaderModule(C->dev, cs, NULL);
+        }
+        if (ch) {
+            P.hpso[PP_CONV] = post_pipeline(vs, ch, HDR_SLOT_FMT);
+            vkDestroyShaderModule(C->dev, ch, NULL);
         }
         {
             VkShaderModule gm = post_module(NVK_STAGE_FRAGMENT, s_post_gamma, "gamma ramp");
@@ -2902,7 +2925,8 @@ static void post_destroy(void)
 static struct nvk_image *post_target(int t, uint32_t w, uint32_t h)
 {
     struct nvk_image *im = &P.img[t];
-    VkFormat f = s_pp_half && (t == TG_AA || t == TG_CAS || t == TG_OVL) ? HDR_SLOT_FMT : s_tg_fmt[t];
+    VkFormat f = s_pp_half && (t == TG_AA || t == TG_CAS || t == TG_OVL || t == TG_CONV)
+                 ? HDR_SLOT_FMT : s_tg_fmt[t];
     if (im->img && (im->w != w || im->h != h || im->format != f)) {
         queue_idle();                   /* a present may still read it: rare */
         nvk_image_free(im);
@@ -3169,7 +3193,11 @@ static int gamma_upload(VkCommandBuffer cb, const uint8_t *ramp, uint32_t gen)
     return 1;
 }
 
-static void post_run(VkCommandBuffer cb, int k, VkImage *src, VkImageLayout *layout)
+/* enc: the window takes PQ. A slot of the other kind, left from before an HDR
+ * switch, is converted. *fmt: the result's format. 0: it could not be
+ * converted, there is nothing right to show. */
+static int post_run(VkCommandBuffer cb, int k, int enc, VkImage *src, VkImageLayout *layout,
+                    VkFormat *fmt)
 {
     int aa = nv2a_host_post_aa(), cas = nv2a_host_sharpen() > 0.001f;
     float sharp = nv2a_host_sharpen();
@@ -3179,18 +3207,18 @@ static void post_run(VkCommandBuffer cb, int k, VkImage *src, VkImageLayout *lay
     int fx = aa == NV2A_AA_FXAA, sm = aa == NV2A_AA_SMAA, ran = 0;
 
     struct xbox_pvideo_frame pvf;
-    int ov, gm;
+    int ov, gm, odd = (slot->format == HDR_SLOT_FMT) != !!enc;
     uint8_t ramp[768];
     uint32_t ramp_gen = 0;
 
     *src = slot->img;
     *layout = VK_IMAGE_LAYOUT_GENERAL;
-    s_pp_half = slot->format == HDR_SLOT_FMT;
-    /* The video overlay: SDR frames only (an HDR slot is encoded for the
-     * display, the overlay's colours are not). */
-    ov = !s_pp_half && xbox_PvideoFrame(&pvf);
-    /* The title's gamma ramp: SDR frames only, as the overlay. */
-    gm = !s_pp_half && xbox_GammaRamp(ramp, &ramp_gen);
+    *fmt = slot->format;
+    s_pp_half = !!enc;
+    ov = xbox_PvideoFrame(&pvf);
+    /* The title's gamma ramp: an HDR slot went through it before its encode
+     * (nv2a_pb_vulkan.c hdr_flip_pass, fbv_upload). */
+    gm = slot->format != HDR_SLOT_FMT && xbox_GammaRamp(ramp, &ramp_gen);
     if (!P.warmed) {
         /* BO-208: every pass the player can switch on (FXAA, CAS, SMAA, in
          * both formats) is built at the first present, not at the moment of
@@ -3199,11 +3227,11 @@ static void post_run(VkCommandBuffer cb, int k, VkImage *src, VkImageLayout *lay
         if (post_init())
             (void)smaa_prepare();
     }
-    if (!(fx || sm || cas || ov || gm) && !P.tried)
-        return;
-    if (!post_init())
-        return;
-    ov = ov && P.pso[PP_PVIDEO];
+    if (!(fx || sm || cas || ov || gm || odd) && !P.tried)
+        return 1;
+    if (!post_init() || (odd && !(s_pp_half ? P.hpso[PP_CONV] : P.pso[PP_CONV])))
+        return !odd;
+    ov = ov && (s_pp_half ? P.hpso[PP_PVIDEO] : P.pso[PP_PVIDEO]);
     gm = gm && P.pso[PP_GAMMA];
     fx = fx && (s_pp_half ? P.hpso[PP_FXAA] : P.pso[PP_FXAA]);
     sm = sm && smaa_prepare() && (!s_pp_half || P.hpso[PP_SM_BLEND]);
@@ -3221,10 +3249,10 @@ static void post_run(VkCommandBuffer cb, int k, VkImage *src, VkImageLayout *lay
     }
     post_gpu_read();
     /* Targets only while a setting needs them. */
-    if (!fx && !sm && !cas && !ov && !gm && !P.img[TG_AA].img && !P.img[TG_CAS].img
+    if (!fx && !sm && !cas && !ov && !gm && !odd && !P.img[TG_AA].img && !P.img[TG_CAS].img
             && !P.img[TG_EDGES].img && !P.img[TG_OVL].img && !P.img[TG_GAMMA].img
-            && !P.lut[0].img)
-        return;
+            && !P.img[TG_CONV].img && !P.lut[0].img)
+        return 1;
     if (!sm && (P.img[TG_EDGES].img || P.img[TG_WEIGHTS].img || P.lut[0].img)) {
         /* SMAA went off: its targets and tables go (the queue is idle first). */
         queue_idle();
@@ -3252,8 +3280,12 @@ static void post_run(VkCommandBuffer cb, int k, VkImage *src, VkImageLayout *lay
         queue_idle();
         nvk_image_free(&P.img[TG_GAMMA]);
     }
-    if (!fx && !sm && !cas && !ov && !gm)
-        return;
+    if (!odd && P.img[TG_CONV].img) {
+        queue_idle();
+        nvk_image_free(&P.img[TG_CONV]);
+    }
+    if (!fx && !sm && !cas && !ov && !gm && !odd)
+        return 1;
     /* After the backend's copy into the slot (earlier on the queue). */
     nvk_image_barrier(cb, slot->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL,
                       VK_IMAGE_LAYOUT_GENERAL);
@@ -3276,6 +3308,22 @@ static void post_run(VkCommandBuffer cb, int k, VkImage *src, VkImageLayout *lay
         cur_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         ran = 1;
     }
+    if (odd) {
+        float pk, pw, hw, sh, hl, p[4] = { 0 };
+        int srgb;
+        if (!(t = post_target(TG_CONV, slot->w, slot->h)))
+            return 0;
+        nv2a_host_hdr_levels(&pk, &pw, &hw);
+        nv2a_host_hdr_tone(&sh, &hl, &srgb);
+        p[0] = pw / 10000.0f;
+        p[1] = srgb ? 1.0f : 0.0f;
+        in[0] = cur;
+        inl[0] = cur_layout;
+        post_pass(cb, PP_CONV, t, 0, in, inl, 1, p);
+        cur = t;
+        cur_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        ran = 1;
+    }
     if (ov && pvideo_upload(cb, &pvf) && (t = post_target(TG_OVL, slot->w, slot->h)) != NULL) {
         /* The overlay's rectangle, display pixels, in the slot's uv: the
          * display is the presented surface's size (nv2a_pb_present_state),
@@ -3284,7 +3332,7 @@ static void post_run(VkCommandBuffer cb, int k, VkImage *src, VkImageLayout *lay
         float dw = (float)(pp->w ? pp->w : slot->w), dh = (float)(pp->h ? pp->h : slot->h);
         float fx_ = (float)(s_pp_frame_w ? s_pp_frame_w : slot->w) / (float)slot->w / dw;
         float fy_ = (float)(s_pp_frame_h ? s_pp_frame_h : slot->h) / (float)slot->h / dh;
-        float o[8];
+        float o[16];
         o[0] = (float)pvf.out_x * fx_;
         o[1] = (float)pvf.out_y * fy_;
         o[2] = (float)(pvf.out_x + pvf.out_w) * fx_;
@@ -3298,6 +3346,22 @@ static void post_run(VkCommandBuffer cb, int k, VkImage *src, VkImageLayout *lay
         in[1] = &P.ovl;
         inl[1] = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         s_pp_pc_bytes = 32;
+        if (s_pp_half) {                /* HDR_PVIDEO_GLSL's a and b, as hdr_flip_pass's */
+            float pk, pw, hw, sh, hl, sf, bl;
+            int srgb;
+            nv2a_host_hdr_levels(&pk, &pw, &hw);
+            nv2a_host_hdr_tone(&sh, &hl, &srgb);
+            nv2a_host_hdr_shape(&sf, &bl);
+            o[8] = pk / pw;
+            o[9] = pw / 10000.0f;
+            o[10] = hl;
+            o[11] = srgb ? 1.0f : 0.0f;
+            o[12] = sh;
+            o[13] = sf;
+            o[14] = bl / 10000.0f;
+            o[15] = hw / 10000.0f;
+            s_pp_pc_bytes = 64;
+        }
         post_pass(cb, PP_PVIDEO, t, 0, in, inl, 2, o);
         s_pp_pc_bytes = 16;
         cur = t;
@@ -3349,7 +3413,9 @@ static void post_run(VkCommandBuffer cb, int k, VkImage *src, VkImageLayout *lay
         nvk_image_to(cb, cur, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         *src = cur->img;
         *layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        *fmt = cur->format;
     }
+    return 1;
 }
 
 /* BO-110: the overlay's encode pipeline for the swapchain's format and
@@ -3485,8 +3551,12 @@ static struct nvk_image *ss_level(int i, VkFormat f, uint32_t w, uint32_t h)
         queue_idle();                   /* a present may still read it: rare */
         nvk_image_free(im);
     }
+    /* SAMPLED too: nvk_image_new always makes a view, and a view of an image
+     * with only transfer usage is invalid (VUID-VkImageViewCreateInfo-image-04441,
+     * DS2 windowed at 2560x1440 on the 4070). The levels are only blitted. */
     if (!im->img && !nvk_image_new(im, f, w, h, 1,
-                                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+                                   | VK_IMAGE_USAGE_SAMPLED_BIT,
                                    VK_IMAGE_ASPECT_COLOR_BIT))
         return NULL;
     return im;
@@ -3600,11 +3670,10 @@ int fbv_present(SDL_Window *win, int k, uint32_t fw, uint32_t fh, int filter,
     uint32_t idx = 0;
     int dw = 0, dh = 0, shot;
     VkResult r, pr;
-    int hdr;
+    int enc;                 /* the window takes PQ: the swapchain is HDR10 (or the test encode) */
     VkImage dimg;            /* where the frame is scaled to: the swapchain image, or s_hcomp */
     int new_frame;           /* a new game frame, not a redraw (frame pacing) */
     uint64_t t_call0;        /* the call's start, for the counters line */
-    int fmt_odd;             /* the slot is not in the swapchain's format (an HDR switch) */
 
     if (!C || gpu_gone())
         return 0;
@@ -3729,25 +3798,19 @@ int fbv_present(SDL_Window *win, int k, uint32_t fw, uint32_t fh, int filter,
             shot = 0;
     }
 
-    /* BO-110: the slot holds an HDR10 frame (the backend's map). */
-    hdr = (s_hdr_sc || hdr_test_encode()) && s_sc_view[idx] && s_slot[k].format == HDR_SLOT_FMT;
     /* Just after an HDR switch the slot still holds the frame in the other
-     * format until the next upload: an 8-bit sRGB frame in an HDR10
-     * swapchain is a full-white flash (1.0 is 10000 nits in PQ), a PQ frame
-     * in an sRGB one washed out. That one frame stays black (BO-207). */
-#if defined(_WIN32)
-    fmt_odd = s_slot[k].img && (s_hdr_sc || hdr_test_encode()) != (s_slot[k].format == HDR_SLOT_FMT);
-    if (fmt_odd) {
+     * kind, and with the title paused behind the settings no new one comes:
+     * post_run converts it (an 8-bit sRGB frame in an HDR10 swapchain is a
+     * full-white flash, 1.0 is 10000 nits in PQ; a PQ frame in an sRGB one
+     * washed out). The overlay goes by the window alone. */
+    enc = s_hdr_sc || hdr_test_encode();
+    if (s_slot[k].img && enc != (s_slot[k].format == HDR_SLOT_FMT)) {
         static int said;
-        if (said++ < 40)
-            fprintf(stderr, LOGP "HDR switch: flip %u shown black (the frame is still %s, the"
-                    " swapchain %s)\n", flip, s_slot[k].format == HDR_SLOT_FMT ? "HDR10" : "SDR",
-                    s_hdr_sc ? "HDR10" : "SDR");
+        if (said++ < 4)
+            fprintf(stderr, LOGP "HDR switch: flip %u converted (the frame is still %s, the"
+                    " swapchain %s)\n", flip, enc ? "SDR" : "HDR10", enc ? "HDR10" : "SDR");
     }
-#else
-    fmt_odd = 0;             /* Linux/Deck as merged (BO-110) */
-#endif
-    if (hdr)
+    if (enc && s_sc_view[idx])
         hdr_metadata();         /* sent only when a level changed (a settings change) */
     cb = s_cb[s_fi];
     vkResetCommandBuffer(cb, 0);
@@ -3791,7 +3854,7 @@ int fbv_present(SDL_Window *win, int k, uint32_t fw, uint32_t fh, int filter,
     rr.layerCount = 1;
     vkCmdClearColorImage(cb, s_sc_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &rr);
     dimg = s_sc_img[idx];
-    if (s_slot[k].img && s_slot[k].layout == VK_IMAGE_LAYOUT_GENERAL && fw && fh && !fmt_odd) {
+    if (s_slot[k].img && s_slot[k].layout == VK_IMAGE_LAYOUT_GENERAL && fw && fh) {
         struct nv2a_rect r2, sr;
         uint32_t sw = fw < s_slot[k].w ? fw : s_slot[k].w, sh = fh < s_slot[k].h ? fh : s_slot[k].h;
         int whole;
@@ -3804,12 +3867,14 @@ int fbv_present(SDL_Window *win, int k, uint32_t fw, uint32_t fh, int filter,
             VkImageBlit b;
             VkImage bsrc;
             VkImageLayout bsrc_layout;
+            VkFormat bsrc_fmt;
+            int shown;
             /* The post passes, if asked for, then the blit reads their last
              * target; else after the backend's copy into the slot (earlier on
              * the queue), and the clear above. */
             s_pp_frame_w = sw;
             s_pp_frame_h = sh;
-            post_run(cb, k, &bsrc, &bsrc_layout);
+            shown = post_run(cb, k, enc, &bsrc, &bsrc_layout, &bsrc_fmt);
             if (bsrc == s_slot[k].img)
                 nvk_image_barrier(cb, s_slot[k].img, VK_IMAGE_ASPECT_COLOR_BIT,
                                   VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
@@ -3830,7 +3895,7 @@ int fbv_present(SDL_Window *win, int k, uint32_t fw, uint32_t fh, int filter,
             b.dstOffsets[1].x = r2.x + r2.w;
             b.dstOffsets[1].y = r2.y + r2.h;
             b.dstOffsets[1].z = 1;
-            if (!lin || !ss_present(cb, bsrc, bsrc_layout, s_slot[k].format, &sr, dimg, &r2))
+            if (shown && (!lin || !ss_present(cb, bsrc, bsrc_layout, bsrc_fmt, &sr, dimg, &r2)))
                 vkCmdBlitImage(cb, bsrc, bsrc_layout, dimg,
                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b,
                                lin ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
@@ -3839,7 +3904,7 @@ int fbv_present(SDL_Window *win, int k, uint32_t fw, uint32_t fh, int filter,
 #if defined(XBOXRECOMP_HAVE_OVERLAY)
     /* The settings overlay, over the game's image and under the present
      * (overlay.h): a dynamic-rendering pass on the swapchain image. */
-    if (s_sc_view[idx] && xbox_OverlayWants() && !hdr && !fmt_odd) {
+    if (s_sc_view[idx] && xbox_OverlayWants() && !enc) {
         nvk_image_barrier(cb, dimg, VK_IMAGE_ASPECT_COLOR_BIT,
                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                           VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
@@ -3849,7 +3914,7 @@ int fbv_present(SDL_Window *win, int k, uint32_t fw, uint32_t fh, int filter,
                           VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     } else if (s_sc_view[idx] && xbox_OverlayWants() && hdr_overlay_ready()) {
-        /* BO-110: over an HDR10 frame: drawn apart, then encoded over it. */
+        /* BO-110: into an HDR10 window: drawn apart, then encoded over the frame. */
         struct nvk_image sw, *in1 = &s_hcomp;
         VkImageLayout inl = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         VkClearColorValue clear0;

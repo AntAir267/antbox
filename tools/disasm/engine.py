@@ -755,11 +755,22 @@ class DisasmEngine:
         if not data:
             return False
 
-        insns = list(self._cs.disasm(data, addr, count=2))
-        if len(insns) != 2:
+        insns = list(self._cs.disasm(data, addr, count=3))
+        # A thunk into a member subobject or a global object sets `this`
+        # first (after MisterAlex95/Xrecomp dabf778e, MIT; NOTICE):
+        #
+        #     mov ecx, [ecx + 8]          ; or mov ecx, [N]; add/sub ecx, imm
+        #     mov eax, [ecx]
+        #     jmp dword ptr [eax + 0x80]
+        #
+        # Half-Life 2's 0x00452AC0 and 0x00457420 are two, named only by a
+        # vtable without RTTI.
+        if len(insns) == 3 and self._is_this_adjust(insns[0]):
+            insns = insns[1:]
+        if len(insns) < 2:
             return False
 
-        load, dispatch = insns
+        load, dispatch = insns[:2]
         if load.mnemonic.lower() != "mov":
             return False
         try:
@@ -782,6 +793,24 @@ class DisasmEngine:
             return False
         # ...through the register the load just filled.
         return jmp_ops[0].mem.base == dst.reg and jmp_ops[0].mem.index == 0
+
+    @staticmethod
+    def _is_this_adjust(insn) -> bool:
+        """mov ecx, [ecx + N] / mov ecx, [N] / add ecx, imm / sub ecx, imm."""
+        try:
+            ops = insn.operands
+        except Exception:
+            return False
+        if (len(ops) != 2 or ops[0].type != CS_OP_REG
+                or ops[0].reg != x86_const.X86_REG_ECX):
+            return False
+        m = insn.mnemonic.lower()
+        if m == "mov":
+            src = ops[1]
+            return (src.type == CS_OP_MEM and src.mem.index == 0
+                    and src.mem.disp != 0
+                    and src.mem.base in (x86_const.X86_REG_ECX, 0))
+        return m in ("add", "sub") and ops[1].type == CS_OP_IMM
 
     def probes_as_prologue(self, addr: int) -> bool:
         """

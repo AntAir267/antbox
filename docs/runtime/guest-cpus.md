@@ -57,6 +57,33 @@ Several `RECOMP_DEBUG` switches go in one variable, comma-separated
 Tests: `tests/guest_turn_posix` (the token), `tests/guest_section` (the
 section is found).
 
+## Priorities on the pinned core: `RECOMP_DEBUG=thread_prio=1` (Linux)
+
+With the default pin, the guest threads share one host core under the
+host's own scheduler. On Windows that scheduler honours the priorities the
+title sets (`KeSetBasePriorityThread` reaches `SetThreadPriority`), so a
+higher-priority thread runs first. On POSIX the priority is only recorded:
+raising a thread needs privileges. So a low-priority thread that never
+blocks takes an equal share of the core from the title's other threads,
+where on the console it runs only while they all block. Maximum Chase's
+priority -2 counting thread is the case that showed it.
+
+`thread_prio=1` puts a guest thread the title sets to priority -2 or below
+(`THREAD_PRIORITY_LOWEST`, `_IDLE`) in `SCHED_IDLE`: the host runs it only
+when nothing else on the core can run. `thread_prio=2` also puts -1 at nice
+10. Normal and above are left alone. `RECOMP_THREAD_PRIO=1` works too, for
+scripts that set `RECOMP_DEBUG` themselves.
+
+Lowering needs no privilege, but going back up does: without
+`CAP_SYS_NICE`, a thread can leave `SCHED_IDLE` (or take its nice value back
+down) only if `RLIMIT_NICE` allows nice 0 (`ulimit -e` 20; most
+distributions default to 0). A thread the title raises again then stays
+lowered, and the log says so once per thread (`[THREAD] ... the host keeps
+it SCHED_IDLE`). The startup line says which case applies (`reversible` or
+`one-way`). Off by default. `cpu=one` has its own scheduler and ignores it.
+
+Test: `tests/thread_prio_posix`.
+
 # One guest CPU: `RECOMP_DEBUG=cpu=one`
 
 An opt-in second model, beside the one above (rtaranu/xboxrecomp's

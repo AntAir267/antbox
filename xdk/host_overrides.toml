@@ -8,6 +8,9 @@
 # when the bytes differ the function is not overridden (the report says so).
 # builds (optional): the XDK builds the entry was checked on; absent = any build whose code
 # passes the operand checks.
+# effects, test, differential: the replacement check (tools/replace_check; xdk/api_fast.toml says the
+# classes). differential: absent = test runs the handler against its lifted original; else why it
+# cannot (then test is the integration test that stands for it).
 
 # XAPI fibers (src/kernel/xapi_fiber.c). SwitchToFiber swaps the guest stack, which recompiled
 # code, whose return addresses live on the host stack, cannot follow: each fiber gets a host
@@ -18,6 +21,9 @@ name = "SwitchToFiber"
 handler = "xapi_fiber_switch"
 operands = [[0x00, "8B15"], [0x1F, "8B8A"]]
 checked = "XDK 5849 library code (signed from a library), 2026-12-09"
+effects = "external"
+test = "tests/xapi_fiber/test_main.c"
+differential = "no: the original swaps the guest stack, which recompiled code (its return addresses on the host stack) cannot follow; that is why the override exists"
 
 # DeleteFiber frees the fiber's host stack, then declines, so the recompiled body frees the
 # guest stack (MmDeleteKernelStack) as before.
@@ -25,3 +31,6 @@ checked = "XDK 5849 library code (signed from a library), 2026-12-09"
 name = "DeleteFiber"
 handler = "xapi_fiber_delete"
 checked = "XDK 5849 library code (signed from a library), 2026-12-09"
+effects = "external"
+test = "tests/xapi_fiber/test_main.c"
+differential = "no: it frees the fiber's host stack and declines; the recompiled body then runs as it would without it"

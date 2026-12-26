@@ -111,10 +111,10 @@ int main(void)
         check(r == 0 && t.fired == 1, "one interrupt per alarm, not one per look");
         check(next > base + 4000 * ms, "next match is the comparator's wrap");
         check(pmc_ptimer(), "latched until the DPC acks");
-        check(xbox_PtimerAck(&t, regs) == 0 && pmc_ptimer(),
+        check(xbox_PtimerAck(&t, regs, base + 30 * ms) == 0 && pmc_ptimer(),
               "no ack written: the bit stays");
         d3d_ack();
-        check(xbox_PtimerAck(&t, regs) == 1 && !pmc_ptimer()
+        check(xbox_PtimerAck(&t, regs, base + 30 * ms) == 1 && !pmc_ptimer()
               && !(R(NV2A_PTIMER_INTR_0) & 1), "the DPC's ack takes both words down");
     }
     {
@@ -130,7 +130,7 @@ int main(void)
         r += xbox_PtimerStep(&t, regs, base + 3 * ms, &next);
         check(r == 2 && pmc_ptimer(), "two alarms, DPC late: both fire into one latched bit");
         d3d_ack();
-        check(xbox_PtimerAck(&t, regs) == 1 && !pmc_ptimer(), "one ack clears it");
+        check(xbox_PtimerAck(&t, regs, base + 3 * ms) == 1 && !pmc_ptimer(), "one ack clears it");
     }
     {
         /* D3D placed the alarm from a TIME copy 3 ms old with a 1 ms delay:
@@ -150,6 +150,14 @@ int main(void)
         check(!r && next >= base + 2999 * ms, "alarm 3 s ahead waits for its time");
         r = xbox_PtimerStep(&t, regs, base + 3000 * ms, &next);
         check(r == 1, "and fires then");
+    }
+    {
+        /* 4.2 s ahead with the clock at 10 ms: not 85 ms behind it. */
+        reset(&t);
+        xbox_PtimerPublish(regs, 10 * ms);
+        d3d_set_alarm(4200 * ms);
+        r = xbox_PtimerStep(&t, regs, 10 * ms, &next);
+        check(!r && next > 4200 * ms && t.want_ns == next, "a long alarm right after start waits");
     }
     {
         /* Across TIME_0's wrap (every 2^32 ns). */
@@ -192,7 +200,7 @@ int main(void)
         d3d_set_alarm(target - now);
         for (; now < base + 10000 * ms; now += ms) {
             xbox_PtimerPublish(regs, now);
-            xbox_PtimerAck(&t, regs);
+            xbox_PtimerAck(&t, regs, now);
             if (xbox_PtimerStep(&t, regs, now, &next) && !pending) {
                 pending = 1;
                 dpc_at = now + (++n % 7 == 0 ? 9 * ms : 0);
@@ -206,12 +214,192 @@ int main(void)
                     refused++;              /* D3DERR: the chain is over */
                 else
                     d3d_set_alarm(target - now);
-                xbox_PtimerAck(&t, regs);   /* after the drain */
+                xbox_PtimerAck(&t, regs, now);   /* after the drain */
             }
         }
         printf("    %d ticks in 10 s, %d refused\n", ticks, refused);
         check(ticks >= 598 && ticks <= 600, "60 Hz callback chain: a tick every period");
         check(refused == 0, "60 Hz callback chain: never refused, never stops");
+    }
+
+    {
+        /* The alarm a callback writes is known as soon as the DPCs are done,
+         * and to another thread before the timer thread looks. */
+        reset(&t);
+        xbox_PtimerPublish(regs, base);
+        check(!xbox_PtimerNews(&t, regs), "no alarm: no news");
+        d3d_set_alarm(3 * ms);
+        check(xbox_PtimerNews(&t, regs), "a first alarm is news");
+        xbox_PtimerStep(&t, regs, base + 1 * ms, &next);
+        check(!xbox_PtimerNews(&t, regs), "taken in: no longer");
+        xbox_PtimerStep(&t, regs, base + 3 * ms, &next);
+        d3d_ack();
+        check(xbox_PtimerNews(&t, regs), "an ack is news");
+        xbox_PtimerPublish(regs, base + 3 * ms);
+        d3d_set_alarm(3 * ms);
+        xbox_PtimerAck(&t, regs, base + 3 * ms);
+        check(next > base + 4000 * ms, "the time given before the DPC is the old alarm's");
+        next = xbox_PtimerPeek(&t, regs, base + 3 * ms);
+        check(next <= base + 6 * ms && next >= base + 6 * ms - 32, "a peek after it gives the new one's");
+        check(t.fired == 1, "a peek raises nothing");
+    }
+    {
+        /* Why a chain ended: each part of the lateness in turn, then none.
+         * late[]: ms the alarm is seen, raised and serviced after it could be. */
+        static const struct { int seen, raised, serviced, why; const char *what; } c[] = {
+            { 9, 0, 0, XBOX_PTIMER_END_SEEN, "refused: the alarm was seen late" },
+            { 0, 9, 1, XBOX_PTIMER_END_RAISED, "refused: the timer thread was late" },
+            { 0, 1, 9, XBOX_PTIMER_END_SERVICED, "refused: serviced late" },
+            { 0, 0, 1, XBOX_PTIMER_END_TITLE, "on time and no new alarm: the title's choice" },
+        };
+        unsigned i, k;
+        for (i = 0; i < sizeof c / sizeof *c; i++) {
+            uint64_t now = base;
+            int why;
+            reset(&t);
+            for (k = 0; k < 4; k++) {
+                const int last = k == 3;
+                xbox_PtimerPublish(regs, now);
+                d3d_set_alarm(5 * ms);
+                if (!last || !c[i].seen)
+                    xbox_PtimerStep(&t, regs, now, &next);
+                now += 5 * ms;
+                if (last) now += (uint64_t)(c[i].seen + c[i].raised) * ms;
+                xbox_PtimerStep(&t, regs, now, &next);
+                if (last) now += (uint64_t)c[i].serviced * ms;
+                d3d_ack();
+                xbox_PtimerAck(&t, regs, now);
+            }
+            why = xbox_PtimerEnded(&t, regs, now - 1000);   /* a clock read before the ack */
+            if (!why)
+                why = xbox_PtimerEnded(&t, regs, now + 10 * ms);
+            check(why == XBOX_PTIMER_END_NONE, "not judged at once");
+            why = xbox_PtimerEnded(&t, regs, now + 60 * ms);
+            check(why == c[i].why, c[i].what);
+            check(!xbox_PtimerEnded(&t, regs, now + 200 * ms), "said once");
+        }
+        reset(&t);
+        xbox_PtimerPublish(regs, base);
+        d3d_set_alarm(5 * ms);
+        xbox_PtimerStep(&t, regs, base + 20 * ms, &next);
+        d3d_ack();
+        xbox_PtimerAck(&t, regs, base + 20 * ms);
+        check(!xbox_PtimerEnded(&t, regs, base + 200 * ms), "a one-shot, however late, is no chain");
+    }
+    {
+        /* D3D clears the status bit when it sets up, before any alarm. */
+        reset(&t);
+        xbox_PtimerPublish(regs, base);
+        d3d_ack();
+        d3d_set_alarm(3 * ms);
+        check(xbox_PtimerNews(&t, regs), "a first alarm after a stray ack is news");
+        r = xbox_PtimerStep(&t, regs, base + 3 * ms, &next);
+        check(r == 1 && !xbox_PtimerAck(&t, regs, base + 3 * ms) && pmc_ptimer(),
+              "and the stray ack does not take its interrupt down");
+        /* The same with an alarm behind it: the ack lands after the timer
+         * thread's own look for one, with the next alarm already due. */
+        d3d_ack();
+        xbox_PtimerAck(&t, regs, base + 4 * ms);
+        d3d_ack();
+        xbox_PtimerPublish(regs, base + 4 * ms);
+        d3d_set_alarm(0);
+        r = xbox_PtimerStep(&t, regs, base + 5 * ms, &next);
+        check(r == 1 && !xbox_PtimerAck(&t, regs, base + 5 * ms) && pmc_ptimer(),
+              "nor one written between two alarms");
+    }
+    {
+        /* The second callback refused: one step is a chain. */
+        reset(&t);
+        xbox_PtimerPublish(regs, base);
+        d3d_set_alarm(3 * ms);
+        xbox_PtimerStep(&t, regs, base, &next);
+        xbox_PtimerStep(&t, regs, base + 3 * ms, &next);
+        xbox_PtimerPublish(regs, base + 3 * ms);
+        d3d_ack();
+        d3d_set_alarm(3 * ms);
+        xbox_PtimerStep(&t, regs, base + 3 * ms, &next);
+        xbox_PtimerStep(&t, regs, base + 6 * ms, &next);
+        d3d_ack();
+        xbox_PtimerAck(&t, regs, base + 10 * ms);
+        check(xbox_PtimerEnded(&t, regs, base + 70 * ms) == XBOX_PTIMER_END_SERVICED,
+              "refused at the second callback: seen");
+    }
+    {
+        /* TIME up to 1 ms old when an alarm is placed: 3, 5.2, 9 ms for 3, 6, 9,
+         * and the last callback at 12.4 refuses 12. */
+        static const uint64_t us[] = { 3000, 5200, 9000 };
+        uint64_t now = base;
+        unsigned k;
+        reset(&t);
+        for (k = 0; k < 3; k++) {
+            xbox_PtimerPublish(regs, now);
+            d3d_set_alarm(base + us[k] * 1000 - now);
+            xbox_PtimerStep(&t, regs, now, &next);
+            now = base + us[k] * 1000;
+            xbox_PtimerStep(&t, regs, now, &next);
+            d3d_ack();
+            if (k == 2) now = base + 12400 * 1000;
+            xbox_PtimerAck(&t, regs, now);
+        }
+        check(xbox_PtimerEnded(&t, regs, now + 60 * ms) == XBOX_PTIMER_END_SERVICED,
+              "TIME's age does not hide a refusal");
+        /* A 2 ms chain, alarms at 1.04 and 4 ms, refused at 6.01. */
+        reset(&t);
+        xbox_PtimerPublish(regs, base);
+        d3d_set_alarm(1040 * 1000);
+        xbox_PtimerStep(&t, regs, base, &next);
+        xbox_PtimerStep(&t, regs, base + 1040 * 1000, &next);
+        d3d_ack();
+        d3d_set_alarm(4 * ms);
+        xbox_PtimerStep(&t, regs, base + 1100 * 1000, &next);
+        xbox_PtimerStep(&t, regs, base + 4 * ms, &next);
+        d3d_ack();
+        xbox_PtimerAck(&t, regs, base + 6010 * 1000);
+        check(xbox_PtimerEnded(&t, regs, base + 70 * ms) == XBOX_PTIMER_END_SERVICED,
+              "nor in a 2 ms chain");
+    }
+    {
+        /* Alarms at 100 and 104 ms, serviced at 107.5; another thread arms
+         * 108 and the timer thread only looks at 165: not refused. */
+        reset(&t);
+        xbox_PtimerPublish(regs, base);
+        d3d_set_alarm(100 * ms);
+        xbox_PtimerStep(&t, regs, base, &next);
+        xbox_PtimerStep(&t, regs, base + 100 * ms, &next);
+        xbox_PtimerPublish(regs, base + 100 * ms);
+        d3d_ack();
+        d3d_set_alarm(4 * ms);
+        xbox_PtimerStep(&t, regs, base + 100 * ms, &next);
+        xbox_PtimerStep(&t, regs, base + 104 * ms, &next);
+        d3d_ack();
+        xbox_PtimerAck(&t, regs, base + 107500 * 1000);
+        d3d_set_alarm(8 * ms);
+        check(!xbox_PtimerEnded(&t, regs, base + 165 * ms), "an alarm already written is no refusal");
+        r = xbox_PtimerStep(&t, regs, base + 165 * ms, &next);
+        check(r == 1 && t.chain == 2, "and it carries the chain on");
+    }
+    {
+        /* An alarm that replaces one whose DPC has not run starts afresh. */
+        uint64_t now = base;
+        unsigned k;
+        reset(&t);
+        for (k = 0; k < 3; k++) {
+            xbox_PtimerPublish(regs, now);
+            d3d_set_alarm(5 * ms);
+            xbox_PtimerStep(&t, regs, now, &next);
+            now += 5 * ms;
+            xbox_PtimerStep(&t, regs, now, &next);
+            if (k < 2) { d3d_ack(); xbox_PtimerAck(&t, regs, now); }
+        }
+        xbox_PtimerPublish(regs, now);
+        d3d_set_alarm(85 * ms);
+        xbox_PtimerStep(&t, regs, now + 1 * ms, &next);
+        d3d_ack();
+        xbox_PtimerAck(&t, regs, now + 2 * ms);
+        xbox_PtimerStep(&t, regs, now + 85 * ms, &next);
+        d3d_ack();
+        xbox_PtimerAck(&t, regs, now + 91 * ms);
+        check(!xbox_PtimerEnded(&t, regs, now + 200 * ms), "a replaced alarm does not take over the old chain");
     }
 
     printf("nv2a_ptimer: %s\n", failures ? "FAILED" : "all passed");

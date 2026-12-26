@@ -94,6 +94,24 @@ class VcallThunkTest(unittest.TestCase):
                           + b"\x90" * 8)
         self.assertFalse(eng.probes_as_vcall_thunk(va))
 
+    # Sweep 2026-12-13 L115 (after MisterAlex95/Xrecomp dabf778e, MIT): a
+    # thunk that sets `this` first.
+    def test_this_adjusting_thunks_are_recognised(self):
+        for adjust in ("8b4908",            # mov ecx, [ecx+8]
+                       "8b0df0c18000",      # mov ecx, [0x0080C1F0]
+                       "83c104",            # add ecx, 4
+                       "81e9f0000000"):     # sub ecx, 0xF0
+            eng, va = _engine(bytes.fromhex(adjust) + THUNK + b"\x90" * 8)
+            self.assertTrue(eng.probes_as_vcall_thunk(va), adjust)
+
+    def test_other_leading_instructions_are_not_an_adjustment(self):
+        for lead in ("8b4a08",              # mov ecx, [edx+8]: not this
+                     "8b09",                # mov ecx, [ecx]: that is the load
+                     "83c204",              # add edx, 4
+                     "90"):                 # nop
+            eng, va = _engine(bytes.fromhex(lead) + THUNK + b"\x90" * 8)
+            self.assertFalse(eng.probes_as_vcall_thunk(va), lead)
+
     def test_non_executable_section_is_rejected(self):
         eng, va = _engine(THUNK + b"\x90" * 8, executable=False)
         self.assertFalse(eng.probes_as_vcall_thunk(va))

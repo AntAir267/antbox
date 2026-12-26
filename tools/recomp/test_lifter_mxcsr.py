@@ -47,7 +47,7 @@ class MxcsrLiftTest(unittest.TestCase):
             Lifter().lift_instruction(
                 _insn("ldmxcsr", "dword ptr [esp + 4]",
                       [Operand(type="mem", mem_base="esp", mem_disp=4, mem_size=4)])),
-            ["g_mxcsr = MEM32(esp + 4); /* ldmxcsr dword ptr [esp + 4] */"],
+            ["recomp_ldmxcsr(MEM32(esp + 4)); /* ldmxcsr dword ptr [esp + 4] */"],
         )
 
     def test_neither_changes_eflags(self):

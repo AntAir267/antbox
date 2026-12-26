@@ -144,6 +144,33 @@ int main(void)
     CloseHandle(g_ev);
     CloseHandle(g_other);
 
+    /* 8: wait-all takes all or nothing (sweep L201). Two auto-reset events,
+     * one set: the wait-all times out and leaves the set one set; a
+     * semaphore unit is not taken either. */
+    {
+        HANDLE a = CreateEventW(NULL, FALSE, TRUE, NULL);
+        HANDLE b = CreateEventW(NULL, FALSE, FALSE, NULL);
+        HANDLE sem = CreateSemaphoreW(NULL, 1, 1, NULL);
+        HANDLE ab[2], sb[2];
+        DWORD r;
+        ab[0] = a; ab[1] = b;
+        sb[0] = sem; sb[1] = b;
+        r = WaitForMultipleObjects(2, ab, TRUE, 50);
+        snprintf(d, sizeof d, "returned %lu", (unsigned long)r);
+        check(r == WAIT_TIMEOUT, "wait-all with one of two set times out", d);
+        check(WaitForSingleObject(a, 0) == WAIT_OBJECT_0,
+              "and leaves the set auto-reset event set", NULL);
+        r = WaitForMultipleObjects(2, sb, TRUE, 50);
+        check(r == WAIT_TIMEOUT && WaitForSingleObject(sem, 0) == WAIT_OBJECT_0,
+              "a semaphore's unit is not taken by a wait-all that fails", NULL);
+        SetEvent(a); SetEvent(b);
+        r = WaitForMultipleObjects(2, ab, TRUE, 50);
+        check(r == WAIT_OBJECT_0 && WaitForSingleObject(a, 0) == WAIT_TIMEOUT
+                  && WaitForSingleObject(b, 0) == WAIT_TIMEOUT,
+              "with both set it returns and takes both", NULL);
+        CloseHandle(a); CloseHandle(b); CloseHandle(sem);
+    }
+
     printf("\n%s: %d failure(s)\n", failures ? "FAIL" : "PASS", failures);
     return failures ? 1 : 0;
 }

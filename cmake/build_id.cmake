@@ -8,12 +8,22 @@
 # Without git, or outside a repository (a source archive, a copy made for a
 # build on another machine): the first line of <repository>/BUILD_COMMIT when
 # whoever made the copy left one there, else "unknown".
+# A copy without its own .git inside another repository (a game that vendors
+# these files) is outside one too: git would walk up and name the game's commit.
 set(_id "unknown")
 find_program(_git git)
 if(_git)
     execute_process(COMMAND ${_git} -C "${SRC}" rev-parse --short=10 HEAD
         OUTPUT_VARIABLE _rev OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET RESULT_VARIABLE _rc)
-    if(_rc EQUAL 0 AND _rev)
+    execute_process(COMMAND ${_git} -C "${SRC}" rev-parse --show-toplevel
+        OUTPUT_VARIABLE _top OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    get_filename_component(_src_real "${SRC}" REALPATH)
+    get_filename_component(_top_real "${_top}" REALPATH)
+    if(CMAKE_HOST_WIN32)        # the same folder, whatever the letters' case
+        string(TOLOWER "${_src_real}" _src_real)
+        string(TOLOWER "${_top_real}" _top_real)
+    endif()
+    if(_rc EQUAL 0 AND _rev AND _top AND _top_real STREQUAL _src_real)
         execute_process(COMMAND ${_git} -C "${SRC}" rev-parse --abbrev-ref HEAD
             OUTPUT_VARIABLE _branch OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
         execute_process(COMMAND ${_git} -C "${SRC}" status --porcelain --untracked-files=no

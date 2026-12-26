@@ -20,7 +20,8 @@
 extern "C" {
 #endif
 
-enum nvk_stage { NVK_STAGE_VERTEX = 0, NVK_STAGE_FRAGMENT = 1, NVK_STAGE_COMPUTE = 2 };
+enum nvk_stage { NVK_STAGE_VERTEX = 0, NVK_STAGE_FRAGMENT = 1, NVK_STAGE_COMPUTE = 2,
+                 NVK_STAGE_GEOMETRY = 3 };
 
 /* SPIR-V for `src`: *words and *n point into the cache (valid for the life of
  * the process). Returns 1, or 0 with the compiler's log in err. Compiles
@@ -43,6 +44,14 @@ void nvk_glsl_stats(uint64_t *hits, uint64_t *compiles);
  * the float controls it has, unless RECOMP_DEBUG=vsh_fc=0, and
  * RECOMP_DEBUG=vsh_exact. Both backends draw with these. */
 unsigned nvk_vsh_glsl_flags(void);
+
+/* The geometry shader of a W-buffered draw with a polygon offset slope: each
+ * triangle's own offset (nv2a_wbuf_slope, the same steps in double) added to
+ * the depth its vertices carry, everything else passed on. `clip`: the
+ * vertex programs write clip distances (D3D8_GLSL_CLIP_RANGE). Its inputs
+ * are nv2a_vp_consts, pp holding the draw's numbers (nv2a_vp_consts_fill).
+ * The source is built once and kept; NULL without the device features. */
+const char *nvk_wbuf_gs_glsl(int clip);
 
 #ifdef __cplusplus
 }

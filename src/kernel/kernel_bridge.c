@@ -43,6 +43,7 @@
 #include "xbox_memory_layout.h"
 #include "recomp_icall_feedback.h"
 #include "xbox_crash.h"
+#include "xbox_seh.h"
 #include <stdio.h>
 #ifndef _WIN32
 #include <pthread.h>
@@ -195,6 +196,12 @@ static uint32_t kernel_data_va_for_ordinal(ULONG ordinal)
     case  64: return XBOX_KERNEL_DATA_BASE + KDATA_IO_COMPLETION_TYPE;
     case  70: return XBOX_KERNEL_DATA_BASE + KDATA_IO_DEVICE_TYPE;
     case  71: return XBOX_KERNEL_DATA_BASE + KDATA_FILE_OBJ_TYPE;
+    /* KeInterruptTime and KeSystemTime are KSYSTEM_TIME variables, not
+     * functions: XAPI's GetTickCount-style readers load the export's
+     * address from the thunk and read it. As function bridges the thunk
+     * held a synthetic VA, and a read got whatever lies there. */
+    case 120: return XBOX_KERNEL_DATA_BASE + KDATA_INTERRUPT_TIME;
+    case 154: return XBOX_KERNEL_DATA_BASE + KDATA_SYSTEM_TIME;
     case 156: return XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT;
     case 157: return XBOX_KERNEL_DATA_BASE + KDATA_TIME_INCREMENT;
     case 164: return XBOX_KERNEL_DATA_BASE + KDATA_LAUNCH_DATA_PAGE;
@@ -239,9 +246,10 @@ static void kernel_data_init(void)
     BRIDGE_MEM16(XBOX_KERNEL_DATA_BASE + KDATA_KRNL_VERSION + 4) = 5849;
     BRIDGE_MEM16(XBOX_KERNEL_DATA_BASE + KDATA_KRNL_VERSION + 6) = 0;
 
-    /* KeTickCount (ordinal 156) - initialized to current tick count.
-     * A background thread in main.c updates this every ~1ms. */
-    BRIDGE_MEM32(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT) = xbox_GuestTickCount();
+    /* KeTickCount (156), KeInterruptTime (120) and KeSystemTime (154), from
+     * the guest's clocks; the ke-tick thread (xbox_memory_layout.c) keeps
+     * them current every millisecond. */
+    xbox_KeTimeDataUpdate();
 
     /* LaunchDataPage (ordinal 164).
      *
@@ -696,6 +704,12 @@ unsigned long xbox_log_ms(void)
 }
 
 static void bridge_write_handle(uint32_t handle_va, HANDLE h);
+/* Named events, semaphores and mutants (below, after the handle table). */
+enum { NAMED_EVENT = 1, NAMED_SEMAPHORE, NAMED_MUTANT };
+static uint32_t named_open_existing(uint32_t oa_va, int kind, uint32_t handle_va,
+                                    int create);
+static void named_created(uint32_t oa_va, int kind, HANDLE h);
+static void named_closed(HANDLE h);
 
 /* ── Guest thread objects ─────────────────────────────────
  *
@@ -830,10 +844,13 @@ static void thobj_unref(uint32_t va)
 
 /* The thread has ended: publish ExitStatus, then SignalState, then drop the
  * thread's own reference. */
+static void gapc_forget(uint32_t key);
+
 static void thobj_exit(uint32_t va, uint32_t status)
 {
     if (!va)
         return;
+    gapc_forget(va);
     BRIDGE_MEM32(va + THOBJ_EXIT_STATUS) = status;
     InterlockedExchange((volatile LONG *)XBOX_TO_NATIVE(va + THOBJ_SIGNAL), 1);
     thobj_unref(va);
@@ -891,9 +908,10 @@ static uint32_t thobj_current(void)
         HANDLE self = NULL;
 
         g_thread_obj_va = thobj_alloc();
-        /* The POSIX shim duplicates a thread it did not create to the
-         * current-thread pseudo-handle, which would name whoever used it,
-         * so that one is not kept. */
+        /* A shim that duplicates a thread it did not create to the
+         * current-thread pseudo-handle (the POSIX one did, before
+         * self_thread_object) would name whoever used it, so that one is
+         * not kept. */
         if (g_thread_obj_va
                 && DuplicateHandle(GetCurrentProcess(), GetCurrentThread(),
                                    GetCurrentProcess(), &self, 0, FALSE,
@@ -945,6 +963,37 @@ static void bridge_run_thread_inline(recomp_func_t fn, uint32_t ctx1,
     g_seh_ebp = seh;
 }
 
+/* A spawned thread's TIB and TLS block (xbox_AllocThreadTib), given back when
+ * it ends. Kept: a title that starts a thread per load or sound left one live
+ * block behind each time, and each may hold the whole of a big freed block
+ * (heap_split off). */
+static RECOMP_TLS uint32_t g_thread_tib;
+
+/* The last guest work of a spawned thread, on both its ways out. */
+static void worker_end(uint32_t status)
+{
+    uint32_t tib = g_thread_tib, obj = g_thread_obj_va;
+
+    if (tib && recomp_env_int(RENV_TIB_FREE, 1)) {
+        /* A handle may keep the object alive: its TlsData does not go on
+         * pointing into the block. */
+        if (obj) {
+            uint32_t off = BRIDGE_MEM32(obj + 0x28) - tib;
+            if (off < xbox_HeapBlockSize(tib))
+                BRIDGE_MEM32(obj + 0x28) = 0;
+        }
+    } else {
+        tib = 0;
+    }
+    thobj_exit(obj, status);
+    g_thread_obj_va = 0;
+    g_thread_tib = 0;
+    if (tib) {
+        g_fs_base = 0;      /* not the main thread's: irql_publish writes there */
+        xbox_HeapFree(tib);
+    }
+}
+
 static DWORD WINAPI bridge_thread_main(LPVOID param)
 {
     struct bridge_thread_start *s = (struct bridge_thread_start *)param;
@@ -968,6 +1017,7 @@ static DWORD WINAPI bridge_thread_main(LPVOID param)
     xbox_WakeGuestThread(s->obj_va);
     {
         uint32_t tib = xbox_AllocThreadTib();
+        g_thread_tib = tib;
         if (tib)
             g_fs_base = tib;
         else
@@ -1002,8 +1052,7 @@ static DWORD WINAPI bridge_thread_main(LPVOID param)
     g_thread_stack_top = 0;
     /* The kernel's thread startup ends a returning routine with
      * PsTerminateSystemThread(STATUS_SUCCESS). */
-    thobj_exit(g_thread_obj_va, 0);
-    g_thread_obj_va = 0;
+    worker_end(0);
     return 0;
 }
 
@@ -1208,14 +1257,25 @@ static void bridge_PsCreateSystemThreadEx(void)
                     return;
                 }
 
-                stack_top = xbox_AllocThreadStack();
+                stack_top = xbox_AllocThreadStack(STACK_ARG(2));  /* KernelStackSize */
 
                 if (!stack_top) {
-                    fprintf(stderr, "  [KERNEL] PsCreateSystemThreadEx: out of "
-                            "thread stacks, running worker 0x%08X inline\n",
-                            start_routine);
+                    /* No guest memory for its stack: the create fails and
+                     * nothing runs (STATUS_INSUFFICIENT_RESOURCES when
+                     * MmCreateKernelStack fails: Cxbx-Reloaded's
+                     * PsCreateSystemThreadEx, GPL, read only; the console's
+                     * own kernel [guess: the same]). It used
+                     * to run the worker inline here, on its creator, which
+                     * deadlocks a creator that then waits on it
+                     * (xbox_AllocThreadStack). */
+                    fprintf(stderr, "  [KERNEL] PsCreateSystemThreadEx: no guest "
+                            "memory for worker 0x%08X's stack: "
+                            "STATUS_INSUFFICIENT_RESOURCES\n", start_routine);
                     fflush(stderr);
-                    bridge_run_thread_inline(fn, start_context1, start_context2);
+                    if (xbox_handle_ptr)
+                        BRIDGE_MEM32(xbox_handle_ptr) = 0;
+                    g_eax = 0xC000009Au;        /* STATUS_INSUFFICIENT_RESOURCES */
+                    return;
                 } else {
                     bridge_spawn_guest_thread(fn, start_context1, start_context2,
                                               stack_top, start_routine,
@@ -1251,6 +1311,10 @@ static int  bridge_handle_is_async(uint32_t token);
  * referenced by tagged 32-bit tokens. */
 static void   bridge_write_handle(uint32_t handle_va, HANDLE h);
 static HANDLE bridge_take_handle(uint32_t token);
+/* Guest file objects; defined after the handle table. */
+static int    fobj_token_closed(uint32_t token, HANDLE h);
+static HANDLE bridge_peek_handle(uint32_t token);
+static void   bridge_close_token(uint32_t raw_handle);
 
 static void bridge_NtClose(void)
 {
@@ -1261,17 +1325,31 @@ static void bridge_NtClose(void)
         fflush(stderr);
     }
 
+    bridge_close_token(raw_handle);
+    g_eax = 0; /* STATUS_SUCCESS */
+}
+
+static void bridge_close_token(uint32_t raw_handle)
+{
     bridge_forget_async_handle(raw_handle);
     thobj_detach_token(raw_handle);
 
     /* Close real handles but skip fake/synthetic ones */
     if (raw_handle && raw_handle != 0xDEAD0001u && raw_handle != 0xBEEF0010u
             && !(raw_handle >= 0xDEAD0100u && raw_handle < 0xDEAD0110u)) {   /* symbolic links */
+        /* A file object still referenced (or still open through a
+         * duplicate) keeps its host handle; it is closed at the object's
+         * end (Guest file objects). Its mapping goes before the token is
+         * freed, so a token handed out again never meets the old object. */
+        int keep = fobj_token_closed(raw_handle, bridge_peek_handle(raw_handle));
         HANDLE h = bridge_take_handle(raw_handle);
-        if (h && h != INVALID_HANDLE_VALUE)
+        if (keep)
+            h = NULL;
+        if (h && h != INVALID_HANDLE_VALUE) {
+            named_closed(h);   /* a named object's last handle drops its name */
             xbox_NtClose(h);   /* finishes a pending file overwrite first */
+        }
     }
-    g_eax = 0; /* STATUS_SUCCESS */
 }
 
 /* ── MmAllocateContiguousMemory (ordinal 165) ─────────────
@@ -1371,8 +1449,12 @@ static void bridge_MmAllocateContiguousMemoryEx(void)
      * it wants and highest = lowest + size - 1, then requires
      * 0x80000000 | lowest back. Satisfying that from the heap fails the assert
      * and leaves its whole memory map wrong.
+     *
+     * Pages that are taken or past the window are not claimed: the general
+     * path below then tries what else the range allows, or refuses.
      */
-    if (low && high >= low && (high - low + 1) <= size + 0x1000) {
+    if (low && high >= low && (uint64_t)(high - low) + 1 <= (uint64_t)size + 0x1000
+            && xbox_ContiguousClaim(XBOX_PHYSICAL_MIRROR_BASE + low, size)) {
         xbox_va = XBOX_PHYSICAL_MIRROR_BASE + low;
         contig_protect(xbox_va, size, 0x04);   /* writable for the zeroing */
 
@@ -1382,8 +1464,6 @@ static void bridge_MmAllocateContiguousMemoryEx(void)
          * are "allocated" but full of garbage. */
         memset((void *)((uintptr_t)xbox_va + g_xbox_mem_offset), 0, size);
         contig_protect(xbox_va, size, prot);
-        /* Keep the arena from handing the same pages to someone else. */
-        xbox_ContiguousClaim(xbox_va, size);
 
         if (KERNEL_LOG_ON_HALF()) {
             fprintf(stderr, "  [KERNEL] MmAllocateContiguousMemoryEx: size=%u "
@@ -1444,6 +1524,37 @@ static void bridge_MmFreeContiguousMemory(void)
     g_eax = 0;
 }
 
+/* A title that raised its map (xbox_SetMapSize) without asking for the
+ * reservation table (xbox_SetReservationTable), at a request the table would
+ * have answered differently: said once per kind of request, so its port can
+ * see whether the table would gain it anything. Changes nothing. */
+enum { RSV_MISS_QUERY, RSV_MISS_FIXED, RSV_MISS_BIG, RSV_MISS_COMMIT, RSV_MISS_FREE };
+
+static void reserve_table_missed(int kind, uint32_t va, uint32_t size)
+{
+    static const char *const what[] = {
+        "a query above RAM", "a reserve at an address above RAM",
+        "a reserve the heap could not hold", "a commit above RAM outside the heap",
+        "a free above RAM outside the heap" };
+    static volatile LONG said[5];
+
+    if (InterlockedCompareExchange(&said[kind], 0, 0) || g_xbox_map_size <= g_xbox_total_ram || xbox_ReservationTableOn())
+        return;
+    if (kind != RSV_MISS_BIG && (va < g_xbox_total_ram || va >= 0x7FFE0000u))
+        return;
+    /* The heap's part: the same either way. Not by looking for the block: that
+     * takes the heap's lock, which these calls did not take before, and a
+     * thread stopped inside it would hang this one. */
+    if ((kind == RSV_MISS_COMMIT || kind == RSV_MISS_FREE) && va < xbox_HeapEnd())
+        return;
+    if (InterlockedExchange(&said[kind], 1))
+        return;
+    fprintf(stderr, "  [KERNEL] reservation table off (xbox_SetReservationTable):"
+            " %s, 0x%08X size %u, called from 0x%08X, would be answered"
+            " differently with it\n", what[kind], va, size, g_xbox_kernel_caller);
+    fflush(stderr);
+}
+
 /* ── NtAllocateVirtualMemory (ordinal 184) ────────────────
  * NTSTATUS NtAllocateVirtualMemory(PVOID *BaseAddress, ULONG ZeroBits,
  *     PULONG AllocationSize, ULONG AllocationType, ULONG Protect)
@@ -1471,6 +1582,23 @@ static void bridge_NtAllocateVirtualMemory(void)
         g_eax = 0xC0000045u; /* STATUS_INVALID_PAGE_PROTECTION */
         return;
     }
+
+    /* Above RAM with the reservation table on: it answers. */
+    if (base_hint && xbox_ReservationTableOn()
+            && (xbox_ReserveOwns(base_hint) || xbox_ReserveOwns(base_hint + size - 1)
+                || (base_hint >= g_xbox_total_ram && (alloc_type & 0x2000)))) {
+        g_eax = (alloc_type & 0x2000)
+            ? xbox_ReservePlace(&base_hint, &size, (alloc_type & 0x1000) != 0, protect)
+            : xbox_ReserveCommit(&base_hint, &size, protect);
+        if (g_eax == 0) {
+            BRIDGE_MEM32(base_ptr) = base_hint;
+            BRIDGE_MEM32(size_ptr) = size;
+        }
+        return;
+    }
+    if (base_hint)
+        reserve_table_missed((alloc_type & 0x2000) ? RSV_MISS_FIXED : RSV_MISS_COMMIT,
+                             base_hint, size);
 
     /*
      * Xbox NtAllocateVirtualMemory supports two modes:
@@ -1517,7 +1645,10 @@ static void bridge_NtAllocateVirtualMemory(void)
     if (base_hint != 0 && (alloc_type & 0x2000) == 0) {
         /* MEM_COMMIT only, on an already-reserved region.
          * The memory is already committed by our bump allocator.
-         * Don't change the base address - just return success. */
+         * Don't change the base address - just return success. Pages the title
+         * made read-only or no-access get the protection asked for, as on NT:
+         * they stayed unwritable after a commit that said it had worked. */
+        xbox_HeapReprotect(base_hint, size, protect);
         if (KERNEL_LOG_ON()) {
             fprintf(stderr, "  [KERNEL] → MEM_COMMIT on existing region 0x%08X, no-op\n", base_hint);
             fflush(stderr);
@@ -1553,8 +1684,38 @@ static void bridge_NtAllocateVirtualMemory(void)
      * Engine 2's FMallocXbox indexes its pools by address bits 16-23; a pool
      * on a 4 KB boundary straddles two slots and frees hit the wrong pool. */
     uint32_t va_align = base_hint ? 4096u : 0x10000u;
-    uint32_t xbox_va = xbox_HeapAlloc(size, va_align);
+    /* And it takes whole 64 KB granules: the console's allocation
+     * granularity is 64 KB for the region, not only for its base, so the
+     * next kernel-chosen region starts on a granule of its own. Two 68 KB
+     * reserves took 0x11000 each and the second began inside the first's
+     * last granule -- the same pool-slot clash as above. The caller is told
+     * the page-rounded size, as on NT (dimitris-lagos d04f15d0, MIT, the
+     * granule half). [verified: NT's allocation granularity is 64 KB,
+     * SYSTEM_INFO.dwAllocationGranularity] [guess: the Xbox kernel's MM
+     * keeps it, as the 64 KB-aligned bases above suggest] */
+    uint32_t span = base_hint ? (size + 0xFFFu) & ~0xFFFu
+                              : (size + 0xFFFFu) & ~0xFFFFu;
+    if (span < size) {                       /* rounding wrapped 4 GB */
+        g_eax = 0xC0000017u;
+        return;
+    }
+    size = (size + 0xFFFu) & ~0xFFFu;
+    uint32_t xbox_va = xbox_HeapAlloc(span, va_align);
+    if (!xbox_va && (alloc_type & 0x2000) && !(alloc_type & 0x1000)
+            && xbox_ReservationTableOn()) {
+        /* All of it from the table, or a refusal: never cut down, which is
+         * what made a title write past what it was given. */
+        uint32_t rb = 0, rs = size;
+
+        g_eax = xbox_ReservePlace(&rb, &rs, 0, protect);
+        if (g_eax == 0) {
+            if (base_ptr) BRIDGE_MEM32(base_ptr) = rb;
+            if (size_ptr) BRIDGE_MEM32(size_ptr) = rs;
+        }
+        return;
+    }
     if (!xbox_va && (alloc_type & 0x2000) && !(alloc_type & 0x1000)) {
+        reserve_table_missed(RSV_MISS_BIG, 0, size);
         /* A pure reservation too big for the heap. Take it from the mapped
          * space above RAM, where it costs no heap and the pages are distinct.
          *
@@ -1566,7 +1727,7 @@ static void bridge_NtAllocateVirtualMemory(void)
          * live heap. Granting the full range is both more honest and less
          * damaging. Returns 0 unless the title asked for a mapping larger than
          * RAM, so nothing changes for titles that did not. */
-        xbox_va = xbox_ReserveAlloc(size, va_align);
+        xbox_va = xbox_ReserveAlloc(span, va_align);
         if (xbox_va) {
             fprintf(stderr, "  [KERNEL] NtAllocateVirtualMemory: reserve of %u"
                             " granted at 0x%08X above RAM\n", size, xbox_va);
@@ -1574,9 +1735,11 @@ static void bridge_NtAllocateVirtualMemory(void)
         }
     }
     if (!xbox_va && (alloc_type & 0x2000) && !(alloc_type & 0x1000)) {
-        uint32_t want = size;
+        uint32_t want = span;
         while (want > 0x10000 && !xbox_va) {
             want /= 2;
+            if (!base_hint)                  /* still whole granules */
+                want = (want + 0xFFFFu) & ~0xFFFFu;
             xbox_va = xbox_HeapAlloc(want, va_align);
         }
         if (xbox_va) {
@@ -1646,6 +1809,16 @@ static void bridge_NtQueryVirtualMemory(void)
         g_eax = 0xC000000Du;               /* STATUS_INVALID_PARAMETER */
         return;
     }
+
+    if (base_va >= g_xbox_total_ram && xbox_ReservationTableOn()) {
+        uint32_t info[7], k;
+
+        g_eax = xbox_ReserveQuery(base_va, info);
+        for (k = 0; g_eax == 0 && k < 7; k++)
+            BRIDGE_MEM32(info_va + 4 * k) = info[k];
+        return;
+    }
+    reserve_table_missed(RSV_MISS_QUERY, base_va, 0);
 
     BRIDGE_MEM32(info_va + 0x00) = page_base;          /* BaseAddress */
     BRIDGE_MEM32(info_va + 0x04) = page_base;          /* AllocationBase */
@@ -1730,6 +1903,16 @@ static void bridge_NtFreeVirtualMemory(void)
         return;
     }
 
+    if (xbox_ReserveOwns(base)) {
+        g_eax = xbox_ReserveFree(&base, &size, free_type == BRIDGE_MEM_RELEASE);
+        if (g_eax == 0) {
+            BRIDGE_MEM32(base_ptr) = base;
+            BRIDGE_MEM32(size_ptr) = size;
+        }
+        return;
+    }
+    reserve_table_missed(RSV_MISS_FREE, base, size);
+
     /* Only the dynamic heap and the reservations above RAM are ever handed
      * out by the allocate bridge. Anything lower is the image or the stacks,
      * and zeroing it on a stray request would be far worse than refusing. */
@@ -1766,12 +1949,22 @@ static void bridge_NtFreeVirtualMemory(void)
         releases++;
     } else {
         /* FreeSize 0 means "the whole region from here". */
-        if (!size)
+        if (!size) {
             size = xbox_HeapBlockSize(page_base);
+            if (xbox_ReservationTableOn())
+                base = page_base;           /* what the size is counted from */
+        }
+        /* From the heap's part into the table's: neither side's to decommit. */
+        if (size && xbox_ReservationTableOn()
+                && ((uint64_t)base + size > mapped || xbox_ReserveOwns(base + size - 1))) {
+            g_eax = 0xC000001Au;                /* STATUS_UNABLE_TO_FREE_VM */
+            return;
+        }
         end = (uint32_t)(((uint64_t)base + size + 0xFFFu) & ~(uint64_t)0xFFFu);
         if (end > mapped || end < page_base)
             end = mapped;
         size = end - page_base;
+        xbox_HeapReprotect(page_base, size, 0x04);   /* writable for the zeroing */
         if (size)
             memset(XBOX_TO_NATIVE(page_base), 0, size);
         decommits++;
@@ -2253,7 +2446,14 @@ static void bridge_NtCreateEvent(void)
     /* Use local HANDLE to avoid 8-byte write to 4-byte Xbox memory slot.
      * On x64, HANDLE is 8 bytes but Xbox expects 4-byte handles. */
     HANDLE local_handle = NULL;
-    NTSTATUS status = xbox_NtCreateEvent(
+    NTSTATUS status;
+    uint32_t named = named_open_existing(obj_attr_ptr, NAMED_EVENT, handle_ptr, 1);
+
+    if (named != 0xFFFFFFFFu) {          /* a name that exists (see above) */
+        g_eax = named;
+        return;
+    }
+    status = xbox_NtCreateEvent(
         &local_handle,
         XBOX_TO_NATIVE(obj_attr_ptr),
         event_type, initial_state);
@@ -2261,6 +2461,8 @@ static void bridge_NtCreateEvent(void)
     if (handle_ptr) {
         bridge_write_handle(handle_ptr, local_handle);
     }
+    if (status >= 0)
+        named_created(obj_attr_ptr, NAMED_EVENT, local_handle);
 
     /* The token the guest got, not the host HANDLE: cut to 32 bits, a host
      * pointer reads like a bad guest handle (MM3, 2026-11-24). */
@@ -2312,6 +2514,7 @@ static void bridge_KeSetEvent(void)
         h = XBOX_TO_NATIVE(guest_va);
     if (h) {
         xbox_WakeSignalBegin(h);
+        xbox_CpuSignalBegin(h);
         if (sh) {
             g_eax = (uint32_t)ke_event_store(guest_va, h, 1);   /* the header with it */
         } else {
@@ -2327,6 +2530,14 @@ static void bridge_KeSetEvent(void)
         g_eax = 0;
 }
 
+/* Guest APCs (defined below, with the I/O dispatcher). */
+static int gapc_wait_enter(uint32_t wait_mode, uint32_t alertable);
+static uint32_t gapc_wait_leave(uint32_t status, uint32_t wait_mode, uint32_t alertable);
+static HANDLE gapc_alert_event(uint32_t wait_mode, uint32_t alertable,
+                               uint32_t timeout_ptr, int all);
+static uint32_t gapc_alertable_wait(const HANDLE *h, uint32_t n, HANDLE wake,
+                                    uint32_t timeout_ptr);
+
 /* ── KeWaitForSingleObject (ordinal 159) ─────────────────── */
 static void bridge_KeWaitForSingleObject(void)
 {
@@ -2335,20 +2546,31 @@ static void bridge_KeWaitForSingleObject(void)
     uint32_t wait_mode = STACK_ARG(2);
     uint32_t alertable = STACK_ARG(3);
     uint32_t timeout_ptr = STACK_ARG(4);
-    HANDLE h;
+    HANDLE h, wake = gapc_alert_event(wait_mode, alertable, timeout_ptr, 0);
+    int apc, resolved = 1;
 
+    if ((apc = gapc_wait_enter(wait_mode, alertable)) >= 0) {
+        g_eax = (uint32_t)apc;
+        return;
+    }
     h = ke_event_shadow(object);
     ke_event_sync_for_wait(object, h);
     if (!h)
         h = bridge_resolve_handle(object);
-    if (!h)
+    if (!h) {
         h = XBOX_TO_NATIVE(object);
+        resolved = 0;
+    }
 
     xbox_WakeWaitBegin(h, g_xbox_kernel_caller);
-    g_eax = (uint32_t)xbox_KeWaitForSingleObject(
-        h, wait_reason, wait_mode,
-        (BOOLEAN)alertable, XBOX_TO_NATIVE(timeout_ptr));
+    if (wake && resolved)
+        g_eax = gapc_alertable_wait(&h, 1, wake, timeout_ptr);
+    else
+        g_eax = (uint32_t)xbox_KeWaitForSingleObject(
+            h, wait_reason, wait_mode,
+            (BOOLEAN)alertable, XBOX_TO_NATIVE(timeout_ptr));
     xbox_WakeWaitEnd();
+    g_eax = gapc_wait_leave(g_eax, wait_mode, alertable);
     /* A satisfied wait on a synchronization (auto-reset) event took it. */
     if (g_eax == 0 && ke_is_event(object, h) && BRIDGE_MEM8(object) == 1)
         ke_event_mirror(object, h, 0);
@@ -2366,7 +2588,14 @@ static void bridge_NtWaitForSingleObject(void)
     HANDLE   handle      = bridge_resolve_handle(STACK_ARG(0));
     uint32_t alertable   = STACK_ARG(1);
     uint32_t timeout_ptr = STACK_ARG(2);
+    int apc;
 
+    /* A kernel-mode wait (Cxbx-Reloaded's NtWaitForSingleObject passes
+     * KernelMode on): kernel APCs and alerts, no user APCs. */
+    if ((apc = gapc_wait_enter(KernelMode, alertable)) >= 0) {
+        g_eax = (uint32_t)apc;
+        return;
+    }
     xbox_WakeWaitBegin(handle, g_xbox_kernel_caller);
     g_eax = (uint32_t)xbox_NtWaitForSingleObject(
         handle, (BOOLEAN)alertable, XBOX_TO_NATIVE(timeout_ptr));
@@ -2392,6 +2621,7 @@ static void bridge_NtSetEvent(void)
     HANDLE   handle = bridge_resolve_handle(STACK_ARG(0));
     uint32_t prev   = STACK_ARG(1);
     xbox_WakeSignalBegin(handle);
+    xbox_CpuSignalBegin(handle);
     g_eax = (uint32_t)xbox_NtSetEvent(handle, XBOX_TO_NATIVE(prev));
     /* A guest thread of higher priority that waited on it runs first. */
     if (g_eax == 0) {
@@ -2409,6 +2639,7 @@ static void bridge_NtPulseEvent(void)
 {
     HANDLE handle = bridge_resolve_handle(STACK_ARG(0));
     if (handle) {
+        xbox_CpuSignalBegin(handle);
         PulseEvent(handle);
         xbox_CpuSignalled(handle, 0, 1);    /* EVENT_INCREMENT (cpu=one) */
     }
@@ -2440,11 +2671,23 @@ static void bridge_NtWaitForSingleObjectEx(void)
         fflush(stderr);
     }
 
+    HANDLE wake = gapc_alert_event(wait_mode, alertable, timeout_ptr, 0);
+    {
+        int apc = gapc_wait_enter(wait_mode, alertable);
+        if (apc >= 0) {
+            g_eax = (uint32_t)apc;
+            return;
+        }
+    }
     xbox_WakeWaitBegin(handle, g_xbox_kernel_caller);
-    g_eax = (uint32_t)xbox_NtWaitForSingleObjectEx(
-        handle, (KPROCESSOR_MODE)wait_mode, (BOOLEAN)alertable,
-        XBOX_TO_NATIVE(timeout_ptr));
+    if (wake && handle)
+        g_eax = gapc_alertable_wait(&handle, 1, wake, timeout_ptr);
+    else
+        g_eax = (uint32_t)xbox_NtWaitForSingleObjectEx(
+            handle, (KPROCESSOR_MODE)wait_mode, (BOOLEAN)alertable,
+            XBOX_TO_NATIVE(timeout_ptr));
     xbox_WakeWaitEnd();
+    g_eax = gapc_wait_leave(g_eax, wait_mode, alertable);
 }
 
 /* ── MmQueryAddressProtect (ordinal 179) ─────────────────── */
@@ -2491,12 +2734,20 @@ static void bridge_NtWaitForMultipleObjectsEx(void)
     uint32_t alertable   = STACK_ARG(4);
     uint32_t timeout_ptr = STACK_ARG(5);
 
-    (void)wait_mode;
     HANDLE   handles[MAXIMUM_WAIT_OBJECTS];
+    HANDLE   wake;
     uint32_t i;
+    int apc;
 
     if (count == 0 || count > MAXIMUM_WAIT_OBJECTS || !handles_va) {
         g_eax = 0xC000000Du;             /* STATUS_INVALID_PARAMETER */
+        return;
+    }
+    /* Room for the APC event beside them; WaitType 0 is WaitAll. */
+    wake = count < MAXIMUM_WAIT_OBJECTS
+         ? gapc_alert_event(wait_mode, alertable, timeout_ptr, wait_type == 0) : NULL;
+    if ((apc = gapc_wait_enter(wait_mode, alertable)) >= 0) {
+        g_eax = (uint32_t)apc;
         return;
     }
     for (i = 0; i < count; i++)
@@ -2514,9 +2765,13 @@ static void bridge_NtWaitForMultipleObjectsEx(void)
         }
     }
 
-    g_eax = (uint32_t)xbox_NtWaitForMultipleObjectsEx(
-        count, handles, wait_type, (BOOLEAN)alertable,
-        XBOX_TO_NATIVE(timeout_ptr));
+    if (wake)
+        g_eax = gapc_alertable_wait(handles, count, wake, timeout_ptr);
+    else
+        g_eax = (uint32_t)xbox_NtWaitForMultipleObjectsEx(
+            count, handles, wait_type, (BOOLEAN)alertable,
+            XBOX_TO_NATIVE(timeout_ptr));
+    g_eax = gapc_wait_leave(g_eax, wait_mode, alertable);
 }
 
 /*
@@ -2581,6 +2836,340 @@ static void callback_regs_restore(const CallbackRegs *r, int keep_eax)
     g_ebp = r->ebp; g_seh_ebp = r->seh_ebp;
 }
 
+/* ── Guest APCs ─────────────────────────────────────────────────────────
+ *
+ * An APC runs on the thread it was queued to, and a user-mode one only when
+ * that thread is in an alertable wait in user mode: KeDelayExecutionThread,
+ * KeWaitFor*, NtWaitForSingleObjectEx, NtWaitForMultipleObjectsEx with
+ * Alertable TRUE and WaitMode UserMode (XAPI's SleepEx, WaitFor*Ex and
+ * the completion wait of ReadFileEx all ask for that). Every pending one
+ * runs, in the order queued, and the wait returns STATUS_USER_APC without
+ * waiting; XAPI's SleepEx turns that into WAIT_IO_COMPLETION and goes round
+ * again on STATUS_ALERTED. A kernel-mode APC runs at once when queued to
+ * the calling thread, else at that thread's next wait. [ReactOS
+ * KiCheckAlertability / KiDeliverApc; Cxbx-Reloaded EmuKrnlKe.cpp
+ * TestForAlertPending and EmuKrnlKi.cpp KiInsertQueueApc / KiExecuteApc,
+ * ideas only (GPL); its NtQueueApcThread names Metal Slug 3 as the title
+ * that needs it.]
+ *
+ * Before this: NtQueueApcThread and KeInsertQueueApc dropped the APC, and a
+ * file request's completion routine ran inside NtReadFile, before the call
+ * returned -- a title that marks a request pending after issuing it, then
+ * waits alertably for the routine to clear the mark, waited for ever
+ * (DR-147).
+ *
+ * Queues are per guest thread object (the KTHREAD stand-in, fs:[0x28]); a
+ * thread that has none (a host thread calling in) is keyed by its host id
+ * with the low bit set, which no object VA has. A thread blocked in an
+ * alertable user-mode KeDelayExecutionThread (SleepEx(INFINITE, TRUE), the
+ * usual APC worker) is woken by an APC queued from another thread through
+ * an event of its own; an object wait sees such an APC when it next waits. */
+#define GAPC_THREADS 64
+#define GAPC_DEPTH   64
+#define KAPC_APC_MODE   0x02u     /* nxdk xboxkrnl.h KAPC */
+#define KAPC_INSERTED   0x03u
+#define KAPC_THREAD     0x04u
+#define KAPC_KERNEL_RT  0x10u
+#define KAPC_RUNDOWN_RT 0x14u
+#define KAPC_NORMAL_RT  0x18u
+#define KAPC_NORMAL_CTX 0x1Cu
+#define KAPC_SYSARG1    0x20u
+#define KAPC_SYSARG2    0x24u
+#ifndef STATUS_USER_APC
+#define STATUS_USER_APC ((NTSTATUS)0x000000C0L)
+#endif
+
+recomp_func_t recomp_lookup_kernel(uint32_t xbox_va);
+
+typedef struct { uint32_t routine, a1, a2, a3, kapc; } GuestApc;
+typedef struct {
+    uint32_t key;                     /* 0: free */
+    uint32_t head[2], n[2];           /* [0] kernel mode, [1] user mode */
+    GuestApc q[2][GAPC_DEPTH];
+    HANDLE   wake;                    /* set at every insert */
+} GapcThread;
+static GapcThread s_gapc[GAPC_THREADS];
+static volatile LONG s_gapc_lock, s_gapc_pending;
+
+static void gapc_lock(void)
+{
+    while (InterlockedCompareExchange(&s_gapc_lock, 1, 0) != 0)
+        SwitchToThread();
+}
+
+static void gapc_unlock(void) { InterlockedExchange(&s_gapc_lock, 0); }
+
+static uint32_t gapc_self(void)
+{
+    return g_thread_obj_va ? g_thread_obj_va
+                           : (((uint32_t)GetCurrentThreadId() << 1) | 1u);
+}
+
+/* A thread's queues, made on first use when create. Lock held. */
+static GapcThread *gapc_find(uint32_t key, int create)
+{
+    GapcThread *fr = NULL;
+    int i;
+
+    for (i = 0; i < GAPC_THREADS; i++) {
+        if (s_gapc[i].key == key)
+            return &s_gapc[i];
+        if (!s_gapc[i].key && !fr)
+            fr = &s_gapc[i];
+    }
+    if (!create || !fr)
+        return NULL;
+    fr->key = key;
+    fr->head[0] = fr->head[1] = fr->n[0] = fr->n[1] = 0;
+    return fr;
+}
+
+/* The thread has ended: what was queued to it is dropped (an APC never
+ * outlives its thread on the console either). */
+static void gapc_forget(uint32_t key)
+{
+    GapcThread *t;
+
+    if (!key)
+        return;
+    gapc_lock();
+    t = gapc_find(key, 0);
+    if (t) {
+        InterlockedExchangeAdd(&s_gapc_pending, -(LONG)(t->n[0] + t->n[1]));
+        t->key = 0;
+        t->n[0] = t->n[1] = 0;
+    }
+    gapc_unlock();
+}
+
+static HANDLE gapc_wake_event(uint32_t key)
+{
+    GapcThread *t;
+    HANDLE ev = NULL, made = NULL;
+
+    gapc_lock();
+    t = gapc_find(key, 1);
+    if (t)
+        ev = t->wake;
+    gapc_unlock();
+    if (ev || !t)
+        return ev;
+    made = CreateEventW(NULL, FALSE, FALSE, NULL);
+    gapc_lock();
+    t = gapc_find(key, 1);
+    if (t && !t->wake) {
+        t->wake = made;
+        made = NULL;
+    }
+    ev = t ? t->wake : NULL;
+    gapc_unlock();
+    if (made)
+        CloseHandle(made);
+    return ev;
+}
+
+/* 1 when queued; 0 when that thread's queue is full or there is no room. */
+static int gapc_insert(uint32_t key, int user, const GuestApc *a)
+{
+    GapcThread *t;
+    HANDLE ev = NULL;
+    int ok = 0;
+
+    gapc_lock();
+    t = gapc_find(key, 1);
+    if (t && t->n[user] < GAPC_DEPTH) {
+        t->q[user][(t->head[user] + t->n[user]) % GAPC_DEPTH] = *a;
+        t->n[user]++;
+        InterlockedIncrement(&s_gapc_pending);
+        ev = t->wake;
+        ok = 1;
+    }
+    gapc_unlock();
+    if (ev)
+        SetEvent(ev);
+    if (!ok) {
+        static int said;
+        if (said++ < 4) {
+            fprintf(stderr, "  [KERNEL] APC 0x%08X for thread 0x%08X dropped:"
+                    " its queue is full\n", a->routine, key);
+            fflush(stderr);
+        }
+    }
+    return ok;
+}
+
+static int gapc_pop(uint32_t key, int user, GuestApc *out)
+{
+    GapcThread *t;
+    int got = 0;
+
+    if (InterlockedCompareExchange(&s_gapc_pending, 0, 0) == 0)
+        return 0;
+    gapc_lock();
+    t = gapc_find(key, 0);
+    if (t && t->n[user]) {
+        *out = t->q[user][t->head[user]];
+        t->head[user] = (t->head[user] + 1) % GAPC_DEPTH;
+        t->n[user]--;
+        InterlockedDecrement(&s_gapc_pending);
+        got = 1;
+        /* The KAPC leaves the queue before its routines run, so one may
+         * insert it again from them. */
+        if (out->kapc)
+            BRIDGE_MEM8(out->kapc + KAPC_INSERTED) = 0;
+    }
+    gapc_unlock();
+    return got;
+}
+
+/* A guest routine (or a kernel export's thunk, as XAPI's ReadFileEx passes
+ * NtUserIoApcDispatcher) called stdcall with n arguments on this thread's
+ * stack; the registers the caller's code holds are put back after. */
+static void gapc_call(uint32_t routine, int n, const uint32_t *args)
+{
+    recomp_func_t fn = recomp_lookup(routine);
+    CallbackRegs saved;
+    int i;
+
+    if (!fn) fn = recomp_lookup_manual(routine);
+    if (!fn) fn = recomp_lookup_kernel(routine);
+    if (!fn) {
+        fprintf(stderr, "  [KERNEL] APC routine 0x%08X not in dispatch\n", routine);
+        fflush(stderr);
+        return;
+    }
+    callback_regs_save(&saved);
+    for (i = n; i-- > 0; ) {
+        g_esp -= 4; BRIDGE_MEM32(g_esp) = args[i];
+    }
+    g_esp -= 4; BRIDGE_MEM32(g_esp) = 0;    /* return address */
+    fn();
+    callback_regs_restore(&saved, 0);
+}
+
+static void gapc_run(const GuestApc *a)
+{
+    if (a->kapc) {
+        /* KernelRoutine(Apc, &NormalRoutine, &NormalContext, &SystemArgument1,
+         * &SystemArgument2), which may change any of them, then
+         * NormalRoutine(NormalContext, SystemArgument1, SystemArgument2). */
+        uint32_t k = a->kapc, kr = BRIDGE_MEM32(k + KAPC_KERNEL_RT), nr;
+        if (kr) {
+            uint32_t args[5] = { k, k + KAPC_NORMAL_RT, k + KAPC_NORMAL_CTX,
+                                 k + KAPC_SYSARG1, k + KAPC_SYSARG2 };
+            gapc_call(kr, 5, args);
+        }
+        nr = BRIDGE_MEM32(k + KAPC_NORMAL_RT);
+        if (nr) {
+            uint32_t args[3] = { BRIDGE_MEM32(k + KAPC_NORMAL_CTX),
+                                 BRIDGE_MEM32(k + KAPC_SYSARG1),
+                                 BRIDGE_MEM32(k + KAPC_SYSARG2) };
+            gapc_call(nr, 3, args);
+        }
+    } else {
+        uint32_t args[3] = { a->a1, a->a2, a->a3 };
+        gapc_call(a->routine, 3, args);
+    }
+}
+
+/* Every APC of that mode pending for this thread; how many ran. */
+static int gapc_deliver(int user)
+{
+    uint32_t key = gapc_self();
+    GuestApc a;
+    int n = 0;
+
+    while (gapc_pop(key, user, &a)) {
+        gapc_run(&a);
+        n++;
+    }
+    return n;
+}
+
+/* At a wait's start: kernel APCs, then, for an alertable user-mode wait,
+ * the user ones. STATUS_USER_APC when any of those ran (the wait is not
+ * made), else -1. */
+static int gapc_wait_enter(uint32_t wait_mode, uint32_t alertable)
+{
+    if (InterlockedCompareExchange(&s_gapc_pending, 0, 0) == 0)
+        return -1;
+    gapc_deliver(0);
+    if ((alertable & 0xFFu) && (wait_mode & 0xFFu) == UserMode && gapc_deliver(1))
+        return (int)STATUS_USER_APC;
+    return -1;
+}
+
+/* After a wait the host ended as alerted: an APC queued meanwhile. */
+static uint32_t gapc_wait_leave(uint32_t status, uint32_t wait_mode, uint32_t alertable)
+{
+    if (status == (uint32_t)STATUS_ALERTED && (alertable & 0xFFu)
+            && (wait_mode & 0xFFu) == UserMode && gapc_deliver(1))
+        return (uint32_t)STATUS_USER_APC;
+    return status;
+}
+
+/* An object wait that is alertable, in user mode and may block (L212 of the
+ * 2026-12-13 sweep; Xrecomp f143e54f, MIT, the idea): the thread's APC
+ * event, reset, for the wait to take beside its objects, so that an APC
+ * queued from another thread ends it (STATUS_USER_APC) as on the console,
+ * where KiInsertQueueApc unwaits an alertable user-mode waiter
+ * [ReactOS KiInsertQueueApc / KiUnwaitThread, idea only]. Only
+ * KeDelayExecutionThread had this; an object wait saw such an APC only at
+ * its next wait. Reset before the caller looks at the queue: an APC
+ * queued after the look sets it again. NULL -- no event -- for a wait for
+ * all (it ends on no single signal), a zero timeout, and on the one guest
+ * CPU or a time-warped clock, as for the delay. */
+static HANDLE gapc_alert_event(uint32_t wait_mode, uint32_t alertable,
+                               uint32_t timeout_ptr, int all)
+{
+    HANDLE wake;
+
+    if (!(alertable & 0xFFu) || (wait_mode & 0xFFu) != UserMode || all)
+        return NULL;
+    if (timeout_ptr && !(BRIDGE_MEM32(timeout_ptr) | BRIDGE_MEM32(timeout_ptr + 4)))
+        return NULL;
+    if (xbox_CpuOne() || xbox_TimeWarpOn())
+        return NULL;
+    wake = gapc_wake_event(gapc_self());
+    if (wake)
+        ResetEvent(wake);
+    return wake;
+}
+
+/* Wait for any of n host objects or the APC event. The objects' own result
+ * (STATUS_WAIT_0 + i, abandoned, timeout); STATUS_USER_APC when the event
+ * ended it and an APC ran. A wake with nothing queued (the APC was taken
+ * by a wait between) waits again. */
+static uint32_t gapc_alertable_wait(const HANDLE *h, uint32_t n, HANDLE wake,
+                                    uint32_t timeout_ptr)
+{
+    HANDLE all[MAXIMUM_WAIT_OBJECTS];
+    uint32_t st, i;
+
+    for (i = 0; i < n; i++)
+        all[i] = h[i];
+    all[n] = wake;
+    for (;;) {
+        st = (uint32_t)xbox_NtWaitForMultipleObjectsEx(
+            n + 1, all, 1 /* WaitAny */, TRUE, XBOX_TO_NATIVE(timeout_ptr));
+        if (st != n)
+            return gapc_wait_leave(st, UserMode, 1);
+        if (gapc_deliver(1))
+            return (uint32_t)STATUS_USER_APC;
+        ResetEvent(wake);
+        if (gapc_deliver(1))
+            return (uint32_t)STATUS_USER_APC;
+    }
+}
+
+/* A file request's ApcRoutine(ApcContext, IoStatusBlock, 0), queued to the
+ * thread that made the request. */
+static void gapc_queue_io(uint32_t routine, uint32_t context, uint32_t iostatus)
+{
+    GuestApc a = { routine, context, iostatus, 0, 0 };
+    gapc_insert(gapc_self(), 1, &a);
+}
+
 static void bridge_NtUserIoApcDispatcher(void)
 {
     uint32_t apc_context = STACK_ARG(0);
@@ -2621,11 +3210,39 @@ static void bridge_KeDelayExecutionThread(void)
     uint32_t wait_mode    = STACK_ARG(0);
     uint32_t alertable    = STACK_ARG(1);
     uint32_t interval_ptr = STACK_ARG(2);
+    int user = (alertable & 0xFFu) && (wait_mode & 0xFFu) == UserMode;
+    HANDLE wake = NULL;
+    int apc;
 
-
+    /* An alertable user-mode delay (SleepEx(ms, TRUE)) waits on its thread's
+     * APC event, so an APC queued from another thread ends it early. Its
+     * reset comes before the queue is looked at: an APC queued after the
+     * look sets it again. Not on the one guest CPU or a time-warped clock,
+     * whose delays the scheduler and the guest clock keep (kernel_cpu.c,
+     * host_time.h); there an APC from elsewhere waits for the next wait. */
+    if (user && interval_ptr && (BRIDGE_MEM32(interval_ptr) | BRIDGE_MEM32(interval_ptr + 4))
+            && !xbox_CpuOne() && !xbox_TimeWarpOn()
+            && (wake = gapc_wake_event(gapc_self())) != NULL)
+        ResetEvent(wake);
+    if ((apc = gapc_wait_enter(wait_mode, alertable)) >= 0) {
+        g_eax = (uint32_t)apc;
+        return;
+    }
+    if (wake) {
+        uint32_t st = (uint32_t)xbox_NtWaitForSingleObjectEx(
+            wake, UserMode, TRUE, XBOX_TO_NATIVE(interval_ptr));
+        if (st == (uint32_t)STATUS_TIMEOUT)
+            g_eax = 0;                       /* the delay ran its length */
+        else if (st == 0)                    /* woken: an APC was queued */
+            g_eax = gapc_deliver(1) ? (uint32_t)STATUS_USER_APC : 0;
+        else
+            g_eax = gapc_wait_leave(st, wait_mode, alertable);
+        return;
+    }
     g_eax = (uint32_t)xbox_KeDelayExecutionThread(
         (KPROCESSOR_MODE)wait_mode, (BOOLEAN)alertable,
         XBOX_TO_NATIVE(interval_ptr));
+    g_eax = gapc_wait_leave(g_eax, wait_mode, alertable);
 }
 
 /* ── KeBugCheck (ordinal 95) / KeBugCheckEx (96) ─────────── */
@@ -2679,6 +3296,7 @@ static void bridge_MmSetAddressProtect(void)
     uint32_t prot = STACK_ARG(2);
 
     xbox_MmSetAddressProtect(XBOX_TO_NATIVE(addr), size, prot);
+    xbox_HeapNoteProtect(addr, size, prot);
     g_eax = 0;
 }
 
@@ -2772,8 +3390,7 @@ static void bridge_PsTerminateSystemThread(void)
          * to do it. */
         xbox_FreeThreadStack(g_thread_stack_top);
         g_thread_stack_top = 0;
-        thobj_exit(g_thread_obj_va, exit_status);
-        g_thread_obj_va = 0;
+        worker_end(exit_status);
         ExitThread(exit_status);
     }
 }
@@ -2812,6 +3429,8 @@ static void bridge_HalReadSMCTrayState(void)
  * mattered for anything here yet; when it does, the upgrade is a real queue
  * drained by the thread that lowered IRQL, not a second call site.
  */
+static void kernel_ptimer_time_for_dpc(void);
+
 /* Run a DPC's deferred routine on the calling thread.
  *
  * VOID DeferredRoutine(PKDPC, PVOID Context, PVOID Arg1, PVOID Arg2),
@@ -2827,6 +3446,8 @@ static int kernel_run_dpc(uint32_t dpc_va, uint32_t arg1, uint32_t arg2,
 {
     uint32_t routine, context;
     recomp_func_t fn;
+
+    kernel_ptimer_time_for_dpc();
 
     if (!dpc_va)
         return 0;
@@ -3847,11 +4468,86 @@ static volatile uint8_t *kernel_nv2a_regs(void)
     return &BRIDGE_MEM8(XBOX_NV2A_REG_BASE);
 }
 
+/* TIME, now. Two threads store it (ke-tick, and whichever runs a DPC); the
+ * clock is read inside the lock, so it never goes back. Wait for the other one
+ * rather than skip: it may have been held up before its store, and a DPC that
+ * read the old TIME could write the alarm it already had, which is no news. */
+void xbox_PtimerPublishNow(void)
+{
+    static volatile LONG busy;
+
+    while (InterlockedCompareExchange(&busy, 1, 0))
+        Sleep(0);
+    xbox_PtimerPublish(kernel_nv2a_regs(), xbox_GuestNowNs());
+    InterlockedExchange(&busy, 0);
+}
+
+/* Before a DPC, once a title uses the alarm: its callback places the next one
+ * at TIME + delay, and from ke-tick's copy (a millisecond old, more on a busy
+ * host) that came out early by the copy's age. */
+static void kernel_ptimer_time_for_dpc(void)
+{
+    /* The published word: a DPC can run on any thread. */
+    if (InterlockedCompareExchange(&g_ptimer.state, 0, 0) & 2)
+        xbox_PtimerPublishNow();
+}
+
 /* The DPC's ack, after a drain. */
 static void kernel_ptimer_ack(void)
 {
     if (g_ptimer.owned)
-        xbox_PtimerAck(&g_ptimer, kernel_nv2a_regs());
+        xbox_PtimerAck(&g_ptimer, kernel_nv2a_regs(), xbox_GuestNowNs());
+}
+
+/* RECOMP_TRACE=ptimer. Times are in ms on the guest clock. The alarm's own time
+ * is D3D's TIME copy plus the delay asked for, so good to about 1 ms. */
+static void kernel_ptimer_event(int ev, uint64_t now, const XboxPtimer *t)
+{
+    static const char *const name[] = { "armed", "raised", "serviced", "ended" };
+    const uint64_t want = ev == XBOX_PTIMER_EV_END ? t->last_want_ns : t->want_ns;
+
+    fprintf(stderr, "[PTIMER] %-8s at %.3f, for %.3f (%+.3f), chain %u, period %.3f\n",
+            name[ev], (double)now / 1e6, (double)want / 1e6,
+            ((double)now - (double)want) / 1e6, t->chain, (double)t->period_ns / 1e6);
+}
+
+/* A chain of timer callbacks that stopped because a callback came after its
+ * own next time: D3D refuses that time, as on the console, and the title's
+ * tick is over. Said once per cause. */
+static void kernel_ptimer_refusal(uint64_t now)
+{
+    static const char *const cause[] = { NULL, NULL,
+        "the alarm was seen late", "the timer thread woke late",
+        "the interrupt was serviced late, or the callback ran long" };
+    static int said[5];
+    int why = xbox_PtimerEnded(&g_ptimer, kernel_nv2a_regs(), now);
+
+    if (why < XBOX_PTIMER_END_SEEN || said[why]++)
+        return;
+    fprintf(stderr, "  [NV2A] D3D timer callback chain stopped: its last callback"
+            " was over %.2f ms after its time, about a period (%.2f ms) or more, so"
+            " SetTimerCallback most likely refused the next time as already"
+            " past, as on the console. Mostly because %s (RECOMP_TRACE=ptimer)\n",
+            (double)(g_ptimer.serviced_ns - g_ptimer.last_want_ns) / 1e6,
+            (double)g_ptimer.period_ns / 1e6, cause[why]);
+    fflush(stderr);
+}
+
+/* An alarm or an ack is a plain store to the guest: nothing wakes the timer
+ * thread for it, and it can sleep up to the next vblank or 10 ms. An alarm
+ * nearer than that was raised late for no reason but this. */
+void xbox_PtimerWatch(void)
+{
+    if (xbox_GetConnectedInterrupt(NV2A_VECTOR)
+            && xbox_PtimerNews(&g_ptimer, kernel_nv2a_regs()))
+        xbox_HostSleepWake();
+}
+
+/* Whether to look at the PTIMER registers at all. Without a connected ISR
+ * there is nobody to raise the alarm to, and the window may not be mapped. */
+static int kernel_ptimer_live(void)
+{
+    return xbox_PtimerOn() && xbox_GetConnectedInterrupt(NV2A_VECTOR);
 }
 
 /* One look at the alarm; raises the line when it fired (returns 1).
@@ -3860,9 +4556,12 @@ static void kernel_ptimer_ack(void)
 static int kernel_ptimer_tick(uint64_t now_ns, uint64_t *next_ns)
 {
     *next_ns = 0;
-    if (!xbox_PtimerOn() || !xbox_GetConnectedInterrupt(NV2A_VECTOR))
+    if (!kernel_ptimer_live())
         return 0;
+    if (!g_ptimer.on_event && recomp_env(RENV_PTIMER_TRACE))
+        g_ptimer.on_event = kernel_ptimer_event;
     kernel_ptimer_ack();
+    kernel_ptimer_refusal(now_ns);
     if (!xbox_PtimerStep(&g_ptimer, kernel_nv2a_regs(), now_ns, next_ns))
         return 0;
     if (g_ptimer.fired == 1 || g_ptimer.fired % 600 == 0) {
@@ -4070,6 +4769,9 @@ static int kernel_drain_dpcs_before(int *ran, uint64_t vbl_due)
         if (d.dpc && kernel_run_dpc(d.dpc, d.arg1, d.arg2, XBOX_PROF_DPC_QUEUE))
             (*ran)++;
         xbox_DispatchGateLeave();
+        /* Here, not after the whole drain: the time D3D's DPC was done. */
+        if (t_dpc_timer_thread)
+            kernel_ptimer_ack();
     }
 }
 
@@ -4330,9 +5032,10 @@ static void bridge_KeInitializeTimerEx(void)
  * (kernel_set_timer).
  *
  * ponytail: one thread, a fixed table, and a 10 ms tick, so a due time is late
- * by up to a tick and a periodic timer drifts. Nothing here is scheduling
- * audio off a timer. A title that needs better wants the host's timer queue,
- * not a smaller sleep.
+ * by up to a tick; a periodic timer keeps its period all the same (each
+ * expiry is due one period after the last one's due time). Nothing here is
+ * scheduling audio off a timer. A title that needs better wants the host's
+ * timer queue, not a smaller sleep.
  */
 #define XBOX_MAX_TIMERS 32
 typedef struct {
@@ -4367,7 +5070,18 @@ static int kernel_fire_timers(long long now, long long *next_due_ms)
         fired_va = g_timers[i].timer_va;
         dpc = g_timers[i].dpc_va;
         if (g_timers[i].period_ms > 0) {
-            g_timers[i].due_ms = now + g_timers[i].period_ms;
+            /* One period after the expiry it was due at, not after this
+             * late look at it: from `now` every late wake-up (the sleep's
+             * overshoot, a busy host) moved all later expiries back and
+             * the rate drifted down. A timer a whole period or more behind
+             * (a stall, a host sleep) starts again one period from now
+             * instead of firing the missed ones in a burst
+             * (MisterAlex95/Xrecomp a5362684, MIT). The console's clock
+             * interrupt keeps an expiry within its 1 ms tick [guess: no
+             * hardware measurement here]. */
+            g_timers[i].due_ms += g_timers[i].period_ms;
+            if (g_timers[i].due_ms <= now)
+                g_timers[i].due_ms = now + g_timers[i].period_ms;
             if (*next_due_ms < 0 || g_timers[i].due_ms < *next_due_ms)
                 *next_due_ms = g_timers[i].due_ms;
         } else {
@@ -4564,6 +5278,11 @@ static void kernel_timer_loop_ns(void)
         busy = kernel_drain_dpcs_before(&ran, warp ? 0 : vbl_next);
         if (ran)
             kernel_ptimer_ack();
+        /* The alarm the callback just wrote, not the one before it. Also when
+         * no DPC ran: the ISR or another thread may have written one. */
+        if (kernel_ptimer_live())
+            pt_next = xbox_PtimerPeek(&g_ptimer, kernel_nv2a_regs(),
+                                      xbox_GuestNowNs());
         now_ms = kernel_clock_ms();
         fired = kernel_fire_timers(now_ms, &timer_due);
         /* A declined or not-callable vblank ran no DPC, but its PCRTC bits
@@ -4699,7 +5418,7 @@ static void kernel_set_timer(uint32_t timer_va, long long due_100ns,
     } else {
         LARGE_INTEGER now;
         xbox_KeQuerySystemTime(&now);
-        delay_ms = due_100ns > now.QuadPart ? (due_100ns - now.QuadPart) / 10000 : 0;
+        delay_ms = due_100ns > now.QuadPart ? (due_100ns - now.QuadPart + 9999) / 10000 : 0;
     }
     uint32_t was_set = 0;
     HANDLE ev = ke_shadow_lookup(timer_va);
@@ -4802,6 +5521,10 @@ static void bridge_RtlNtStatusToDosError(void)
     case 0xC0000022: g_eax = 5; break;          /* STATUS_ACCESS_DENIED → ERROR_ACCESS_DENIED */
     case 0xC0000008: g_eax = 6; break;          /* STATUS_INVALID_HANDLE → ERROR_INVALID_HANDLE */
     case 0xC0000017: g_eax = 8; break;          /* STATUS_NO_MEMORY → ERROR_NOT_ENOUGH_MEMORY */
+    /* NtAllocateVirtualMemory at a base already in use: XAPI's VirtualAlloc
+     * reports ERROR_INVALID_ADDRESS, as Win32's does (Xrecomp fc84381e). */
+    case 0xC0000018: g_eax = 487; break;        /* STATUS_CONFLICTING_ADDRESSES → ERROR_INVALID_ADDRESS */
+    case 0xC0000024: g_eax = 6; break;          /* STATUS_OBJECT_TYPE_MISMATCH → ERROR_INVALID_HANDLE */
     case 0xC000000D: g_eax = 87; break;         /* STATUS_INVALID_PARAMETER → ERROR_INVALID_PARAMETER */
     /* The informational and warning codes, which are not failures and must
      * not fall through to the generic answer.
@@ -5077,6 +5800,613 @@ static HANDLE bridge_take_handle(uint32_t token)
         }
     }
     return NULL;   /* untagged -> not a table handle, do not close */
+}
+
+/* The table's host handle for a token, left in place (no stale-use note). */
+static HANDLE bridge_peek_handle(uint32_t token)
+{
+    uint32_t i = token & BRIDGE_HANDLE_MASK;
+    HANDLE h = NULL;
+
+    if ((token & 0xFF000000u) == BRIDGE_HANDLE_TAG && i > 0 && i < BRIDGE_HANDLE_MAX) {
+        handle_lock();
+        h = s_handle_table[i];
+        handle_unlock();
+    }
+    return h;
+}
+
+/* ── Guest file objects (D4, 2026-12-21) ─────────────
+ *
+ * A title reaches IoQueryFileInformation (75) and IoQueryVolumeInformation
+ * (76) with a FILE_OBJECT pointer it got from ObReferenceObjectByHandle on a
+ * file handle (Galleon calls 76). File handles had no guest body, so the
+ * reference wrote NULL and both calls failed.
+ *
+ * Handles and objects are kept apart, as NT keeps them:
+ *
+ *     guest handle tokens --+
+ *                           +-- open file object (here) -- host file handle
+ *     guest FILE_OBJECT ----+
+ *
+ * An open file object is made on the first reference of a file token, or
+ * when a file token is duplicated (so the duplicate and the original lead to
+ * the same object, and one pointer, as NtDuplicateObject's do on the
+ * console). Independent opens of one name stay separate objects. Its guest
+ * body, an OBJECT_HEADER and the FILE_OBJECT after it, is made lazily on the
+ * first ObReferenceObjectByHandle and kept until the object goes. Counts are
+ * separate: open handles, and pointer references (ObReferenceObjectByHandle,
+ * ObfReferenceObject; ObfDereferenceObject drops one). The object, its body
+ * and its host handle go when both are 0: a title may close the handle and
+ * query through the pointer it still holds. The host handle the object
+ * keeps is the one it was made from; when that token is closed while the
+ * object is still needed, the close of the host handle waits for the
+ * object's end.
+ *
+ * Layout (nxdk lib/xboxkrnl/xboxkrnl.h, CC0 [verified: the struct text,
+ * 2026-12-21]; offsets are the 32-bit MSVC ones that struct gives, with
+ * LARGE_INTEGER 8-aligned [guess: not measured on a console]):
+ *   OBJECT_HEADER  +0 PointerCount, +4 HandleCount, +8 Type, +0xC Flags, +0x10 body
+ *   FILE_OBJECT    +0 Type (CSHORT), +2 access/share bits, +3 Flags,
+ *                  +4 DeviceObject, +8 FsContext, +0xC FsContext2,
+ *                  +0x10 FinalStatus, +0x18 CurrentByteOffset,
+ *                  +0x20 RelatedFileObject, +0x24 CompletionContext,
+ *                  +0x28 LockCount, +0x2C Lock (KEVENT), +0x3C Event (KEVENT)
+ * Filled: Type 5 (NT's IO_TYPE_FILE [guess: the Xbox value is not
+ * checked]), Flags FO_SYNCHRONOUS_IO 0x02 for a synchronous handle (NT's
+ * value [guess]), CurrentByteOffset (from the host at each reference and
+ * query), the two events as empty KEVENTs, the header's counts and type
+ * (&IoFileObjectType). DeviceObject, FsContext, the access bits and the
+ * rest are 0: there is no guest device or file-system context to point at,
+ * and never a host pointer.
+ */
+#define FOBJ_MAX        512
+#define FOBJ_SLOT       0x80u     /* header 0x10 + FILE_OBJECT 0x4C, rounded */
+#define FOBJ_HDR        0x10u
+#define FOBJ_BODY_SIZE  0x4Cu
+#define FO_TYPE         0x00u
+#define FO_FLAGS        0x03u
+#define FO_OFFSET       0x18u
+#define FO_LOCKCOUNT    0x28u
+#define FO_LOCK         0x2Cu
+#define FO_EVENT        0x3Cu
+#define FO_SYNCHRONOUS_IO 0x02u
+#define IO_TYPE_FILE    5u
+
+typedef struct {
+    int      used;
+    HANDLE   host;        /* the host handle the object answers through */
+    int      host_owned;  /* its token closed: the object closes it at its end */
+    LONG     handles;     /* guest tokens open on it */
+    LONG     refs;        /* pointer references */
+    int      sync;        /* opened for synchronous I/O */
+    uint32_t va;          /* guest OBJECT_HEADER; 0 until first referenced */
+} fobj_t;
+
+static fobj_t   s_fobj[FOBJ_MAX];
+static uint16_t s_token_fobj[BRIDGE_HANDLE_MAX];   /* token index -> slot + 1 */
+static uint32_t s_fobj_spare[FOBJ_MAX];            /* bodies to reuse */
+static int      s_fobj_spare_n;
+static volatile LONG s_fobj_lock;
+/* Every body lies in [lo, hi): a page of bodies is never freed, so the range
+ * only grows, and it does before a body in the new part is handed out. */
+static volatile LONG s_fobj_lo = -1, s_fobj_hi;   /* addresses, read as uint32_t */
+
+/* Certainly not a file object's body, said without the lock or the table: a
+ * title dereferences its threads and events far more often than its files
+ * (Maximum Chase: 0.09 ms a frame of the Steam Deck in fobj_of_body's scan
+ * [verified: frametime .pcs, 2026-12-22]). */
+static int fobj_elsewhere(uint32_t body)
+{
+    return body < (uint32_t)InterlockedCompareExchange(&s_fobj_lo, 0, 0)
+        || body >= (uint32_t)InterlockedCompareExchange(&s_fobj_hi, 0, 0);
+}
+
+static void fobj_lock(void)
+{
+    while (InterlockedCompareExchange(&s_fobj_lock, 1, 0) != 0)
+        SwitchToThread();
+}
+
+static void fobj_unlock(void) { InterlockedExchange(&s_fobj_lock, 0); }
+
+static uint32_t fobj_type_va(void)
+{
+    return XBOX_KERNEL_DATA_BASE + KDATA_FILE_OBJ_TYPE;
+}
+
+/* Slot of a token, or -1. Lock held. */
+static int fobj_of_token(uint32_t token)
+{
+    uint32_t i = token & BRIDGE_HANDLE_MASK;
+
+    if ((token & 0xFF000000u) != BRIDGE_HANDLE_TAG || !i || i >= BRIDGE_HANDLE_MAX)
+        return -1;
+    return (int)s_token_fobj[i] - 1;
+}
+
+static void fobj_map(uint32_t token, int slot)
+{
+    uint32_t i = token & BRIDGE_HANDLE_MASK;
+
+    if ((token & 0xFF000000u) == BRIDGE_HANDLE_TAG && i && i < BRIDGE_HANDLE_MAX)
+        s_token_fobj[i] = (uint16_t)(slot + 1);
+}
+
+/* Slot of a body pointer (the FILE_OBJECT, not its header), or -1. Lock held. */
+static int fobj_of_body(uint32_t body)
+{
+    int i;
+
+    if (!body)
+        return -1;
+    for (i = 0; i < FOBJ_MAX; i++)
+        if (s_fobj[i].used && s_fobj[i].va && s_fobj[i].va + FOBJ_HDR == body)
+            return i;
+    return -1;
+}
+
+/* The token's object, made for a file token that has none when `make`.
+ * -1 for a token that is no file. */
+static int fobj_for_token(uint32_t token, int make)
+{
+    HANDLE h = NULL;
+    uint32_t i = token & BRIDGE_HANDLE_MASK;
+    int slot, k;
+
+    if ((token & 0xFF000000u) != BRIDGE_HANDLE_TAG || !i || i >= BRIDGE_HANDLE_MAX)
+        return -1;
+    fobj_lock();
+    slot = fobj_of_token(token);
+    fobj_unlock();
+    if (slot >= 0 || !make)
+        return slot;
+
+    handle_lock();
+    h = s_handle_table[i];
+    handle_unlock();
+    if (!xbox_FileHandleIsFile(h))
+        return -1;
+
+    fobj_lock();
+    slot = fobj_of_token(token);        /* another thread may have made it */
+    if (slot < 0) {
+        for (k = 0; k < FOBJ_MAX && s_fobj[k].used; k++)
+            ;
+        if (k < FOBJ_MAX) {
+            memset(&s_fobj[k], 0, sizeof s_fobj[k]);
+            s_fobj[k].used = 1;
+            s_fobj[k].host = h;
+            s_fobj[k].handles = 1;
+            s_fobj[k].sync = !bridge_handle_is_async(token);
+            fobj_map(token, k);
+            slot = k;
+        }
+    }
+    fobj_unlock();
+    if (slot < 0) {
+        static volatile LONG said;
+        if (InterlockedExchange(&said, 1) == 0)
+            fprintf(stderr, "  [KERNEL] more than %d file objects referenced at once:"
+                            " later ones get no guest body\n", FOBJ_MAX);
+    }
+    return slot;
+}
+
+/* The guest-visible counts and position. Lock held. */
+static void fobj_publish(int slot)
+{
+    fobj_t *o = &s_fobj[slot];
+    long long at;
+
+    if (!o->va)
+        return;
+    BRIDGE_MEM32(o->va + 0) = (uint32_t)(o->refs + o->handles);   /* PointerCount */
+    BRIDGE_MEM32(o->va + 4) = (uint32_t)o->handles;               /* HandleCount */
+    at = xbox_FileHandleTell(o->host);
+    if (at >= 0) {
+        BRIDGE_MEM32(o->va + FOBJ_HDR + FO_OFFSET)     = (uint32_t)at;
+        BRIDGE_MEM32(o->va + FOBJ_HDR + FO_OFFSET + 4) = (uint32_t)((unsigned long long)at >> 32);
+    }
+}
+
+/* Lock held. */
+static uint32_t fobj_body_alloc(void)
+{
+    uint32_t page, k;
+
+    if (s_fobj_spare_n > 0)
+        return s_fobj_spare[--s_fobj_spare_n];
+    page = xbox_ContiguousAllocEx(0x1000, 0x1000, 0, 0xFFFFFFFFu);
+    if (!page)
+        return 0;
+    if (page < (uint32_t)s_fobj_lo)
+        InterlockedExchange(&s_fobj_lo, (LONG)page);
+    if (page + 0x1000u > (uint32_t)s_fobj_hi)
+        InterlockedExchange(&s_fobj_hi, (LONG)(page + 0x1000u));
+    for (k = 1; k < 0x1000u / FOBJ_SLOT && s_fobj_spare_n < FOBJ_MAX; k++)
+        s_fobj_spare[s_fobj_spare_n++] = page + k * FOBJ_SLOT;
+    return page;
+}
+
+/* An empty KEVENT (DISPATCHER_HEADER: Type, Absolute, Size in dwords,
+ * Inserted, SignalState, WaitListHead pointing at itself). */
+static void fobj_kevent(uint32_t va, uint8_t type)
+{
+    BRIDGE_MEM8(va + 0)  = type;
+    BRIDGE_MEM8(va + 2)  = 4;
+    BRIDGE_MEM32(va + 4) = 0;
+    BRIDGE_MEM32(va + 8)  = va + 8;
+    BRIDGE_MEM32(va + 12) = va + 8;
+}
+
+/* One more pointer reference on the token's object (looked up again under
+ * the lock, so a close that raced the lookup in fobj_for_token is seen);
+ * the body, made if need be. Its FILE_OBJECT pointer, or 0 when the token
+ * has no object any more or there is no guest memory for one. */
+static uint32_t fobj_reference(uint32_t token)
+{
+    fobj_t *o;
+    uint32_t va;
+    int slot;
+
+    fobj_lock();
+    slot = fobj_of_token(token);
+    if (slot < 0) {
+        fobj_unlock();
+        return 0;
+    }
+    o = &s_fobj[slot];
+    if (!o->va) {
+        va = fobj_body_alloc();
+        if (!va) {
+            fobj_unlock();
+            return 0;
+        }
+        memset(XBOX_TO_NATIVE(va), 0, FOBJ_SLOT);
+        BRIDGE_MEM32(va + 8) = fobj_type_va();                        /* header Type */
+        BRIDGE_MEM16(va + FOBJ_HDR + FO_TYPE) = IO_TYPE_FILE;
+        BRIDGE_MEM8(va + FOBJ_HDR + FO_FLAGS) = o->sync ? FO_SYNCHRONOUS_IO : 0;
+        BRIDGE_MEM32(va + FOBJ_HDR + FO_LOCKCOUNT) = 0xFFFFFFFFu;     /* -1, no holder [guess: NT's] */
+        fobj_kevent(va + FOBJ_HDR + FO_LOCK, 1);                      /* SynchronizationEvent */
+        fobj_kevent(va + FOBJ_HDR + FO_EVENT, 0);                     /* NotificationEvent */
+        o->va = va;
+    }
+    o->refs++;
+    fobj_publish(slot);
+    va = o->va + FOBJ_HDR;
+    fobj_unlock();
+    return va;
+}
+
+/* The object is gone when nothing holds it. Returns the host handle the
+ * caller must close (outside the lock), or NULL. Lock held. */
+static HANDLE fobj_settle(int slot)
+{
+    fobj_t *o = &s_fobj[slot];
+    HANDLE close_it = NULL;
+
+    if (o->handles > 0 || o->refs > 0) {
+        fobj_publish(slot);
+        return NULL;
+    }
+    if (o->host_owned)
+        close_it = o->host;
+    if (o->va) {
+        BRIDGE_MEM32(o->va + 0) = 0;
+        BRIDGE_MEM32(o->va + 4) = 0;
+        if (s_fobj_spare_n < FOBJ_MAX)
+            s_fobj_spare[s_fobj_spare_n++] = o->va;
+    }
+    memset(o, 0, sizeof *o);
+    return close_it;
+}
+
+/* ObfDereferenceObject on a FILE_OBJECT pointer. 1 when it was one. */
+static int fobj_dereference(uint32_t body)
+{
+    HANDLE close_it = NULL;
+    int slot;
+
+    if (fobj_elsewhere(body))
+        return 0;
+    fobj_lock();
+    slot = fobj_of_body(body);
+    if (slot >= 0) {
+        if (s_fobj[slot].refs > 0)
+            s_fobj[slot].refs--;
+        close_it = fobj_settle(slot);
+    }
+    fobj_unlock();
+    if (close_it)
+        xbox_NtClose(close_it);
+    return slot >= 0;
+}
+
+/* ObfReferenceObject on a FILE_OBJECT pointer. */
+static void fobj_add_ref(uint32_t body)
+{
+    int slot;
+
+    if (fobj_elsewhere(body))
+        return;
+    fobj_lock();
+    slot = fobj_of_body(body);
+    if (slot >= 0) {
+        s_fobj[slot].refs++;
+        fobj_publish(slot);
+    }
+    fobj_unlock();
+}
+
+/* NtClose of `token`, whose host handle is `h`: 1 when the object keeps h
+ * open (the bridge must not close it now). */
+static int fobj_token_closed(uint32_t token, HANDLE h)
+{
+    HANDLE close_it = NULL;
+    int slot, keep = 0;
+
+    fobj_lock();
+    slot = fobj_of_token(token);
+    if (slot >= 0) {
+        fobj_t *o = &s_fobj[slot];
+        s_token_fobj[token & BRIDGE_HANDLE_MASK] = 0;
+        if (o->handles > 0)
+            o->handles--;
+        if (h == o->host && !o->host_owned && (o->handles > 0 || o->refs > 0)) {
+            o->host_owned = 1;
+            keep = 1;
+        }
+        close_it = fobj_settle(slot);
+    }
+    fobj_unlock();
+    if (close_it)
+        xbox_NtClose(close_it);
+    return keep;
+}
+
+/* NtDuplicateObject made `dst` from `src`: a file's duplicate leads to the
+ * same object. (DUPLICATE_CLOSE_SOURCE on a file is done by the bridge as a
+ * plain duplicate and then an NtClose of the source, so the object's host
+ * handle is never closed under it.) */
+static void fobj_duplicated(uint32_t src, uint32_t dst)
+{
+    int slot;
+
+    if (fobj_for_token(src, 1) < 0)
+        return;
+    fobj_lock();
+    slot = fobj_of_token(src);
+    if (slot >= 0) {
+        fobj_map(dst, slot);
+        s_fobj[slot].handles++;
+        fobj_publish(slot);
+    }
+    fobj_unlock();
+}
+
+/* A file token: one the object table would give an object. */
+static int fobj_is_file_token(uint32_t token)
+{
+    uint32_t i = token & BRIDGE_HANDLE_MASK;
+    HANDLE h;
+
+    if ((token & 0xFF000000u) != BRIDGE_HANDLE_TAG || !i || i >= BRIDGE_HANDLE_MAX)
+        return 0;
+    handle_lock();
+    h = s_handle_table[i];
+    handle_unlock();
+    return xbox_FileHandleIsFile(h);
+}
+
+/* The host handle behind a FILE_OBJECT pointer, held by one more reference
+ * for the length of a query (fobj_unpin drops it), or NULL. */
+static HANDLE fobj_pin(uint32_t body)
+{
+    HANDLE h = NULL;
+    int slot;
+
+    fobj_lock();
+    slot = fobj_of_body(body);
+    if (slot >= 0) {
+        s_fobj[slot].refs++;
+        h = s_fobj[slot].host;
+    }
+    fobj_unlock();
+    return h;
+}
+
+static void fobj_unpin(uint32_t body)
+{
+    fobj_dereference(body);
+}
+
+/* ── Named events, semaphores and mutants ────────────────────
+ *
+ * NtCreateEvent, NtCreateSemaphore and NtCreateMutant ignored their
+ * ObjectAttributes, so two CreateEvent("x") calls made two events and the
+ * second caller never saw the first's SetEvent; ObOpenObjectByName (XAPI's
+ * OpenEvent / OpenSemaphore / OpenMutex) returned success and wrote no
+ * handle. Now a name is kept, as the object manager keeps it in
+ * \BaseNamedObjects (XAPI's ObWin32NamedObjectsDirectory(), handle -4):
+ *   - a create of a name that exists, with OBJ_OPENIF (XAPI always passes
+ *     it), opens the existing object and returns STATUS_OBJECT_NAME_EXISTS
+ *     (XAPI then sets ERROR_ALREADY_EXISTS); without OBJ_OPENIF it fails
+ *     with STATUS_OBJECT_NAME_COLLISION; of another type,
+ *     STATUS_OBJECT_TYPE_MISMATCH;
+ *   - ObOpenObjectByName finds it (STATUS_OBJECT_NAME_NOT_FOUND if not, a
+ *     mismatch if the ObjectType asked for is another);
+ *   - the name goes when the last handle to the object is closed.
+ * Names compare case-insensitively (OBJ_CASE_INSENSITIVE is what XAPI's
+ * callers get). [verified: nxdk lib/winapi/sync.c (MIT) CreateEventA /
+ * CreateMutexA / CreateSemaphore pass OBJ_OPENIF and -4 and map
+ * STATUS_OBJECT_NAME_EXISTS; nxdk xboxkrnl.h OBJ_OPENIF 0x80. The rest is
+ * NT's object manager, ReactOS ObpCreateHandle / ObInsertObject read for
+ * behaviour only. Lead: the 2026-12-13 sweep's L85 (xbased 377c1211, GPL,
+ * idea only; Chicago Enforcer names its objects).] The root directory
+ * token is part of the key; only names in one directory meet. */
+#define NAMED_MAX      128
+#define NAMED_HANDLES  1024
+#define NAMED_LEN      96
+#define XOBJ_OPENIF    0x80u
+#define STATUS_OBJECT_NAME_EXISTS_   0x40000000u
+#define STATUS_OBJECT_TYPE_MISMATCH_ 0xC0000024u
+
+static struct {
+    char     name[NAMED_LEN];   /* "" = free */
+    uint32_t root;
+    int      kind;
+    HANDLE   host;               /* the first handle's object */
+    int      handles;            /* open guest handles to it */
+} s_named[NAMED_MAX];
+static struct { HANDLE h; int idx; } s_named_h[NAMED_HANDLES];   /* h NULL: free */
+static volatile LONG s_named_lock, s_named_n;   /* s_named_n: tracked handles */
+
+static void named_lock(void)
+{
+    while (InterlockedCompareExchange(&s_named_lock, 1, 0) != 0)
+        SwitchToThread();
+}
+
+static void named_unlock(void) { InterlockedExchange(&s_named_lock, 0); }
+
+/* The name in a guest OBJECT_ATTRIBUTES (+0 RootDirectory, +4 ObjectName,
+ * +8 Attributes; ANSI_STRING +0 Length, +4 Buffer). 0 when it has none. */
+static int named_read(uint32_t oa_va, char *out, uint32_t *root, uint32_t *attrs)
+{
+    uint32_t str, buf, len, i;
+
+    if (!oa_va || !(str = BRIDGE_MEM32(oa_va + 4)))
+        return 0;
+    len = BRIDGE_MEM16(str);
+    buf = BRIDGE_MEM32(str + 4);
+    if (!len || !buf || len >= NAMED_LEN)
+        return 0;
+    for (i = 0; i < len; i++) {
+        char c = (char)BRIDGE_MEM8(buf + i);
+        out[i] = (c >= 'a' && c <= 'z') ? (char)(c - 32) : c;
+    }
+    out[len] = 0;
+    *root = BRIDGE_MEM32(oa_va);
+    *attrs = BRIDGE_MEM32(oa_va + 8);
+    return 1;
+}
+
+static int named_find(const char *name, uint32_t root)   /* lock held */
+{
+    int i;
+    for (i = 0; i < NAMED_MAX; i++)
+        if (s_named[i].name[0] && s_named[i].root == root
+                && strcmp(s_named[i].name, name) == 0)
+            return i;
+    return -1;
+}
+
+static void named_track(HANDLE h, int idx)   /* lock held */
+{
+    int i;
+    for (i = 0; i < NAMED_HANDLES; i++)
+        if (!s_named_h[i].h) {
+            s_named_h[i].h = h;
+            s_named_h[i].idx = idx;
+            s_named[idx].handles++;
+            InterlockedIncrement(&s_named_n);
+            return;
+        }
+}
+
+/* Before a create (create = 1) or for ObOpenObjectByName (0): a name that
+ * exists is opened here -- a new handle to its object written to
+ * handle_va -- and the status returned. 0xFFFFFFFF: no name, or (create)
+ * a new name, and the caller creates. */
+static uint32_t named_open_existing(uint32_t oa_va, int kind, uint32_t handle_va,
+                                    int create)
+{
+    char name[NAMED_LEN];
+    uint32_t root, attrs;
+    HANDLE dup = NULL;
+    int i;
+
+    if (!named_read(oa_va, name, &root, &attrs))
+        return 0xFFFFFFFFu;
+    named_lock();
+    i = named_find(name, root);
+    if (i < 0) {
+        named_unlock();
+        return create ? 0xFFFFFFFFu : (uint32_t)STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+    if (kind && s_named[i].kind != kind) {
+        named_unlock();
+        return STATUS_OBJECT_TYPE_MISMATCH_;
+    }
+    if (create && !(attrs & XOBJ_OPENIF)) {
+        named_unlock();
+        return (uint32_t)STATUS_OBJECT_NAME_COLLISION;
+    }
+    if (!DuplicateHandle(GetCurrentProcess(), s_named[i].host, GetCurrentProcess(),
+                         &dup, 0, FALSE, DUPLICATE_SAME_ACCESS) || !dup) {
+        named_unlock();
+        return (uint32_t)STATUS_INSUFFICIENT_RESOURCES;
+    }
+    named_track(dup, i);
+    named_unlock();
+    /* Its own token: on POSIX a duplicate is the same pointer, and a shared
+     * token would be cleared by either handle's NtClose. */
+    if (handle_va)
+        BRIDGE_MEM32(handle_va) = bridge_handle_token_ex(dup, 1);
+    return create ? STATUS_OBJECT_NAME_EXISTS_ : 0;
+}
+
+/* After a create that made a new object with a name. */
+static void named_created(uint32_t oa_va, int kind, HANDLE h)
+{
+    char name[NAMED_LEN];
+    uint32_t root, attrs;
+    int i;
+
+    if (!h || !named_read(oa_va, name, &root, &attrs))
+        return;
+    named_lock();
+    for (i = 0; i < NAMED_MAX; i++)
+        if (!s_named[i].name[0]) {
+            memcpy(s_named[i].name, name, sizeof name);
+            s_named[i].root = root;
+            s_named[i].kind = kind;
+            s_named[i].host = h;
+            s_named[i].handles = 0;
+            named_track(h, i);
+            break;
+        }
+    named_unlock();
+}
+
+/* NtClose of a host handle: the name goes with the object's last handle. */
+static void named_closed(HANDLE h)
+{
+    int i;
+
+    if (!h || !InterlockedCompareExchange(&s_named_n, 0, 0))
+        return;                          /* no named handle open: one load */
+    named_lock();
+    for (i = 0; i < NAMED_HANDLES; i++)
+        if (s_named_h[i].h == h) {
+            int k = s_named_h[i].idx;
+            s_named_h[i].h = NULL;
+            InterlockedDecrement(&s_named_n);
+            if (--s_named[k].handles <= 0)
+                s_named[k].name[0] = 0;
+            else if (s_named[k].host == h) {
+                /* Another handle keeps the object: name that one. */
+                int j;
+                for (j = 0; j < NAMED_HANDLES; j++)
+                    if (s_named_h[j].h && s_named_h[j].idx == k) {
+                        s_named[k].host = s_named_h[j].h;
+                        break;
+                    }
+            }
+            break;
+        }
+    named_unlock();
 }
 
 /* Build a native OBJECT_ATTRIBUTES wrapping the translated Xbox path. */
@@ -5392,65 +6722,40 @@ static void bridge_NtOpenFile(void)
  * cache-partition setup does exactly that, gives up after its 5-second SleepEx,
  * and asserts "setup for new cache file failed (#0)".
  *
- * ponytail: the APC runs inline here rather than at the next alertable wait.
- * The data really is ready by then, so the observable result matches; a title
- * that depends on the APC *not* having run yet would notice. A per-thread
- * deferred queue drained at alertable waits was tried for Halo's map streamer
- * and made no difference (it still issues one 14 KB batch and stops), so it was
- * dropped rather than risk changing this shared path for the other titles.
+ * The APC used to run inline here, before NtReadFile returned. It is queued
+ * now, as the console (and the NT kernel, ReactOS IopCompleteRequest; the
+ * host's own queue under Cxbx-Reloaded's NtReadFile) does: it runs at the
+ * thread's next alertable user-mode wait, which then returns STATUS_USER_APC
+ * (Guest APCs, above). The APC can be game code or a kernel export: Halo's
+ * XAPI passes 0xFE0000FC, Mercenaries' 0xFE000098, our synthetic thunks for
+ * NtUserIoApcDispatcher, which gapc_call finds through recomp_lookup_kernel.
  */
-recomp_func_t recomp_lookup_kernel(uint32_t xbox_va);
-
-static void deliver_one_apc(uint32_t apc_routine, uint32_t apc_context,
-                            uint32_t iostatus)
-{
-    /* The APC can be game code or a kernel export. Halo's XAPI passes the
-     * latter -- 0xFE0000FC, one of our own synthetic thunk VAs -- so the recomp
-     * dispatch correctly fails to find it and the kernel fallback is the one
-     * that matters. Checking only recomp_lookup left it undelivered. */
-    recomp_func_t fn = recomp_lookup(apc_routine);
-    if (!fn) fn = recomp_lookup_manual(apc_routine);
-    if (!fn) fn = recomp_lookup_kernel(apc_routine);
-    if (fn) {
-        /* VOID NTAPI ApcRoutine(PVOID ApcContext, PIO_STATUS_BLOCK, ULONG)
-         *
-         * Restore esp from before the frame rather than adding a fixed amount
-         * back. The routine is stdcall and pops its own 16 bytes (a kernel
-         * thunk does the same), so the old `g_esp += 12` left the caller 12
-         * bytes high. Callers ending in `leave` never noticed; FBoS's wait
-         * wrapper sub_000907CB does `pop esi` first and came back with a
-         * stack address in its caller's esi. */
-        CallbackRegs saved;
-        callback_regs_save(&saved);
-        g_esp -= 4; BRIDGE_MEM32(g_esp) = 0;
-        g_esp -= 4; BRIDGE_MEM32(g_esp) = iostatus;
-        g_esp -= 4; BRIDGE_MEM32(g_esp) = apc_context;
-        g_esp -= 4; BRIDGE_MEM32(g_esp) = 0;   /* dummy return address */
-        fn();
-        callback_regs_restore(&saved, 0);
-    } else {
-        uint32_t ord = 0;
-        if (apc_routine >= KERNEL_VA_BASE && apc_routine < KERNEL_VA_END) {
-            ord = g_slot_ordinals[(apc_routine - KERNEL_VA_BASE) / 4];
-        }
-        fprintf(stderr, "  [KERNEL] file I/O APC 0x%08X unresolved"
-                " (kernel ordinal %u)\n", apc_routine, ord);
-        fflush(stderr);
-    }
-}
-
-/* Per-thread pending-APC ring. An APC is delivered on the thread that issued
- * the request, which is also the thread that waits, so thread-local is right. */
+/* The request's status block written, its event set, its APC queued to the
+ * thread that issued it.
+ *
+ * Not for a request that failed (NT_ERROR): the I/O manager completes a
+ * request that failed before it was pended without writing the status
+ * block, setting the event or queuing the APC -- the caller has the status
+ * as the call's return value [ReactOS IopCompleteRequest's "failed
+ * synchronous I/O" case, idea only; Xrecomp 4174c70c and dimitris-lagos
+ * 3f83919e (MIT) make the same change]. Every request here is done before
+ * the call returns, so every failure is that case. It used to write the
+ * block and queue the APC whatever the status. */
 static void bridge_complete_file_io(uint32_t event_token, uint32_t apc_routine,
-                                    uint32_t apc_context, uint32_t iostatus)
+                                    uint32_t apc_context, uint32_t iostatus,
+                                    NTSTATUS status, uint32_t info)
 {
+    if (NT_ERROR(status))
+        return;
+    bridge_write_iostatus(iostatus, status, info);
     if (event_token) {
         HANDLE ev = bridge_resolve_handle(event_token);
         if (ev) SetEvent(ev);
     }
-    if (apc_routine) {
-        deliver_one_apc(apc_routine, apc_context, iostatus);
-    }
+    /* The completion routine is a user APC to this thread: it runs at the
+     * thread's next alertable wait, not here (Guest APCs above). */
+    if (apc_routine)
+        gapc_queue_io(apc_routine, apc_context, iostatus);
 }
 
 /* -- XeLoadSection / XeUnloadSection (ordinals 327/328, 1 arg = 4 bytes) --
@@ -5504,100 +6809,21 @@ static void bridge_XeUnloadSection(void) { bridge_XeSection(0); }
  *
  * Discards the SEH registration frames between the current one and
  * TargetFrame, letting each handler run its __finally blocks on the way past,
- * and leaves fs:[0] pointing at TargetFrame. fs:[0] is guest address 0 here,
- * because the runtime models the TIB at the bottom of guest memory.
+ * and leaves fs:[0] pointing at TargetFrame (xbox_seh.c).
  *
  * Left unbridged this returned 0 without touching anything, which is not a
  * harmless stub: MSVC's _global_unwind2 calls it and then carries on as if the
  * frames were gone, so the chain kept pointing into stack that had already
  * been reused and the next dispatch walked records built out of live locals.
  *
- * The walk is bounded and checked rather than trusting the chain, since it
- * lives in guest stack memory that a title can corrupt: records must climb
- * toward the stack top, stay inside the stack, and stay 4-byte aligned. A
- * chain that breaks any of those is truncated instead of followed.
+ * The walk used to accept only registrations inside the main thread's stack
+ * range, so on every worker thread (stacks come from the heap) it stopped at
+ * the first frame: no __finally ran and no C++ throw was caught there. It is
+ * now bounded by the unwinding thread's own esp (xbox_seh.c, frame_ok).
  */
-#define XBOX_SEH_END_OF_CHAIN 0xFFFFFFFFu
-#define XBOX_EXCEPTION_UNWINDING  0x02u
-#define XBOX_EXCEPTION_EXIT_UNWIND 0x04u
-#define XBOX_SEH_MAX_FRAMES 64
-
 static void bridge_RtlUnwind(void)
 {
-    uint32_t target_frame = STACK_ARG(0);
-    uint32_t exc_record   = STACK_ARG(2);
-    uint32_t reg          = BRIDGE_MEM32(XBOX_FS_BASE);
-    uint32_t prev_reg     = 0;
-    uint32_t scratch      = 0;
-    int      guard;
-
-    /* An unwind with no record of its own still has to tell the handlers it
-     * is an unwind, so synthesise one below the stack pointer. */
-    if (!exc_record) {
-        g_esp -= 0x50;
-        scratch = g_esp;
-        memset((uint8_t *)XBOX_TO_NATIVE(scratch), 0, 0x50);
-        BRIDGE_MEM32(scratch) = 0xC0000027u;   /* STATUS_UNWIND */
-        exc_record = scratch;
-    }
-    BRIDGE_MEM32(exc_record + 4) |= XBOX_EXCEPTION_UNWINDING
-        | (target_frame ? 0u : XBOX_EXCEPTION_EXIT_UNWIND);
-
-    for (guard = 0; guard < XBOX_SEH_MAX_FRAMES; guard++) {
-        uint32_t next, handler;
-
-        if (reg == XBOX_SEH_END_OF_CHAIN || reg == 0 || reg == target_frame)
-            break;
-        if ((reg & 3u) || reg < XBOX_STACK_BASE || reg >= XBOX_STACK_TOP)
-            break;                       /* not a stack frame: chain is broken */
-        if (prev_reg && reg <= prev_reg)
-            break;                       /* not climbing: cycle or corruption */
-
-        next    = BRIDGE_MEM32(reg);
-        handler = BRIDGE_MEM32(reg + 4);
-
-        /* Pop before dispatching. The handler may raise, and it must not see
-         * its own frame still on the chain. */
-        BRIDGE_MEM32(XBOX_FS_BASE) = next;
-
-        if (handler) {
-            recomp_func_t fn = recomp_lookup(handler);
-            if (!fn) fn = recomp_lookup_manual(handler);
-            if (!fn) fn = recomp_lookup_kernel(handler);
-            if (fn) {
-                uint32_t ebp_was = g_ebp, seh_was = g_seh_ebp;
-                /* EXCEPTION_DISPOSITION handler(record, frame, context,
-                 * dispatcher) -- cdecl, so the caller pops. */
-                g_esp -= 4; BRIDGE_MEM32(g_esp) = 0;
-                g_esp -= 4; BRIDGE_MEM32(g_esp) = 0;
-                g_esp -= 4; BRIDGE_MEM32(g_esp) = reg;
-                g_esp -= 4; BRIDGE_MEM32(g_esp) = exc_record;
-                g_esp -= 4; BRIDGE_MEM32(g_esp) = 0;  /* return address */
-                fn();
-                /* The handler ran __finally blocks in their own frames; the
-                 * caller's frame comes back as on hardware, where ebp is
-                 * callee-saved (see CallbackRegs). */
-                g_ebp = ebp_was; g_seh_ebp = seh_was;
-                /* 16, not 20: the handler's own `ret` has already taken the
-                 * return address off, leaving just the four arguments for the
-                 * caller to drop. Cleaning 20 leaves esp four bytes high, and
-                 * every argument the unwound-into frame reads after that comes
-                 * from one slot over. */
-                g_esp += 16;
-            }
-        }
-
-        prev_reg = reg;
-        reg      = next;
-    }
-
-    /* Land on the target even if the walk stopped early: leaving fs:[0] on a
-     * discarded frame is worse than losing a __finally. */
-    if (target_frame && target_frame != XBOX_SEH_END_OF_CHAIN)
-        BRIDGE_MEM32(XBOX_FS_BASE) = target_frame;
-
-    if (scratch)
-        g_esp += 0x50;
+    xbox_SehUnwind(STACK_ARG(0), STACK_ARG(2), BRIDGE_MEM32(g_esp - 4));
 }
 
 
@@ -5733,9 +6959,8 @@ static void bridge_NtReadFile(void)
                     got > 2 ? p[2] : 0, got > 3 ? p[3] : 0, base, pos_was, pos_now);
         fflush(stderr);
     }
-    bridge_write_iostatus(iostatus, ios.Status, (uint32_t)ios.Information);
     bridge_complete_file_io(STACK_ARG(1), STACK_ARG(2), STACK_ARG(3),
-                            iostatus);
+                            iostatus, ios.Status, (uint32_t)ios.Information);
 
     /* An asynchronous request returns STATUS_PENDING, even when the data was
      * already there.
@@ -5751,8 +6976,11 @@ static void bridge_NtReadFile(void)
      * satisfied immediately. Only the answer changes.
      *
      * An event or APC alone does not make a read asynchronous: on a
-     * synchronous handle the kernel waits and returns the final status. */
-    if (bridge_async_io_enabled() && bridge_handle_is_async(STACK_ARG(0)))
+     * synchronous handle the kernel waits and returns the final status.
+     * A failed read is not pended: it returns its error (see
+     * bridge_complete_file_io). */
+    if (!NT_ERROR(ios.Status)
+            && bridge_async_io_enabled() && bridge_handle_is_async(STACK_ARG(0)))
         g_eax = STATUS_PENDING;
 }
 
@@ -5808,9 +7036,8 @@ static void bridge_NtWriteFile(void)
                 p[0], p[1], p[2], p[3]);
         fflush(stderr);
     }
-    bridge_write_iostatus(iostatus, ios.Status, (uint32_t)ios.Information);
     bridge_complete_file_io(STACK_ARG(1), STACK_ARG(2), STACK_ARG(3),
-                            iostatus);
+                            iostatus, ios.Status, (uint32_t)ios.Information);
 
     /* Same contract as NtReadFile: an asynchronous request answers
      * STATUS_PENDING even though the write already happened and the status
@@ -6398,14 +7625,54 @@ static void bridge_ObReferenceObjectByHandle(void)
     uint32_t thread = handle == 0xFFFFFFFEu ? thobj_current()
                                             : thobj_from_token(handle);
 
-    (void)obj_type;
+    if (thread && obj_type && obj_type == fobj_type_va()) {
+        if (object_ptr) BRIDGE_MEM32(object_ptr) = 0;
+        g_eax = 0xC0000024u;                     /* STATUS_OBJECT_TYPE_MISMATCH */
+        return;
+    }
     if (thread) {
         thobj_ref(thread);
         if (object_ptr) BRIDGE_MEM32(object_ptr) = thread;
         g_eax = 0;
         return;
     }
-    /* Other objects still have no guest body. */
+    /* Files have a guest FILE_OBJECT (Guest file objects). Asked for as
+     * another type, or a file type asked of something else, the console
+     * answers STATUS_OBJECT_TYPE_MISMATCH (NT's ObReferenceObjectByHandle;
+     * nxdk passes &IoFileObjectType). */
+    {
+        int slot = fobj_for_token(handle, 1);
+        if (slot >= 0) {
+            uint32_t body;
+            if (obj_type && obj_type != fobj_type_va()) {
+                if (object_ptr) BRIDGE_MEM32(object_ptr) = 0;
+                g_eax = 0xC0000024u;             /* STATUS_OBJECT_TYPE_MISMATCH */
+                return;
+            }
+            if (!object_ptr) {                   /* no way to give the reference back */
+                g_eax = 0xC000000Du;             /* STATUS_INVALID_PARAMETER */
+                return;
+            }
+            body = fobj_reference(handle);
+            BRIDGE_MEM32(object_ptr) = body;
+            g_eax = body ? 0 : 0xC000009Au;      /* STATUS_INSUFFICIENT_RESOURCES (or closed meanwhile) */
+            return;
+        }
+        if (obj_type && obj_type == fobj_type_va()) {
+            if (object_ptr) BRIDGE_MEM32(object_ptr) = 0;
+            g_eax = 0xC0000024u;                 /* not a file */
+            return;
+        }
+    }
+    /* Other objects still have no guest body: success with NULL, as before
+     * (said once, so a title that needs one shows up). */
+    {
+        static volatile LONG said;
+        if (InterlockedExchange(&said, 1) == 0)
+            fprintf(stderr, "  [KERNEL] ObReferenceObjectByHandle(0x%08X, type 0x%08X): no guest"
+                            " body for this kind of object, NULL returned (said once)\n",
+                    handle, obj_type);
+    }
     if (object_ptr) BRIDGE_MEM32(object_ptr) = 0;
     g_eax = 0;  /* STATUS_SUCCESS */
 }
@@ -6413,10 +7680,18 @@ static void bridge_ObReferenceObjectByHandle(void)
 /* ── RtlRaiseException (ordinal 302) ─────────────────────
  * VOID RtlRaiseException(PEXCEPTION_RECORD ExceptionRecord)
  *
- * Called by CRT / SEH code to raise structured exceptions.
- * On Xbox this triggers the kernel exception dispatcher.
- * Here: C++ throws are dispatched through the SEH chain (below); every
- * other code is logged and execution continues.
+ * Called by CRT / SEH code to raise structured exceptions. On the console
+ * the kernel dispatches it through the thread's SEH chain (xbox_seh.c).
+ *
+ * C++ throws (0xE06D7363) are dispatched by default, so the title's catch
+ * blocks run (MarkPremier/xboxrecomp 3f45f572, MIT): __CxxFrameHandler
+ * unwinds through RtlUnwind, runs the catch funclet and leaves through
+ * _JumpToContinuation, which the lifter turns into a native longjmp
+ * (recomp_eh_continue, tools/recomp/cxx_eh.py). RECOMP_EH_DISPATCH=0 turns
+ * that off. Every other code is dispatched only with RECOMP_SEH=1 (opt-in):
+ * __except filters run, an __except block is resumed by longjmp
+ * (tools/recomp/seh3.py), __finally blocks run on the unwind. Otherwise, and
+ * when nothing handles it, the raise is logged and returns, as it always did.
  */
 static void bridge_RtlRaiseException(void)
 {
@@ -6431,97 +7706,23 @@ static void bridge_RtlRaiseException(void)
         fflush(stderr);
     }
 
-    /* Handle float exceptions by clearing the FPU status.
-     *
-     * On the real Xbox, RtlRaiseException dispatches through the SEH chain.
-     * For float exceptions (0xC0000090-0xC0000096), the CRT exception handler
-     * clears the x87/SSE status word and continues execution. Without clearing,
-     * the caller re-checks the FPU status, sees the exception still pending,
-     * and re-raises in an infinite loop.
-     *
-     * _clearfp() clears both x87 and SSE exception flags on Windows x64.
-     */
-    if (code >= 0xC0000090u && code <= 0xC0000096u) {
+    /* Float exceptions (0xC0000090-0xC0000096) with nothing dispatching
+     * them: the CRT handler that would clear the x87/SSE status never
+     * runs, the caller re-checks the status, sees the exception still
+     * pending and re-raises forever. Clear it here instead. */
+    if (code >= 0xC0000090u && code <= 0xC0000096u && !xbox_SehWantsDispatch(code)) {
         _clearfp();
     }
 
-    /* C++ throws (0xE06D7363) go through the SEH chain as on the console, so
-     * the title's catch blocks run (MarkPremier/xboxrecomp 3f45f572, MIT).
-     * A handler that catches never returns here: __CxxFrameHandler unwinds
-     * through RtlUnwind, runs the catch funclet and leaves through
-     * _JumpToContinuation, which the lifter turns into a native longjmp
-     * (recomp_eh_continue, tools/recomp/cxx_eh.py). Anything still here was
-     * not caught -- terminate() on the console -- and keeps the old
-     * log-and-return. Only C++ throws: other codes are unchanged.
-     * RECOMP_EH_DISPATCH=0 restores the old behaviour for every throw. */
-    if (code == 0xE06D7363u && record_ptr) {
-        static int dispatch = -1;
-        if (dispatch < 0) {
-            const char *v = getenv("RECOMP_EH_DISPATCH");
-            dispatch = !(v && v[0] == '0');
-        }
-        if (dispatch) {
-            uint32_t saved_esp = g_esp;
-            uint32_t reg = BRIDGE_MEM32(XBOX_FS_BASE), prev_reg = 0, context;
-            int guard;
-
-            g_esp -= 0x300;              /* a CONTEXT the handlers may look at */
-            context = g_esp;
-            memset((uint8_t *)XBOX_TO_NATIVE(context), 0, 0x300);
-            g_eax = 1;                   /* ExceptionContinueSearch */
-
-            for (guard = 0; guard < XBOX_SEH_MAX_FRAMES; guard++) {
-                uint32_t handler, nested;
-                recomp_func_t fn;
-
-                if (reg == XBOX_SEH_END_OF_CHAIN || reg == 0)
-                    break;
-                if ((reg & 3u) || reg < XBOX_STACK_BASE || reg >= XBOX_STACK_TOP)
-                    break;
-                if (prev_reg && reg <= prev_reg)
-                    break;
-
-                handler = BRIDGE_MEM32(reg + 4);
-                fn = handler ? recomp_lookup(handler) : NULL;
-                if (!fn && handler) fn = recomp_lookup_manual(handler);
-                if (fn) {
-                    uint32_t ebp_was = g_ebp, seh_was = g_seh_ebp;
-                    /* The dispatcher's own registration, as the kernel
-                     * pushes one around each handler: _UnwindNestedFrames
-                     * relinks it above the target frame and
-                     * _JumpToContinuation pops it. No handler, so RtlUnwind
-                     * steps over it. */
-                    g_esp -= 8;
-                    nested = g_esp;
-                    BRIDGE_MEM32(nested)     = BRIDGE_MEM32(XBOX_FS_BASE);
-                    BRIDGE_MEM32(nested + 4) = 0;
-                    BRIDGE_MEM32(XBOX_FS_BASE) = nested;
-
-                    /* EXCEPTION_DISPOSITION handler(record, frame, context,
-                     * dispatcher) -- cdecl, as in RtlUnwind above. */
-                    g_esp -= 4; BRIDGE_MEM32(g_esp) = 0;
-                    g_esp -= 4; BRIDGE_MEM32(g_esp) = context;
-                    g_esp -= 4; BRIDGE_MEM32(g_esp) = reg;
-                    g_esp -= 4; BRIDGE_MEM32(g_esp) = record_ptr;
-                    g_esp -= 4; BRIDGE_MEM32(g_esp) = 0;  /* return address */
-                    fn();
-                    g_ebp = ebp_was; g_seh_ebp = seh_was;
-                    g_esp += 16;
-
-                    BRIDGE_MEM32(XBOX_FS_BASE) = BRIDGE_MEM32(nested);
-                    g_esp += 8;
-                    if (g_eax == 0)              /* ExceptionContinueExecution */
-                        break;
-                }
-                prev_reg = reg;
-                reg = BRIDGE_MEM32(reg);
-            }
-            g_esp = saved_esp;
-            if (g_eax != 0) {
-                fprintf(stderr, "  [EH] C++ exception record 0x%08X not caught by the title\n",
-                        record_ptr);
-                fflush(stderr);
-            }
+    if (record_ptr && xbox_SehWantsDispatch(code)) {
+        /* stdcall, one argument: the caller's esp after the call is
+         * g_esp + 4 (kernel_thunk_dispatch popped the return address,
+         * which is still at g_esp - 4). */
+        if (!xbox_SehRaise(record_ptr, BRIDGE_MEM32(g_esp - 4), g_esp + 4)
+                && code == 0xE06D7363u) {
+            fprintf(stderr, "  [EH] C++ exception record 0x%08X not caught by the title\n",
+                    record_ptr);
+            fflush(stderr);
         }
     }
 
@@ -6531,15 +7732,38 @@ static void bridge_RtlRaiseException(void)
 /* ── MmMapIoSpace (ordinal 177) ──────────────────────────
  * PVOID MmMapIoSpace(ULONG_PTR PhysicalAddress, ULONG NumberOfBytes, ULONG Protect)
  *
- * Maps physical I/O memory (GPU registers, etc.) into virtual address space.
- * Allocate from Xbox heap so the returned pointer is a valid Xbox VA.
- */
+ * Maps physical memory into virtual address space. It handed back a fresh
+ * heap block, detached from what the title asked to map: a driver reading
+ * NV2A registers through it read zeros, and its writes went nowhere.
+ * Now the address that already maps that physical memory here:
+ *   - the device space, 0xFD000000 and up (NV2A, the MCPX's APU, ACI, USB,
+ *     NIC, flash), which the memory layout maps at its own address, as the
+ *     console's kernel does [guess: the Xbox memory map's identity-mapped
+ *     device window; not checked on hardware];
+ *   - RAM, through the contiguous window (0x80000000 | physical), which is
+ *     the console's own mapping of all of RAM;
+ *   - anything else (nothing the console has) keeps the old heap block.
+ * Lead: the 2026-12-13 sweep's L310 (Xermu ae0fe1e7, GPL, idea only). */
+static int mmio_mapped_va(uint32_t va)
+{
+    return va >= 0xFD000000u
+        || (va >= XBOX_CONTIG_BASE && va - XBOX_CONTIG_BASE < g_xbox_total_ram);
+}
+
 static void bridge_MmMapIoSpace(void)
 {
     uint32_t phys_addr = STACK_ARG(0);
     uint32_t num_bytes = STACK_ARG(1);
     uint32_t protect = STACK_ARG(2);
-    uint32_t xbox_va = xbox_HeapAlloc(num_bytes, 4096);
+    uint32_t xbox_va;
+
+    if (phys_addr >= 0xFD000000u)
+        xbox_va = phys_addr;
+    else if (g_xbox_total_ram && phys_addr < g_xbox_total_ram
+             && num_bytes <= g_xbox_total_ram - phys_addr)
+        xbox_va = XBOX_CONTIG_BASE | phys_addr;
+    else
+        xbox_va = xbox_HeapAlloc(num_bytes, 4096);
 
     fprintf(stderr, "  [KERNEL] MmMapIoSpace: phys=0x%08X size=%u → Xbox VA 0x%08X\n",
             phys_addr, num_bytes, xbox_va);
@@ -6810,10 +8034,18 @@ static void bridge_NtCreateMutant(void)
     HANDLE h = NULL;
     NTSTATUS st;
 
+    uint32_t named = named_open_existing(STACK_ARG(1), NAMED_MUTANT, handle_va, 1);
+
+    if (named != 0xFFFFFFFFu) {          /* a name that exists */
+        g_eax = named;
+        return;
+    }
     bridge_build_oa(STACK_ARG(1), &oa, &name);
     st = xbox_NtCreateMutant(&h, STACK_ARG(1) ? &oa : NULL,
                              (BOOLEAN)STACK_ARG(2));
     if (st >= 0 && handle_va) bridge_write_handle(handle_va, h);
+    if (st >= 0)
+        named_created(STACK_ARG(1), NAMED_MUTANT, h);
     g_eax = (uint32_t)st;
 }
 
@@ -6841,6 +8073,7 @@ static void bridge_NtReleaseMutant(void)
 
     HANDLE h = bridge_resolve_handle(STACK_ARG(0));
 
+    xbox_CpuSignalBegin(h);
     g_eax = (uint32_t)xbox_NtReleaseMutant(
         h, count_va ? (PLONG)XBOX_TO_NATIVE(count_va) : NULL);
     if (g_eax == 0)
@@ -6895,6 +8128,7 @@ static void bridge_NtResumeThread(void)
 static void bridge_ObfDereferenceObject(void)
 {
     thobj_unref(g_ecx);   /* no-op unless ecx is a thread object */
+    fobj_dereference(g_ecx);   /* likewise for a file object */
     xbox_ObfDereferenceObject(XBOX_TO_NATIVE(g_ecx));
     g_eax = 0;
 }
@@ -6914,6 +8148,7 @@ static void bridge_ObfDereferenceObject(void)
 static void bridge_ObfReferenceObject(void)
 {
     thobj_ref(g_ecx);     /* no-op unless ecx is a thread object */
+    fobj_add_ref(g_ecx);  /* likewise for a file object */
     xbox_ObfReferenceObject(XBOX_TO_NATIVE(g_ecx));
     g_eax = 0;
 }
@@ -6996,7 +8231,10 @@ static void bridge_ExSaveNonVolatileSetting(void)
  * matches against the block table and takes the raw 32-bit guest VA. */
 static void bridge_MmUnmapIoSpace(void)
 {
-    xbox_HeapFree(STACK_ARG(0));
+    /* Only a heap block MmMapIoSpace made; a device or RAM address is the
+     * memory itself (see MmMapIoSpace). */
+    if (!mmio_mapped_va(STACK_ARG(0)))
+        xbox_HeapFree(STACK_ARG(0));
     g_eax = 0;
 }
 
@@ -7051,12 +8289,19 @@ static void bridge_NtCreateSemaphore(void)
     uint32_t handle_va = STACK_ARG(0);
     HANDLE h = NULL;
     NTSTATUS st;
+    uint32_t named = named_open_existing(STACK_ARG(1), NAMED_SEMAPHORE, handle_va, 1);
 
+    if (named != 0xFFFFFFFFu) {          /* a name that exists */
+        g_eax = named;
+        return;
+    }
     st = xbox_NtCreateSemaphore(
         &h, XBOX_TO_NATIVE(STACK_ARG(1)),
         (LONG)STACK_ARG(2), (LONG)STACK_ARG(3));
     if (st >= 0 && handle_va)
         bridge_write_handle(handle_va, h);
+    if (st >= 0)
+        named_created(STACK_ARG(1), NAMED_SEMAPHORE, h);
     g_eax = (uint32_t)st;
 }
 
@@ -7068,6 +8313,7 @@ static void bridge_NtReleaseSemaphore(void)
     HANDLE h = bridge_resolve_handle(STACK_ARG(0));
     LONG n = (LONG)STACK_ARG(1);
 
+    xbox_CpuSignalBegin(h);
     g_eax = (uint32_t)xbox_NtReleaseSemaphore(
         h, n, count_va ? (PLONG)XBOX_TO_NATIVE(count_va) : NULL);
     if (g_eax == 0)                         /* SEMAPHORE_INCREMENT, assumed (cpu=one) */
@@ -7097,11 +8343,18 @@ static void bridge_KeWaitForMultipleObjects(void)
     uint32_t wait_type  = STACK_ARG(2);
     uint32_t alertable  = STACK_ARG(5);   /* 3=WaitReason, 4=WaitMode */
     uint32_t timeout_va = STACK_ARG(6);
-    HANDLE handles[BRIDGE_MAXIMUM_WAIT_OBJECTS];
+    HANDLE handles[BRIDGE_MAXIMUM_WAIT_OBJECTS], wake;
     uint32_t i;
+    int apc;
 
     if (count == 0) {
         g_eax = (uint32_t)STATUS_INVALID_PARAMETER;
+        return;
+    }
+    wake = count < BRIDGE_MAXIMUM_WAIT_OBJECTS
+         ? gapc_alert_event(STACK_ARG(4), alertable, timeout_va, wait_type == 0) : NULL;
+    if ((apc = gapc_wait_enter(STACK_ARG(4), alertable)) >= 0) {
+        g_eax = (uint32_t)apc;
         return;
     }
     if (count > BRIDGE_MAXIMUM_WAIT_OBJECTS)
@@ -7117,11 +8370,18 @@ static void bridge_KeWaitForMultipleObjects(void)
             handles[i] = bridge_resolve_handle(obj);
     }
 
-    g_eax = (uint32_t)xbox_KeWaitForMultipleObjects(
-        count, (PVOID *)handles, wait_type,
-        STACK_ARG(3), (KPROCESSOR_MODE)STACK_ARG(4),
-        (BOOLEAN)alertable, XBOX_TO_NATIVE(timeout_va),
-        XBOX_TO_NATIVE(STACK_ARG(7)));
+    for (i = 0; wake && i < count; i++)
+        if (!handles[i])
+            wake = NULL;                 /* an object with no host twin */
+    if (wake)
+        g_eax = gapc_alertable_wait(handles, count, wake, timeout_va);
+    else
+        g_eax = (uint32_t)xbox_KeWaitForMultipleObjects(
+            count, (PVOID *)handles, wait_type,
+            STACK_ARG(3), (KPROCESSOR_MODE)STACK_ARG(4),
+            (BOOLEAN)alertable, XBOX_TO_NATIVE(timeout_va),
+            XBOX_TO_NATIVE(STACK_ARG(7)));
+    g_eax = gapc_wait_leave(g_eax, STACK_ARG(4), alertable);
 }
 
 #undef BRIDGE_MAXIMUM_WAIT_OBJECTS
@@ -7630,7 +8890,8 @@ static void bridge_RtlAnsiStringToUnicodeString(void)
     }
     s_len   = BRIDGE_MEM16(src_va + 0);
     s_buf_va = BRIDGE_MEM32(src_va + 4);
-    if (!s_buf_va) {
+    /* An empty string may have no buffer (RtlInitAnsiString(NULL)). */
+    if (!s_buf_va && s_len) {
         g_eax = 0xC000000Du;
         return;
     }
@@ -7647,7 +8908,7 @@ static void bridge_RtlAnsiStringToUnicodeString(void)
         BRIDGE_MEM32(dst_va + 4) = d_buf_va;
     } else {
         if (d_max < unicode_bytes) {
-            g_eax = 0xC0000205u;   /* STATUS_BUFFER_OVERFLOW */
+            g_eax = 0x80000005u;   /* STATUS_BUFFER_OVERFLOW (was 0xC0000205) */
             return;
         }
         d_buf_va = BRIDGE_MEM32(dst_va + 4);
@@ -7657,14 +8918,22 @@ static void bridge_RtlAnsiStringToUnicodeString(void)
         }
     }
 
-    result = MultiByteToWideChar(XBOX_GUEST_CP, 0,
+    /* An empty source converts to an empty string (MultiByteToWideChar of
+     * nothing returns 0, which read as a failure: Length left unset and an
+     * allocated block leaked; Xrecomp ae9c7ab3). */
+    result = s_len ? MultiByteToWideChar(XBOX_GUEST_CP, 0,
         (const char*)XBOX_TO_NATIVE(s_buf_va), (int)s_len,
-        (WCHAR*)XBOX_TO_NATIVE(d_buf_va), (int)(unicode_bytes / sizeof(WCHAR)));
-    if (result > 0) {
+        (WCHAR*)XBOX_TO_NATIVE(d_buf_va), (int)(unicode_bytes / sizeof(WCHAR))) : 0;
+    if (result > 0 || !s_len) {
         BRIDGE_MEM16(dst_va + 0) = (uint16_t)(result * sizeof(WCHAR));
         ((WCHAR*)XBOX_TO_NATIVE(d_buf_va))[result] = 0;
         g_eax = 0;
     } else {
+        if (do_alloc) {                /* nothing of it is the caller's */
+            xbox_HeapFree(d_buf_va);
+            BRIDGE_MEM16(dst_va + 2) = 0;
+            BRIDGE_MEM32(dst_va + 4) = 0;
+        }
         g_eax = 0xC0000001u;   /* STATUS_UNSUCCESSFUL */
     }
 }
@@ -7686,7 +8955,7 @@ static void bridge_RtlUnicodeStringToAnsiString(void)
     }
     s_len   = BRIDGE_MEM16(src_va + 0);
     s_buf_va = BRIDGE_MEM32(src_va + 4);
-    if (!s_buf_va) {
+    if (!s_buf_va && s_len) {
         g_eax = 0xC000000Du;
         return;
     }
@@ -7703,7 +8972,7 @@ static void bridge_RtlUnicodeStringToAnsiString(void)
         BRIDGE_MEM32(dst_va + 4) = d_buf_va;
     } else {
         if (d_max < ansi_bytes) {
-            g_eax = 0xC0000205u;
+            g_eax = 0x80000005u;   /* STATUS_BUFFER_OVERFLOW */
             return;
         }
         d_buf_va = BRIDGE_MEM32(dst_va + 4);
@@ -7713,15 +8982,20 @@ static void bridge_RtlUnicodeStringToAnsiString(void)
         }
     }
 
-    result = WideCharToMultiByte(XBOX_GUEST_CP, 0,
+    result = s_len >= sizeof(WCHAR) ? WideCharToMultiByte(XBOX_GUEST_CP, 0,
         (const WCHAR*)XBOX_TO_NATIVE(s_buf_va), (int)(s_len / sizeof(WCHAR)),
-        (char*)XBOX_TO_NATIVE(d_buf_va), (int)ansi_bytes, NULL, NULL);
-    if (result > 0) {
+        (char*)XBOX_TO_NATIVE(d_buf_va), (int)ansi_bytes, NULL, NULL) : 0;
+    if (result > 0 || s_len < sizeof(WCHAR)) {
         BRIDGE_MEM16(dst_va + 0) = (uint16_t)result;
-        if ((uint16_t)result < d_max)
+        if (do_alloc || (uint32_t)result < d_max)
             ((char*)XBOX_TO_NATIVE(d_buf_va))[result] = 0;
         g_eax = 0;
     } else {
+        if (do_alloc) {
+            xbox_HeapFree(d_buf_va);
+            BRIDGE_MEM16(dst_va + 2) = 0;
+            BRIDGE_MEM32(dst_va + 4) = 0;
+        }
         g_eax = 0xC0000001u;
     }
 }
@@ -7733,8 +9007,10 @@ static void bridge_RtlUnicodeStringToAnsiString(void)
  * The source resolves through the table, DuplicateHandle produces a real
  * native handle, and the target lands via bridge_write_handle as a fresh
  * token -- same shape as NtCreateEvent. DUPLICATE_CLOSE_SOURCE also closes
- * the native handle behind the source token, which is why the source token is
- * NOT consumed here (the OS handle it wraps is gone after this call). */
+ * the native handle behind the source token, so the source token is taken
+ * out of the table too (it was left there, and a later NtClose of it closed
+ * that handle a second time: on POSIX, where the duplicate is the same
+ * object, that dropped the duplicate's reference). */
 static void bridge_NtDuplicateObject(void)
 {
     uint32_t target_va = STACK_ARG(1);
@@ -7748,6 +9024,11 @@ static void bridge_NtDuplicateObject(void)
     }
     if (STACK_ARG(2) & 0x1) opts |= DUPLICATE_CLOSE_SOURCE;
     if (STACK_ARG(2) & 0x2) opts |= DUPLICATE_SAME_ACCESS;
+    /* A file's source is closed below, by the same path as NtClose, so its
+     * file object keeps a host handle that is still open. */
+    int close_file_source = (opts & DUPLICATE_CLOSE_SOURCE) && fobj_is_file_token(STACK_ARG(0));
+    if (close_file_source)
+        opts &= ~(DWORD)DUPLICATE_CLOSE_SOURCE;
 
     if (!DuplicateHandle(GetCurrentProcess(), src, GetCurrentProcess(),
                          &dup, 0, FALSE, opts)) {
@@ -7765,8 +9046,17 @@ static void bridge_NtDuplicateObject(void)
     }
     BRIDGE_MEM32(target_va) = bridge_handle_token_ex(dup, 1);
     thobj_attach_token(BRIDGE_MEM32(target_va), thobj_from_token(STACK_ARG(0)));
-    if (opts & DUPLICATE_CLOSE_SOURCE)
+    fobj_duplicated(STACK_ARG(0), BRIDGE_MEM32(target_va));
+    if (close_file_source) {
+        bridge_close_token(STACK_ARG(0));
+    } else if (opts & DUPLICATE_CLOSE_SOURCE) {
         thobj_detach_token(STACK_ARG(0));
+        /* The source handle is closed (NT's DUPLICATE_CLOSE_SOURCE): its
+         * token goes too, or a later NtClose of it would close the host
+         * handle DuplicateHandle already closed (and, for a file object,
+         * count a handle that is gone). */
+        (void)bridge_take_handle(STACK_ARG(0));
+    }
     g_eax = 0;
 }
 
@@ -8144,7 +9434,11 @@ static void bridge_RtlDowncaseUnicodeString(void)
     dp = (uint16_t *)XBOX_TO_NATIVE(d_buf);
     for (i = 0; i < (uint32_t)(s_len / 2); i++)
         dp[i] = (uint16_t)towlower((wint_t)sp[i]);
-    dp[(uint32_t)(s_len / 2)] = 0;
+    /* A NUL only where the buffer has room for one: NT's version writes
+     * none, and an in-place call (Dest == Source, MaximumLength == Length)
+     * had the word after the string overwritten (Xrecomp 47ceca36). */
+    if (d_buf && (do_alloc || (uint32_t)d_max >= (uint32_t)s_len + 2u))
+        dp[(uint32_t)(s_len / 2)] = 0;
     BRIDGE_MEM16(dst_va + 0) = s_len;
     g_eax = 0;   /* STATUS_SUCCESS */
 }
@@ -8181,7 +9475,11 @@ static void bridge_RtlUpcaseUnicodeString(void)
     dp = (uint16_t *)XBOX_TO_NATIVE(d_buf);
     for (i = 0; i < (uint32_t)(s_len / 2); i++)
         dp[i] = (uint16_t)towupper((wint_t)sp[i]);
-    dp[(uint32_t)(s_len / 2)] = 0;
+    /* A NUL only where the buffer has room for one: NT's version writes
+     * none, and an in-place call (Dest == Source, MaximumLength == Length)
+     * had the word after the string overwritten (Xrecomp 47ceca36). */
+    if (d_buf && (do_alloc || (uint32_t)d_max >= (uint32_t)s_len + 2u))
+        dp[(uint32_t)(s_len / 2)] = 0;
     BRIDGE_MEM16(dst_va + 0) = s_len;
     g_eax = 0;   /* STATUS_SUCCESS */
 }
@@ -8934,33 +10232,13 @@ static void ke_event_sync_for_wait(uint32_t va, HANDLE h)
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
- * Data Exports (102, 120, 154, 240, 245, 249)
+ * Data Exports (102, 240, 245, 249; 120 and 154 are real data now)
  *
  * These ordinals are DATA exports, not functions. The bridge returns a guest
- * VA inside the kernel data page so the title can dereference it. The offsets
- * below (0x510-0x558) are free in xbox_memory_layout.h's KDATA block (existing
- * slots end at 0x4B0+64, KiBugCheckData uses 0x500, page is 4 KB). Prefer
- * moving them into xbox_memory_layout.h and dropping the guarded defines here.
+ * VA inside the kernel data page (its KDATA_ slots: xbox_memory_layout.h) so
+ * the title can dereference it.
  * ═══════════════════════════════════════════════════════════════════════════
  */
-#ifndef KDATA_MMGLOBAL
-#define KDATA_MMGLOBAL          0x510  /* MmGlobalData (4 bytes) */
-#endif
-#ifndef KDATA_INTERRUPT_TIME
-#define KDATA_INTERRUPT_TIME    0x520  /* KeInterruptTime (LARGE_INTEGER, 8 bytes) */
-#endif
-#ifndef KDATA_SYSTEM_TIME
-#define KDATA_SYSTEM_TIME       0x530  /* KeSystemTime (LARGE_INTEGER, 8 bytes) */
-#endif
-#ifndef KDATA_OBJ_DIR_TYPE
-#define KDATA_OBJ_DIR_TYPE      0x540  /* ObDirectoryObjectType (4 bytes) */
-#endif
-#ifndef KDATA_OBJ_HANDLE_TABLE
-#define KDATA_OBJ_HANDLE_TABLE  0x548  /* ObpObjectHandleTable (4 bytes) */
-#endif
-#ifndef KDATA_OBJ_SYM_LINK_TYPE
-#define KDATA_OBJ_SYM_LINK_TYPE 0x550  /* ObSymbolicLinkObjectType (4 bytes) */
-#endif
 
 /* --- MmGlobalData (ordinal 102, 0 args) --- */
 static void bridge_MmGlobalData(void)
@@ -8972,36 +10250,8 @@ static void bridge_MmGlobalData(void)
     g_eax = XBOX_KERNEL_DATA_BASE + KDATA_MMGLOBAL;
 }
 
-/* --- KeInterruptTime (ordinal 120, 0 args) --- */
-static void bridge_KeInterruptTime(void)
-{
-    /* Refresh the 100ns-since-boot counter before handing out the pointer.
-     * Lockstep: KeQueryInterruptTime's, its clock's (kernel_hal.c). */
-    ULONGLONG t = xbox_LockstepMode() > 0 ? xbox_KeQueryInterruptTime()
-        : (ULONGLONG)GetTickCount64() * 10000ull + xbox_GuestSkewNs() / 100u;
-    BRIDGE_MEM32(XBOX_KERNEL_DATA_BASE + KDATA_INTERRUPT_TIME + 0) = (uint32_t)t;
-    BRIDGE_MEM32(XBOX_KERNEL_DATA_BASE + KDATA_INTERRUPT_TIME + 4) = (uint32_t)(t >> 32);
-    g_eax = XBOX_KERNEL_DATA_BASE + KDATA_INTERRUPT_TIME;
-}
-
-/* --- KeSystemTime (ordinal 154, 0 args) --- */
-static void bridge_KeSystemTime(void)
-{
-    /* Refresh the 100ns-since-1601 clock before handing out the pointer. */
-    FILETIME ft;
-    ULONGLONG t;
-    if (xbox_LockstepMode() > 0) {         /* KeQuerySystemTime's (kernel_hal.c) */
-        LARGE_INTEGER li;
-        xbox_KeQuerySystemTime(&li);
-        t = (ULONGLONG)li.QuadPart;
-    } else {
-        GetSystemTimeAsFileTime(&ft);
-        t = (((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime) + xbox_GuestSkewNs() / 100u;
-    }
-    BRIDGE_MEM32(XBOX_KERNEL_DATA_BASE + KDATA_SYSTEM_TIME + 0) = (uint32_t)t;
-    BRIDGE_MEM32(XBOX_KERNEL_DATA_BASE + KDATA_SYSTEM_TIME + 4) = (uint32_t)(t >> 32);
-    g_eax = XBOX_KERNEL_DATA_BASE + KDATA_SYSTEM_TIME;
-}
+/* KeInterruptTime (120) and KeSystemTime (154): data exports now
+ * (kernel_data_va_for_ordinal). */
 
 /* --- ObDirectoryObjectType (ordinal 240, 0 args) --- */
 static void bridge_ObDirectoryObjectType(void)
@@ -9091,31 +10341,36 @@ static void bridge_DbgUnLoadImageSymbols(void)
 /* --- ExAcquireReadWriteLockExclusive (ordinal 12, 1 arg = 4 bytes) --- */
 static void bridge_ExAcquireReadWriteLockExclusive(void)
 {
-    (void)STACK_ARG(0);
+    xbox_RwLockAcquireExclusive(STACK_ARG(0));   /* kernel_ksync.c */
     g_eax = 0;
 }
 
 /* --- ExAcquireReadWriteLockShared (ordinal 13, 1 arg = 4 bytes) --- */
 static void bridge_ExAcquireReadWriteLockShared(void)
 {
-    (void)STACK_ARG(0);
+    xbox_RwLockAcquireShared(STACK_ARG(0));
     g_eax = 0;
 }
 
 /* --- ExInitializeReadWriteLock (ordinal 18, 1 arg = 4 bytes) --- */
 static void bridge_ExInitializeReadWriteLock(void)
 {
-    uint32_t lock_va = STACK_ARG(0);
-    if (lock_va)
-        memset(XBOX_TO_NATIVE(lock_va), 0, 24);
+    /* The 0x34-byte ERWLOCK, LockCount -1 (it zeroed 24 bytes, which
+     * reads as held once). */
+    xbox_RwLockInit(STACK_ARG(0));
     g_eax = 0;
 }
 
-/* --- ExInterlockedAddLargeInteger (ordinal 19, 3 args = 12 bytes)
+/* --- ExInterlockedAddLargeInteger (ordinal 19, 4 args = 16 bytes)
  * LARGE_INTEGER ExInterlockedAddLargeInteger(PLARGE_INTEGER Addend,
- *                                            LARGE_INTEGER Increment);
- * Addend (4) + Increment.Low (4) + Increment.High (4). Returns the PREVIOUS
- * value of Addend in edx:eax. */
+ *                                            LARGE_INTEGER Increment,
+ *                                            PKSPIN_LOCK Lock);
+ * Addend (4) + Increment.Low (4) + Increment.High (4) + Lock (4): the
+ * kernel's return pops 16 bytes [verified: nxdk lib/xboxkrnl/xboxkrnl.h, and
+ * nxdk PR #782, whose author checked the pop on hardware]. It popped 12 here
+ * and left 4 bytes on the caller's stack at every call. The lock is not
+ * taken: the add is one interlocked operation. Returns the PREVIOUS value of
+ * Addend in edx:eax. */
 static void bridge_ExInterlockedAddLargeInteger(void)
 {
     uint32_t addend_va = STACK_ARG(0);
@@ -9235,7 +10490,7 @@ static void bridge_ExRaiseStatus(void)
 /* --- ExReleaseReadWriteLock (ordinal 28, 1 arg = 4 bytes) --- */
 static void bridge_ExReleaseReadWriteLock(void)
 {
-    (void)STACK_ARG(0);
+    xbox_RwLockRelease(STACK_ARG(0));
     g_eax = 0;
 }
 
@@ -9433,26 +10688,25 @@ static void bridge_InterlockedExchangeAdd(void)
     g_eax = (uint32_t)InterlockedExchangeAdd(dst, (LONG)g_edx);
 }
 
-/* --- InterlockedFlushSList (ordinal 56, fastcall) --- */
+/* --- InterlockedFlushSList (ordinal 56, fastcall: ecx = ListHead) ---
+ * The SLists live in guest memory (kernel_ksync.c). Push used to drop the
+ * node and Pop to return NULL. */
 static void bridge_InterlockedFlushSList(void)
 {
-    (void)g_ecx;
-    g_eax = 0;
+    g_eax = xbox_SListFlush(g_ecx);
 }
 
-/* --- InterlockedPopEntrySList (ordinal 57, fastcall) --- */
+/* --- InterlockedPopEntrySList (ordinal 57, fastcall: ecx = ListHead) --- */
 static void bridge_InterlockedPopEntrySList(void)
 {
-    (void)g_ecx;
-    g_eax = 0;
+    g_eax = xbox_SListPop(g_ecx);
 }
 
-/* --- InterlockedPushEntrySList (ordinal 58, fastcall) --- */
+/* --- InterlockedPushEntrySList (ordinal 58, fastcall: ecx = ListHead,
+ * edx = ListEntry); returns the old first entry --- */
 static void bridge_InterlockedPushEntrySList(void)
 {
-    (void)g_ecx;
-    (void)g_edx;
-    g_eax = 0;
+    g_eax = xbox_SListPush(g_ecx, g_edx);
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -9511,27 +10765,47 @@ static void bridge_IoFreeIrp(void)
     g_eax = 0;
 }
 
-/* --- IoQueryFileInformation (ordinal 75, 5 args = 20 bytes) --- */
-static void bridge_IoQueryFileInformation(void)
+/* --- IoQueryFileInformation (ordinal 75) / IoQueryVolumeInformation (76),
+ * 5 args = 20 bytes: (PFILE_OBJECT FileObject, class, ULONG Length,
+ * PVOID Information, PULONG ReturnedLength) [verified: nxdk xboxkrnl.h's
+ * declarations, by way of a fetched summary]. The object is a guest
+ * FILE_OBJECT ObReferenceObjectByHandle gave (Guest file objects); the
+ * query is NtQuery*InformationFile's own, on the host handle the object
+ * keeps, so a closed handle's object still answers while referenced.
+ * ReturnedLength gets the IO_STATUS_BLOCK's Information. A pointer that is
+ * no file object is STATUS_INVALID_PARAMETER, as before. */
+static void bridge_io_query(int volume)
 {
-    (void)STACK_ARG(0);
-    (void)STACK_ARG(1);
-    (void)STACK_ARG(2);
-    (void)STACK_ARG(3);
-    (void)STACK_ARG(4);
-    g_eax = 0xC000000D;  /* STATUS_INVALID_PARAMETER */
+    uint32_t fo      = STACK_ARG(0);
+    uint32_t cls     = STACK_ARG(1);
+    uint32_t length  = STACK_ARG(2);
+    uint32_t info_va = STACK_ARG(3);
+    uint32_t ret_va  = STACK_ARG(4);
+    XBOX_IO_STATUS_BLOCK ios;
+    HANDLE h = fobj_pin(fo);
+
+    if (!h) {
+        g_eax = 0xC000000Du;                     /* STATUS_INVALID_PARAMETER */
+        return;
+    }
+    memset(&ios, 0, sizeof ios);
+    if (!bridge_buf_ok(info_va, length, volume ? "IoQueryVolumeInformation"
+                                               : "IoQueryFileInformation")) {
+        g_eax = 0xC0000005u;                     /* STATUS_ACCESS_VIOLATION */
+    } else if (volume) {
+        g_eax = (uint32_t)xbox_NtQueryVolumeInformationFile(h, &ios,
+                    XBOX_TO_NATIVE(info_va), length, (XBOX_FS_INFORMATION_CLASS)cls);
+    } else {
+        g_eax = (uint32_t)xbox_NtQueryInformationFile(h, &ios,
+                    XBOX_TO_NATIVE(info_va), length, (XBOX_FILE_INFORMATION_CLASS)cls);
+    }
+    if (ret_va && bridge_va_mapped(ret_va, 4))
+        BRIDGE_MEM32(ret_va) = g_eax == 0xC0000005u ? 0 : (uint32_t)ios.Information;
+    fobj_unpin(fo);
 }
 
-/* --- IoQueryVolumeInformation (ordinal 76, 5 args = 20 bytes) --- */
-static void bridge_IoQueryVolumeInformation(void)
-{
-    (void)STACK_ARG(0);
-    (void)STACK_ARG(1);
-    (void)STACK_ARG(2);
-    (void)STACK_ARG(3);
-    (void)STACK_ARG(4);
-    g_eax = 0xC000000D;  /* STATUS_INVALID_PARAMETER */
-}
+static void bridge_IoQueryFileInformation(void)   { bridge_io_query(0); }
+static void bridge_IoQueryVolumeInformation(void) { bridge_io_query(1); }
 
 /* --- IoQueueThreadIrp (ordinal 77, 1 arg = 4 bytes) --- */
 static void bridge_IoQueueThreadIrp(void)
@@ -9702,10 +10976,13 @@ static void bridge_KePulseEvent(void)
 
     h = ke_event_shadow(guest_va);
     if (h) {
+        xbox_CpuSignalBegin(h);
         PulseEvent(h);
         ke_event_store(guest_va, h, 0);     /* the header reads clear after */
-    } else if ((h = XBOX_TO_NATIVE(guest_va)) != NULL)
+    } else if ((h = XBOX_TO_NATIVE(guest_va)) != NULL) {
+        xbox_CpuSignalBegin(h);
         PulseEvent(h);
+    }
     ke_event_mirror(guest_va, h, 0);    /* a pulse leaves it not signalled */
     if (h)
         xbox_CpuSignalled(h, 0, (int)(LONG)increment);   /* cpu=one */
@@ -9728,6 +11005,8 @@ static void bridge_KeReleaseMutant(void)
     h = ke_shadow_lookup(guest_va);
     if (!h)
         h = XBOX_TO_NATIVE(guest_va);
+    if (h)
+        xbox_CpuSignalBegin(h);
     if (h && ReleaseMutex(h))
         xbox_CpuSignalled(h, 1, (int)(LONG)increment);   /* cpu=one */
 
@@ -9748,6 +11027,8 @@ static void bridge_KeReleaseSemaphore(void)
     h = ke_shadow_lookup(guest_va);
     if (!h)
         h = XBOX_TO_NATIVE(guest_va);
+    if (h)
+        xbox_CpuSignalBegin(h);
     if (h && ReleaseSemaphore(h, (LONG)adjustment, NULL))   /* cpu=one: */
         xbox_CpuSignalled(h, (LONG)adjustment > 0 ? (int)adjustment : 1,
                           (int)(LONG)increment);
@@ -9830,21 +11111,28 @@ static void bridge_KeEnterCriticalRegion(void)
     g_eax = 0;
 }
 
-/* --- KeInitializeApc (ordinal 105, 6 args = 24 bytes) --- */
+/* --- KeInitializeApc (ordinal 105, 7 args = 28 bytes) ---
+ * VOID KeInitializeApc(PRKAPC Apc, PRKTHREAD Thread, PKKERNEL_ROUTINE
+ *     KernelRoutine, PKRUNDOWN_ROUTINE RundownRoutine, PKNORMAL_ROUTINE
+ *     NormalRoutine, KPROCESSOR_MODE ApcMode, PVOID NormalContext)
+ * Seven (nxdk xboxkrnl.h; NT's eight less ApcStateIndex): it was popped as
+ * six, 4 bytes of the caller's stack left behind, and the KAPC zeroed
+ * instead of filled. No NormalRoutine makes it a kernel APC with no
+ * context (ReactOS KeInitializeApc). */
 static void bridge_KeInitializeApc(void)
 {
     uint32_t apc_va = STACK_ARG(0);
 
     if (apc_va) {
-        BRIDGE_MEM8(apc_va + 0)  = 0;
-        BRIDGE_MEM8(apc_va + 1)  = 0;
-        BRIDGE_MEM8(apc_va + 2)  = 0;
-        BRIDGE_MEM8(apc_va + 3)  = 0;
-        BRIDGE_MEM32(apc_va + 4) = 0;
-        BRIDGE_MEM32(apc_va + 8) = 0;
-        BRIDGE_MEM32(apc_va + 12) = 0;
-        BRIDGE_MEM32(apc_va + 16) = 0;
-        BRIDGE_MEM32(apc_va + 20) = 0;
+        uint32_t normal = STACK_ARG(4);
+        memset(XBOX_TO_NATIVE(apc_va), 0, 0x28);
+        BRIDGE_MEM8(apc_va + 0) = 18;                       /* ApcObject */
+        BRIDGE_MEM8(apc_va + KAPC_APC_MODE) = normal ? (uint8_t)STACK_ARG(5) : 0;
+        BRIDGE_MEM32(apc_va + KAPC_THREAD) = STACK_ARG(1);
+        BRIDGE_MEM32(apc_va + KAPC_KERNEL_RT) = STACK_ARG(2);
+        BRIDGE_MEM32(apc_va + KAPC_RUNDOWN_RT) = STACK_ARG(3);
+        BRIDGE_MEM32(apc_va + KAPC_NORMAL_RT) = normal;
+        BRIDGE_MEM32(apc_va + KAPC_NORMAL_CTX) = normal ? STACK_ARG(6) : 0;
     }
     g_eax = 0;
 }
@@ -9852,83 +11140,83 @@ static void bridge_KeInitializeApc(void)
 /* --- KeInitializeDeviceQueue (ordinal 106, 1 arg = 4 bytes) --- */
 static void bridge_KeInitializeDeviceQueue(void)
 {
-    uint32_t queue_va = STACK_ARG(0);
-
-    if (queue_va) {
-        BRIDGE_MEM8(queue_va + 0)  = 0;
-        BRIDGE_MEM8(queue_va + 1)  = 0;
-        BRIDGE_MEM8(queue_va + 2)  = 0;
-        BRIDGE_MEM8(queue_va + 3)  = 0;
-        BRIDGE_MEM32(queue_va + 4) = 0;  /* DeviceLock */
-        BRIDGE_MEM32(queue_va + 8) = 0;  /* DeviceListHead.Flink */
-        BRIDGE_MEM32(queue_va + 12) = 0; /* DeviceListHead.Blink */
-    }
+    xbox_DevQueueInit(STACK_ARG(0));   /* kernel_ksync.c */
     g_eax = 0;
 }
 
 /* --- KeInitializeQueue (ordinal 111, 2 args = 8 bytes) --- */
 static void bridge_KeInitializeQueue(void)
 {
-    uint32_t queue_va = STACK_ARG(0);
-    uint32_t count = STACK_ARG(1);
-
-    if (queue_va) {
-        BRIDGE_MEM8(queue_va + 0)  = 0;
-        BRIDGE_MEM8(queue_va + 1)  = 0;
-        BRIDGE_MEM8(queue_va + 2)  = 0;
-        BRIDGE_MEM8(queue_va + 3)  = 1;
-        BRIDGE_MEM32(queue_va + 4) = 0;  /* Count */
-        BRIDGE_MEM32(queue_va + 8) = 0;  /* EntryCount */
-        BRIDGE_MEM32(queue_va + 12) = (LONG)count; /* MaximumCount */
-        BRIDGE_MEM32(queue_va + 16) = 0; /* ThreadListHead */
-        BRIDGE_MEM32(queue_va + 20) = 0; /* ThreadListHead */
-        BRIDGE_MEM32(queue_va + 24) = 0; /* Lock */
-        BRIDGE_MEM32(queue_va + 28) = 0; /* Lock */
-    }
-    g_eax = queue_va;
+    /* nxdk's KQUEUE (kernel_ksync.c); this wrote its own layout, with no
+     * list heads. */
+    xbox_KQueueInit(STACK_ARG(0), STACK_ARG(1));
+    g_eax = 0;
 }
 
 /* --- KeInsertByKeyDeviceQueue (ordinal 114, 3 args = 12 bytes) --- */
 static void bridge_KeInsertByKeyDeviceQueue(void)
 {
-    (void)STACK_ARG(0);
-    (void)STACK_ARG(1);
-    (void)STACK_ARG(2);
-    g_eax = 0;
+    g_eax = (uint32_t)xbox_DevQueueInsertByKey(STACK_ARG(0), STACK_ARG(1),
+                                               STACK_ARG(2));
 }
 
 /* --- KeInsertDeviceQueue (ordinal 115, 2 args = 8 bytes) --- */
 static void bridge_KeInsertDeviceQueue(void)
 {
-    (void)STACK_ARG(0);
-    (void)STACK_ARG(1);
-    g_eax = 0;
+    g_eax = (uint32_t)xbox_DevQueueInsert(STACK_ARG(0), STACK_ARG(1));
 }
 
 /* --- KeInsertHeadQueue (ordinal 116, 2 args = 8 bytes) --- */
 static void bridge_KeInsertHeadQueue(void)
 {
-    (void)STACK_ARG(0);
-    (void)STACK_ARG(1);
-    g_eax = 0;
+    g_eax = (uint32_t)xbox_KQueueInsert(STACK_ARG(0), STACK_ARG(1), 1);
 }
 
 /* --- KeInsertQueue (ordinal 117, 2 args = 8 bytes) --- */
 static void bridge_KeInsertQueue(void)
 {
-    (void)STACK_ARG(0);
-    (void)STACK_ARG(1);
-    g_eax = 0;
+    g_eax = (uint32_t)xbox_KQueueInsert(STACK_ARG(0), STACK_ARG(1), 0);
 }
 
-/* --- KeInsertQueueApc (ordinal 118, 4 args = 16 bytes) --- */
+/* --- KeInsertQueueApc (ordinal 118, 4 args = 16 bytes) ---
+ * BOOLEAN KeInsertQueueApc(PRKAPC Apc, PVOID SystemArgument1,
+ *                          PVOID SystemArgument2, KPRIORITY Increment)
+ * FALSE when it is queued already. Onto its thread's kernel or user queue
+ * (Guest APCs); a kernel APC for the calling thread runs at once, at
+ * PASSIVE_LEVEL, as on the console (Cxbx-Reloaded KiInsertQueueApc). It used
+ * to return TRUE and drop the APC. */
 static void bridge_KeInsertQueueApc(void)
 {
-    (void)STACK_ARG(0);
-    (void)STACK_ARG(1);
-    (void)STACK_ARG(2);
-    (void)STACK_ARG(3);
+    uint32_t apc_va = STACK_ARG(0);
+    uint32_t thread, key;
+    GuestApc a;
+    int user;
+
+    if (!apc_va || BRIDGE_MEM8(apc_va + KAPC_INSERTED)) {
+        g_eax = 0;
+        return;
+    }
+    BRIDGE_MEM32(apc_va + KAPC_SYSARG1) = STACK_ARG(1);
+    BRIDGE_MEM32(apc_va + KAPC_SYSARG2) = STACK_ARG(2);
+    thread = BRIDGE_MEM32(apc_va + KAPC_THREAD);
+    key = (!thread || thread == g_thread_obj_va) ? gapc_self() : thread;
+    user = BRIDGE_MEM8(apc_va + KAPC_APC_MODE) == UserMode;
+    memset(&a, 0, sizeof a);
+    a.routine = BRIDGE_MEM32(apc_va + KAPC_NORMAL_RT);
+    a.kapc = apc_va;
+    BRIDGE_MEM8(apc_va + KAPC_INSERTED) = 1;
+    if (!gapc_insert(key, user, &a)) {
+        BRIDGE_MEM8(apc_va + KAPC_INSERTED) = 0;
+        g_eax = 0;
+        return;
+    }
     g_eax = 1;
+    if (!user && key == gapc_self() && xbox_IrqlCurrent() == 0) {
+        CallbackRegs saved;
+        callback_regs_save(&saved);
+        gapc_deliver(0);
+        callback_regs_restore(&saved, 1);
+    }
 }
 
 /* --- KeInsertQueueDpc (ordinal 119) ---
@@ -9958,31 +11246,27 @@ static void bridge_KeRaiseIrqlToSynchLevel(void)
 /* --- KeRemoveByKeyDeviceQueue (ordinal 133, 2 args = 8 bytes) --- */
 static void bridge_KeRemoveByKeyDeviceQueue(void)
 {
-    (void)STACK_ARG(0);
-    (void)STACK_ARG(1);
-    g_eax = 0;
+    g_eax = xbox_DevQueueRemoveByKey(STACK_ARG(0), STACK_ARG(1));
 }
 
 /* --- KeRemoveDeviceQueue (ordinal 134, 1 arg = 4 bytes) --- */
 static void bridge_KeRemoveDeviceQueue(void)
 {
-    (void)STACK_ARG(0);
-    g_eax = 0;
+    g_eax = xbox_DevQueueRemove(STACK_ARG(0));
 }
 
 /* --- KeRemoveEntryDeviceQueue (ordinal 135, 2 args = 8 bytes) --- */
 static void bridge_KeRemoveEntryDeviceQueue(void)
 {
-    (void)STACK_ARG(0);
-    (void)STACK_ARG(1);
-    g_eax = 0;
+    g_eax = (uint32_t)xbox_DevQueueRemoveEntry(STACK_ARG(0), STACK_ARG(1));
 }
 
-/* --- KeRemoveQueue (ordinal 136, 1 arg = 4 bytes) --- */
+/* --- KeRemoveQueue (ordinal 136, 3 args = 12 bytes) [verified: nxdk
+ * xboxkrnl.h: Queue, WaitMode, Timeout] --- */
 static void bridge_KeRemoveQueue(void)
 {
-    (void)STACK_ARG(0);
-    g_eax = 0;
+    /* (Queue, WaitMode, Timeout): the entry, or STATUS_TIMEOUT. */
+    g_eax = xbox_KQueueRemove(STACK_ARG(0), STACK_ARG(2));
 }
 
 /* --- KeRemoveQueueDpc (ordinal 137, 1 arg = 4 bytes) ---
@@ -9993,8 +11277,7 @@ static void bridge_KeRemoveQueue(void)
 /* --- KeRundownQueue (ordinal 141, 1 arg = 4 bytes) --- */
 static void bridge_KeRundownQueue(void)
 {
-    (void)STACK_ARG(0);
-    g_eax = 0;
+    g_eax = xbox_KQueueRundown(STACK_ARG(0));
 }
 
 /* --- KeSetEventBoostPriority (ordinal 146, 2 args = 8 bytes) --- */
@@ -10008,10 +11291,13 @@ static void bridge_KeSetEventBoostPriority(void)
     (void)increment;
 
     h = ke_event_shadow(guest_va);
-    if (h)
+    if (h) {
+        xbox_CpuSignalBegin(h);
         ke_event_store(guest_va, h, 1);
-    else if ((h = XBOX_TO_NATIVE(guest_va)) != NULL)
+    } else if ((h = XBOX_TO_NATIVE(guest_va)) != NULL) {
+        xbox_CpuSignalBegin(h);
         SetEvent(h);
+    }
     if (h)
         xbox_CpuSignalled(h, 0, 1);         /* cpu=one; increment assumed */
 
@@ -10050,7 +11336,7 @@ static void bridge_KeTestAlertThread(void)
 /* --- KiBugCheckData (ordinal 162, 0 args = 0 bytes) --- */
 static void bridge_KiBugCheckData(void)
 {
-    g_eax = XBOX_KERNEL_DATA_BASE + 0x500;
+    g_eax = XBOX_KERNEL_DATA_BASE + KDATA_BUGCHECK_DATA;
 }
 
 /* --- KiUnlockDispatcherDatabase (ordinal 163, 1 arg = 4 bytes) --- */
@@ -10073,7 +11359,11 @@ static void bridge_KeGetCurrentIrql(void)
 /* --- KeGetCurrentThread (ordinal 104, 0 args = 0 bytes) --- */
 static void bridge_KeGetCurrentThread(void)
 {
-    g_eax = 0;
+    /* The KTHREAD the guest itself reads at fs:[0x28] (XAPI's
+     * GetCurrentThreadId reads [fs:[0x28]+0x12C]); it returned 0. A thread
+     * with no TIB of its own yet gets its thread object. */
+    uint32_t kt = g_fs_base ? BRIDGE_MEM32(g_fs_base + 0x28) : 0;
+    g_eax = kt ? kt : thobj_current();
 }
 
 /* --- KeSetDisableBoostThread (ordinal 144, 2 args = 8 bytes) --- */
@@ -10239,21 +11529,36 @@ static void bridge_NtProtectVirtualMemory(void)
     if (VirtualProtect(XBOX_TO_NATIVE(base_va), size, (DWORD)new_prot, &old)) {
         if (old_ptr)
             BRIDGE_MEM32(old_ptr) = (uint32_t)old;
+        xbox_HeapNoteProtect(base_va, size, new_prot);
         g_eax = 0;  /* STATUS_SUCCESS */
     } else {
         g_eax = 0xC0000005u;  /* STATUS_ACCESS_VIOLATION */
     }
 }
 
-/* --- NtQueueApcThread (ordinal 206, 5 args = 20 bytes) --- */
+/* --- NtQueueApcThread (ordinal 206, 5 args = 20 bytes) ---
+ * NTSTATUS NtQueueApcThread(HANDLE Thread, PPS_APC_ROUTINE ApcRoutine,
+ *     PVOID ApcArgument1, PVOID ApcArgument2, PVOID ApcArgument3)
+ * A user APC, ApcRoutine(Argument1, 2, 3) at the thread's next alertable
+ * user-mode wait (Guest APCs). Returned success and dropped it before. */
 static void bridge_NtQueueApcThread(void)
 {
-    (void)STACK_ARG(0);
-    (void)STACK_ARG(1);
-    (void)STACK_ARG(2);
-    (void)STACK_ARG(3);
-    (void)STACK_ARG(4);
-    g_eax = 0;
+    uint32_t token = STACK_ARG(0), key;
+    GuestApc a;
+
+    if (token == 0xFFFFFFFEu)                  /* NtCurrentThread() */
+        key = gapc_self();
+    else if ((key = thobj_from_token(token)) == 0) {
+        g_eax = 0xC0000008u;                   /* STATUS_INVALID_HANDLE */
+        return;
+    } else if (key == g_thread_obj_va)
+        key = gapc_self();
+    a.routine = STACK_ARG(1);
+    a.a1 = STACK_ARG(2);
+    a.a2 = STACK_ARG(3);
+    a.a3 = STACK_ARG(4);
+    a.kapc = 0;
+    g_eax = gapc_insert(key, 1, &a) ? 0 : 0xC000009Au;   /* INSUFFICIENT_RESOURCES */
 }
 
 /* --- NtQueryDirectoryObject (ordinal 208, 7 args = 28 bytes) --- */
@@ -10346,21 +11651,18 @@ static void bridge_NtReadFileScatter(void)
 
     memset(&ios, 0, sizeof(ios));
     if (!bridge_buf_ok(segs_va, pages * 4u, "NtReadFileScatter")) {
-        bridge_write_iostatus(iostatus, (NTSTATUS)0xC0000005, 0);
         g_eax = 0xC0000005u;                 /* STATUS_ACCESS_VIOLATION */
         return;
     }
     for (i = 0; i < pages; i++) {
         uint32_t n = length - i * 4096u < 4096u ? length - i * 4096u : 4096u;
         if (!bridge_buf_ok(BRIDGE_MEM32(segs_va + i * 4u), n, "NtReadFileScatter")) {
-            bridge_write_iostatus(iostatus, (NTSTATUS)0xC0000005, 0);
             g_eax = 0xC0000005u;
             return;
         }
     }
     tmp = (uint8_t *)malloc(length ? length : 1);
     if (!tmp) {
-        bridge_write_iostatus(iostatus, (NTSTATUS)0xC000009A, 0);
         g_eax = 0xC000009Au;                 /* STATUS_INSUFFICIENT_RESOURCES */
         return;
     }
@@ -10386,10 +11688,10 @@ static void bridge_NtReadFileScatter(void)
         fflush(stderr);
     }
     free(tmp);
-    bridge_write_iostatus(iostatus, ios.Status, got);
     bridge_complete_file_io(STACK_ARG(1), STACK_ARG(2), STACK_ARG(3),
-                            iostatus);
-    if (bridge_async_io_enabled() && bridge_handle_is_async(STACK_ARG(0)))
+                            iostatus, ios.Status, got);
+    if (!NT_ERROR(ios.Status)
+            && bridge_async_io_enabled() && bridge_handle_is_async(STACK_ARG(0)))
         g_eax = STATUS_PENDING;
 }
 
@@ -10468,29 +11770,144 @@ static void bridge_NtSetTimerEx(void)
           ? 0 : 0xC0000008u;
 }
 
-/* --- NtSignalAndWaitForSingleObjectEx (ordinal 230, 5 args = 20 bytes) --- */
-static void bridge_NtSignalAndWaitForSingleObjectEx(void)
+/* --- NtSignalAndWaitForSingleObjectEx (ordinal 230, 5 args = 20 bytes)
+ * NTSTATUS NtSignalAndWaitForSingleObjectEx(HANDLE SignalHandle,
+ *     HANDLE WaitHandle, KPROCESSOR_MODE WaitMode, BOOLEAN Alertable,
+ *     PLARGE_INTEGER Timeout);
+ *
+ * XAPI's SignalObjectAndWait. Signals the first object the way its own
+ * release call would (an event set, a semaphore released by one, a mutant
+ * released by its owner), then waits on the second as
+ * NtWaitForSingleObjectEx does. A mutant the caller does not own gives
+ * STATUS_MUTANT_NOT_OWNED and anything else STATUS_OBJECT_TYPE_MISMATCH,
+ * and then there is no wait (SignalObjectAndWait's documented objects; the
+ * statuses are NT's). It was a stub that returned STATUS_SUCCESS: nothing
+ * was signalled, so a thread handing work over this way and waiting for the
+ * answer stalled the one it handed to, and itself read "done"
+ * (MisterAlex95/Xrecomp 88eea057, MIT; Xermu c46eae24, idea only). Not one
+ * atomic step as on the console: a waiter woken by the signal may run
+ * before this thread waits, which the console's dispatcher lock prevents
+ * [guess: no title seen to depend on that]. */
+static uint32_t bridge_signal_object(HANDLE h)
 {
-    (void)STACK_ARG(0);
-    (void)STACK_ARG(1);
-    (void)STACK_ARG(2);
-    (void)STACK_ARG(3);
-    (void)STACK_ARG(4);
-    g_eax = 0;
+    if (!h)
+        return 0xC0000008u;                 /* STATUS_INVALID_HANDLE */
+    xbox_WakeSignalBegin(h);
+    xbox_CpuSignalBegin(h);                 /* one object: whichever kind it is */
+    if (SetEvent(h)) {
+        xbox_WakeSignalled(h, g_xbox_kernel_caller);
+        xbox_CpuSignalled(h, 0, 1);         /* EVENT_INCREMENT (cpu=one) */
+        return 0;
+    }
+    if (ReleaseSemaphore(h, 1, NULL)) {
+        xbox_CpuSignalled(h, 1, 1);         /* SEMAPHORE_INCREMENT, assumed */
+        return 0;
+    }
+#if defined(_WIN32)
+    if (GetLastError() == ERROR_TOO_MANY_POSTS)
+        return 0xC0000047u;                 /* STATUS_SEMAPHORE_LIMIT_EXCEEDED */
+#endif
+    if (ReleaseMutex(h)) {
+        xbox_CpuSignalled(h, 1, 1);         /* MUTANT_INCREMENT, assumed */
+        return 0;
+    }
+    if (GetLastError() == ERROR_NOT_OWNER)
+        return (uint32_t)STATUS_MUTANT_NOT_OWNED;
+    return 0xC0000024u;                     /* STATUS_OBJECT_TYPE_MISMATCH */
 }
 
-/* --- NtWriteFileGather (ordinal 237, 8 args = 32 bytes) --- */
+static void bridge_NtSignalAndWaitForSingleObjectEx(void)
+{
+    HANDLE   signal      = bridge_resolve_handle(STACK_ARG(0));
+    HANDLE   handle      = bridge_resolve_handle(STACK_ARG(1));
+    uint32_t wait_mode   = STACK_ARG(2);
+    uint32_t alertable   = STACK_ARG(3);
+    uint32_t timeout_ptr = STACK_ARG(4);
+    uint32_t st = bridge_signal_object(signal);
+    HANDLE wake;
+    int apc;
+
+    if (st) {
+        g_eax = st;
+        return;
+    }
+    wake = gapc_alert_event(wait_mode, alertable, timeout_ptr, 0);
+    if ((apc = gapc_wait_enter(wait_mode, alertable)) >= 0) {
+        g_eax = (uint32_t)apc;
+        return;
+    }
+    xbox_WakeWaitBegin(handle, g_xbox_kernel_caller);
+    if (wake && handle)
+        g_eax = gapc_alertable_wait(&handle, 1, wake, timeout_ptr);
+    else
+        g_eax = (uint32_t)xbox_NtWaitForSingleObjectEx(
+            handle, (KPROCESSOR_MODE)wait_mode, (BOOLEAN)alertable,
+            XBOX_TO_NATIVE(timeout_ptr));
+    xbox_WakeWaitEnd();
+    g_eax = gapc_wait_leave(g_eax, wait_mode, alertable);
+}
+
+/* --- NtWriteFileGather (ordinal 237, 8 args = 32 bytes) ---
+ * WriteFileGather, NtReadFileScatter's mirror: the bytes come page by page
+ * from the buffers the segment array names (one 4-byte page address per
+ * 4 KB page), gathered and written in one piece; completion as NtWriteFile's.
+ * It returned STATUS_SUCCESS and wrote nothing, with the status block left
+ * as XAPI set it (STATUS_PENDING), so an overlapped gather never finished
+ * (Xrecomp 3a665651, MIT). */
 static void bridge_NtWriteFileGather(void)
 {
-    (void)STACK_ARG(0);
-    (void)STACK_ARG(1);
-    (void)STACK_ARG(2);
-    (void)STACK_ARG(3);
-    (void)STACK_ARG(4);
-    (void)STACK_ARG(5);
-    (void)STACK_ARG(6);
-    (void)STACK_ARG(7);
-    g_eax = 0;
+    HANDLE   handle    = bridge_resolve_handle(STACK_ARG(0));
+    uint32_t iostatus  = STACK_ARG(4);
+    uint32_t segs_va   = STACK_ARG(5);
+    uint32_t length    = STACK_ARG(6);
+    uint32_t offset_va = STACK_ARG(7);
+    uint32_t pages     = (length + 4095u) / 4096u, i;
+    XBOX_IO_STATUS_BLOCK ios;
+    LARGE_INTEGER  off = {0};
+    PLARGE_INTEGER poff = NULL;
+    uint8_t *tmp;
+
+    memset(&ios, 0, sizeof(ios));
+    if (!bridge_buf_ok(segs_va, pages * 4u, "NtWriteFileGather")) {
+        g_eax = 0xC0000005u;                 /* STATUS_ACCESS_VIOLATION */
+        return;
+    }
+    for (i = 0; i < pages; i++) {
+        uint32_t n = length - i * 4096u < 4096u ? length - i * 4096u : 4096u;
+        if (!bridge_buf_ok(BRIDGE_MEM32(segs_va + i * 4u), n, "NtWriteFileGather")) {
+            g_eax = 0xC0000005u;
+            return;
+        }
+    }
+    tmp = (uint8_t *)malloc(length ? length : 1);
+    if (!tmp) {
+        g_eax = 0xC000009Au;                 /* STATUS_INSUFFICIENT_RESOURCES */
+        return;
+    }
+    for (i = 0; i < pages; i++) {
+        uint32_t n = length - i * 4096u < 4096u ? length - i * 4096u : 4096u;
+        memcpy(tmp + i * 4096u, XBOX_TO_NATIVE(BRIDGE_MEM32(segs_va + i * 4u)), n);
+    }
+    if (offset_va) {
+        off.LowPart  = BRIDGE_MEM32(offset_va);
+        off.HighPart = (LONG)BRIDGE_MEM32(offset_va + 4);
+        poff = &off;
+    }
+    g_eax = (uint32_t)xbox_NtWriteFile(handle, NULL, NULL, NULL, &ios,
+                tmp, length, poff);
+    free(tmp);
+    if (XR_DIAG_ON()) {
+        const char *path = xbox_FileHandlePath(handle);
+        fprintf(stderr, "  [WRITE] gather from=0x%08X @%lld len=%u in %u pages st=0x%08X  %s\n",
+                g_xbox_kernel_caller, poff ? (long long)off.QuadPart : -1LL,
+                length, pages, (uint32_t)ios.Status, path ? path : "?");
+        fflush(stderr);
+    }
+    bridge_complete_file_io(STACK_ARG(1), STACK_ARG(2), STACK_ARG(3),
+                            iostatus, ios.Status, (uint32_t)ios.Information);
+    if (NT_SUCCESS((NTSTATUS)g_eax) &&
+        bridge_async_io_enabled() && bridge_handle_is_async(STACK_ARG(0)))
+        g_eax = STATUS_PENDING;
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -10530,14 +11947,34 @@ static void bridge_ObMakeTemporaryObject(void)
     g_eax = 0;
 }
 
-/* --- ObOpenObjectByName (ordinal 243, 4 args = 16 bytes) --- */
+/* --- ObOpenObjectByName (ordinal 243, 4 args = 16 bytes) ---
+ * NTSTATUS ObOpenObjectByName(POBJECT_ATTRIBUTES ObjectAttributes,
+ *     POBJECT_TYPE ObjectType, PVOID ParseContext, PHANDLE Handle)
+ * [verified: nxdk xboxkrnl.h]. The named events, semaphores and mutants
+ * (named_open_existing); ObjectType is one of the Ex*ObjectType exports, or
+ * NULL for any. It returned success and wrote no handle. Other names (a
+ * device, a directory) are not looked up: not found. */
 static void bridge_ObOpenObjectByName(void)
 {
-    (void)STACK_ARG(0);
-    (void)STACK_ARG(1);
-    (void)STACK_ARG(2);
-    (void)STACK_ARG(3);
-    g_eax = 0;
+    uint32_t type = STACK_ARG(1), handle_va = STACK_ARG(3);
+    int kind = 0;
+    uint32_t st;
+
+    if (type == XBOX_KERNEL_DATA_BASE + KDATA_EVENT_OBJ_TYPE)
+        kind = NAMED_EVENT;
+    else if (type == XBOX_KERNEL_DATA_BASE + KDATA_SEMAPHORE_OBJ_TYPE)
+        kind = NAMED_SEMAPHORE;
+    else if (type == XBOX_KERNEL_DATA_BASE + KDATA_MUTANT_OBJ_TYPE)
+        kind = NAMED_MUTANT;
+    else if (type)
+        kind = -1;                       /* a type no name here has */
+    if (handle_va)
+        BRIDGE_MEM32(handle_va) = 0;
+    st = kind < 0 ? (uint32_t)STATUS_OBJECT_NAME_NOT_FOUND
+                  : named_open_existing(STACK_ARG(0), kind, handle_va, 0);
+    if (st == 0xFFFFFFFFu)               /* no name at all */
+        st = (uint32_t)STATUS_OBJECT_NAME_INVALID;
+    g_eax = st;
 }
 
 /* --- ObOpenObjectByPointer (ordinal 244, 5 args = 20 bytes) --- */
@@ -10612,9 +12049,17 @@ static void bridge_PsCreateSystemThread(void)
                     g_eax = 0;
                     return;
                 }
-                stack_top = xbox_AllocThreadStack();
+                stack_top = xbox_AllocThreadStack(STACK_ARG(1));  /* KernelStackSize */
                 if (!stack_top) {
-                    bridge_run_thread_inline(fn, start_context1, start_context2);
+                    /* As PsCreateSystemThreadEx: the create fails. */
+                    fprintf(stderr, "  [KERNEL] PsCreateSystemThread: no guest "
+                            "memory for worker 0x%08X's stack: "
+                            "STATUS_INSUFFICIENT_RESOURCES\n", start_routine);
+                    fflush(stderr);
+                    if (xbox_handle_ptr)
+                        BRIDGE_MEM32(xbox_handle_ptr) = 0;
+                    g_eax = 0xC000009Au;        /* STATUS_INSUFFICIENT_RESOURCES */
+                    return;
                 } else {
                     bridge_spawn_guest_thread(fn, start_context1, start_context2,
                                               stack_top, start_routine,
@@ -10772,9 +12217,17 @@ static void bridge_RtlFreeAnsiString(void)
 }
 
 /* --- RtlRaiseStatus (ordinal 303, 1 arg = 4 bytes) --- */
+/* VOID RtlRaiseStatus(NTSTATUS): a non-continuable exception of that code.
+ * Dispatched with RECOMP_SEH=1 (xbox_seh.c); swallowed otherwise, as before. */
 static void bridge_RtlRaiseStatus(void)
 {
     uint32_t status = STACK_ARG(0);
+    if (xbox_SehWantsDispatch(status)) {
+        xbox_SehRaiseCode(status, XBOX_EXCEPTION_NONCONTINUABLE,
+                          BRIDGE_MEM32(g_esp - 4), 0, NULL, g_esp + 4);
+        g_eax = 0;
+        return;
+    }
     fprintf(stderr, "  [KERNEL] RtlRaiseStatus: 0x%08X (swallowed)\n", status);
     g_eax = 0;
 }
@@ -11409,8 +12862,6 @@ static int stdcall_args_for_ordinal(ULONG ordinal)
 
     /* Data exports */
     case 102: return 0;  /* MmGlobalData (void/data) */
-    case 120: return 0;  /* KeInterruptTime (void/data) */
-    case 154: return 0;  /* KeSystemTime (void/data) */
     case 240: return 0;  /* ObDirectoryObjectType (void/data) */
     case 245: return 0;  /* ObpObjectHandleTable (void/data) */
     case 249: return 0;  /* ObSymbolicLinkObjectType (void/data) */
@@ -11425,7 +12876,7 @@ static int stdcall_args_for_ordinal(ULONG ordinal)
     case  12: return  4;  /* ExAcquireReadWriteLockExclusive (1) */
     case  13: return  4;  /* ExAcquireReadWriteLockShared (1) */
     case  18: return  4;  /* ExInitializeReadWriteLock (1) */
-    case  19: return 12;  /* ExInterlockedAddLargeInteger (3) */
+    case  19: return 16;  /* ExInterlockedAddLargeInteger (4: Addend, Increment[8], Lock) */
     case  20: return  8;  /* ExInterlockedAddLargeStatistic (2) */
     case  21: return 16;  /* ExInterlockedCompareExchange64 (4) */
     case  25: return 12;  /* ExReadWriteRefurbInfo (3) */
@@ -11477,7 +12928,7 @@ static int stdcall_args_for_ordinal(ULONG ordinal)
     case 101: return  0;  /* KeEnterCriticalRegion (void) */
     case 103: return  0;  /* KeGetCurrentIrql (void) */
     case 104: return  0;  /* KeGetCurrentThread (void) */
-    case 105: return 24;  /* KeInitializeApc (6) */
+    case 105: return 28;  /* KeInitializeApc (7) */
     case 106: return  4;  /* KeInitializeDeviceQueue (1) */
     case 108: return 12;  /* KeInitializeEvent (3) */
     case 110: return  8;  /* KeInitializeMutant (2) */
@@ -11497,7 +12948,7 @@ static int stdcall_args_for_ordinal(ULONG ordinal)
     case 133: return  8;  /* KeRemoveByKeyDeviceQueue (2) */
     case 134: return  4;  /* KeRemoveDeviceQueue (1) */
     case 135: return  8;  /* KeRemoveEntryDeviceQueue (2) */
-    case 136: return  4;  /* KeRemoveQueue (1) */
+    case 136: return 12;  /* KeRemoveQueue (3) */
     case 138: return  4;  /* KeResetEvent (1) */
     case 140: return  4;  /* KeResumeThread (1) */
     case 141: return  4;  /* KeRundownQueue (1) */
@@ -11930,8 +13381,6 @@ static bridge_func_t bridge_for_ordinal(ULONG ordinal)
 
     /* Data exports */
     case 102: return bridge_MmGlobalData;
-    case 120: return bridge_KeInterruptTime;
-    case 154: return bridge_KeSystemTime;
     case 240: return bridge_ObDirectoryObjectType;
     case 245: return bridge_ObpObjectHandleTable;
     case 249: return bridge_ObSymbolicLinkObjectType;

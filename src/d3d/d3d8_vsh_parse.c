@@ -126,7 +126,10 @@ void d3d8_vsh_parse(const uint32_t *microcode, int num_insns,
         inst->mac_dst.write_mask = 0;
         inst->mac_dst.out_mask   = 0;
         if (inst->mac_op != NV2A_VSH_MAC_NOP && inst->mac_op != NV2A_VSH_MAC_ARL) {
-            if (mac_mask && out_r <= 12) {
+            /* Paired with an ILU, a MAC write to R1 is dropped: R1 is the
+             * ILU's (nv2a_vsh_cpu.c's header; abaire/nv2a_vsh_cpu #16). */
+            if (mac_mask && out_r <= 12
+                    && !(out_r == 1 && inst->ilu_op != NV2A_VSH_ILU_NOP)) {
                 inst->mac_dst.temp_reg   = (int)out_r;
                 inst->mac_dst.write_mask = (uint8_t)mac_mask;
             }

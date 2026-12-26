@@ -132,6 +132,116 @@ static void notify(MCPXAPUState *d, uint32_t v, int which)
     d->set_irq = true;
 }
 
+/* ---- The lists paused, the front end's sync ---------------------------------
+ *
+ * DirectSound edits the voice lists between two methods (DS2's sub_0016B13D
+ * and BLACK's copy of it at 0x00222405 [verified: disassembly]): 0x10C = 0
+ * pauses the lists, 0x104 = 2 asks for a notification once the front end has
+ * got there, it polls that for up to 667 turns of 1 us (one frame), edits,
+ * and 0x10C = 1 lets the lists go on. It pauses only with the front end
+ * running and SECTL's XCNTMODE on. Neither method was known here, so every
+ * edit took the whole 667 us and the lists were walked during it.
+ *
+ * What they do is from recomplicated/xboxrecomp adde6ceb (0x10C) and 8c5f2d4b
+ * (0x104), MIT, measured there on a console: the pause clears XCNTMODE (SECTL
+ * 0F -> 07), turning the mode on again ends it, and the sync writes the
+ * success status of the first notifier at FENADDR within 1 us, sequencer on
+ * or off, with no ISTS bit. The code is ours, and one thing is done another
+ * way. There the pausing write itself waits for a walk under way to end; here
+ * no title thread waits: the sync is what tells DirectSound that the lists
+ * are still, so with a walk under way it is answered when that ends
+ * (walk_end). A walk holds d->lock except while it waits for a locked voice
+ * (voice_wait_unlocked, about 2 ms at most), so only then can a pause land in
+ * one; if DirectSound gives up first, it does so as it did before. */
+static unsigned s_pauses;               /* pauses, for RECOMP_TRACE=apu */
+static unsigned s_pause_waits;          /* frames that waited for the resume */
+static unsigned s_pause_overruns;       /* and went on without it */
+static unsigned s_syncs, s_syncs_late;  /* syncs, and those a walk held */
+
+static void sync_done(MCPXAPUState *d, uint32_t fenaddr)
+{
+    (void)d;
+    stb_phys(address_space_memory, (hwaddr)fenaddr + 15,
+             NV1BA0_NOTIFICATION_STATUS_DONE_SUCCESS);
+}
+
+static void walk_end(MCPXAPUState *d)
+{
+    d->vp.walking = false;
+    if (d->vp.sync_due)
+        sync_done(d, d->vp.sync_fenaddr);
+    d->vp.sync_due = false;
+}
+
+/* Paused by the method and still off. The mode is looked at too: a SECTL
+ * write (which does not take d->lock) landing inside lists_pause could leave
+ * the flag set with the sequencer on, and no idle voice would trap again. */
+static bool lists_paused(MCPXAPUState *d)
+{
+    return qatomic_read(&d->vp.lists_paused)
+        && (qatomic_read(&d->regs[NV_PAPU_SECTL]) & NV_PAPU_SECTL_XCNTMODE)
+               == NV_PAPU_SECTL_XCNTMODE_OFF;
+}
+
+static void lists_pause(MCPXAPUState *d, uint32_t arg)
+{
+    if (arg == 0) {
+        if (!lists_paused(d)) {
+            d->vp.pause_waited = false;
+            s_pauses++;                 /* a new one, not the same said again */
+        }
+        qatomic_and(&d->regs[NV_PAPU_SECTL], ~(uint32_t)NV_PAPU_SECTL_XCNTMODE);
+        qatomic_set(&d->vp.lists_paused, 1);
+    } else if (arg == 1) {
+        if ((qatomic_read(&d->regs[NV_PAPU_SECTL]) & NV_PAPU_SECTL_XCNTMODE)
+                == NV_PAPU_SECTL_XCNTMODE_OFF)
+            qatomic_or(&d->regs[NV_PAPU_SECTL], NV_PAPU_SECTL_XCNTMODE_ON);
+        qatomic_set(&d->vp.lists_paused, 0);
+        qemu_cond_signal(&d->cond);     /* the frame thread may be waiting */
+    }
+}
+
+/* The frame thread, about to render a frame. The console starts no walk while
+ * the lists are paused; a pause lasts as long as a few writes to the lists,
+ * so the frame waits for the resume. Once per pause and about a millisecond
+ * (the device queue holds tens): a title whose thread is held up in the
+ * middle must not hold up the sound, so after that its frames are rendered as
+ * those of any short XCNTMODE-off spell are (apu_core.c). A pause that began
+ * during the wait (the last one resumed while this thread was waking) gets a
+ * millisecond of its own; the waits are whole milliseconds, so the call ends
+ * within three at the very most. The wait drops d->lock, which the resume
+ * needs. */
+#define VP_PAUSE_WAIT_MAX_US 1000
+
+bool mcpx_apu_vp_wait_resume(MCPXAPUState *d)
+{
+    int64_t start, began, now;
+    unsigned pause;
+
+    if (!lists_paused(d) || d->vp.pause_waited
+        || qatomic_read(&d->pause_requested) || d->host_paused)
+        return false;
+    d->vp.pause_waited = true;
+    pause = s_pauses;
+    start = began = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+    do {
+        qemu_cond_timedwait(&d->cond, &d->lock, 1);
+        now = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+        if (s_pauses != pause) {        /* another one */
+            pause = s_pauses;
+            began = now;
+            d->vp.pause_waited = true;
+        }
+    } while (lists_paused(d) && !d->host_paused
+             && !qatomic_read(&d->pause_requested) && !qatomic_read(&d->exiting)
+             && now - began < VP_PAUSE_WAIT_MAX_US
+             && now - start < 2 * VP_PAUSE_WAIT_MAX_US);
+    s_pause_waits++;
+    if (lists_paused(d))
+        s_pause_overruns++;
+    return true;
+}
+
 /* The host mixer (apu_bus.h): the runtime block of this VP frame, NULL with
  * the mixer off; each voice's turn-on count and, with the mixer or the mix
  * study on, the guest return addresses of who turned it on. */
@@ -485,6 +595,8 @@ static void fe_voice_release(MCPXAPUState *d, uint32_t arg)
  * landing between the ISR's two reads paired the wrong argument with the
  * method (rtaranu 4ac621e0e5e2 / upstream #367, MIT: a Halo crash). With the
  * trap not forced, nothing happens (V16). */
+static void order_trap_opened(MCPXAPUState *d);
+
 static void fe_idle_trap(MCPXAPUState *d, uint32_t method, uint32_t v)
 {
     static int lose = -1;
@@ -497,6 +609,7 @@ static void fe_idle_trap(MCPXAPUState *d, uint32_t method, uint32_t v)
                              | NV_PAPU_FECTL_FEMETHMODE_TRAPPED;
     d->regs[NV_PAPU_FECTL] = (d->regs[NV_PAPU_FECTL] & ~NV_PAPU_FECTL_FETRAPREASON)
                              | NV_PAPU_FECTL_FETRAPREASON_REQUESTED;
+    order_trap_opened(d);
     apu_irq_stats.traps++;
     /* RECOMP_DEBUG=apu_trap_lose=N: the Nth trap's interrupt is lost, for
      * testing what recovers from that (fe_trap_watch). */
@@ -531,6 +644,23 @@ static void fe_run(MCPXAPUState *d, uint32_t method, uint32_t arg)
         }
 
     switch (method) {
+    case NV1BA0_PIO_SYNC:
+        if (arg != NV1BA0_PIO_SYNC_NOTIFY)
+            return;
+        s_syncs++;
+        /* Only behind a pause does it wait for the walk: with the sequencer
+         * on, the console answers within 1 us (8c5f2d4b). */
+        if (d->vp.walking && lists_paused(d)) {
+            d->vp.sync_due = true;      /* answered by walk_end */
+            d->vp.sync_fenaddr = d->regs[NV_PAPU_FENADDR];
+            s_syncs_late++;
+        } else {
+            sync_done(d, d->regs[NV_PAPU_FENADDR]);
+        }
+        return;
+    case NV1BA0_PIO_LIST_PROCESSING:
+        lists_pause(d, arg);
+        return;
     case NV1BA0_PIO_VOICE_LOCK:
         voice_lock_set(d, cur, arg & 1);
         return;
@@ -680,9 +810,120 @@ static bool fe_trapped(MCPXAPUState *d)
            == NV_PAPU_FECTL_FEMETHMODE_TRAPPED;
 }
 
+/* ---- The trap window, watched (RECOMP_TRACE=apu_order; D5) -------------
+ *
+ * While the front end is trapped, DirectSound's idle-voice routine edits the
+ * lists by writing voice links in guest memory, in the order of its own
+ * software list. A buffer the title started meanwhile is already in that
+ * list, but its VOICE_ON waits in the queue above, so the hardware list does
+ * not hold it yet. A link the routine writes into such a voice goes nowhere:
+ * the voice before it in the hardware list keeps its old link, and the voices
+ * after it are cut off (sp00nznet/xboxrecomp PR #402 describes this in JSRF;
+ * MIT, read for the idea only). On the console the window between the trap
+ * and the routine is an interrupt's latency; here the trap is posted to
+ * whichever thread holds the dispatch gate and the title's other threads run
+ * on meanwhile [guess: the cause; no AntBox game has shown it].
+ *
+ * So: the links of every voice as the trap opens, the VOICE_ONs queued in
+ * the window, and at the resume (before the queue drains) each link that
+ * changed in a voice no list reaches. Not a self-link (the routine's mark
+ * for a voice it took out). Off: one branch per trap. */
+static int s_order_trace = -1;
+static bool s_order_open;
+static uint16_t s_order_link[MCPX_HW_MAX_VOICES];
+static uint8_t s_order_queued_on[MCPX_HW_MAX_VOICES];
+static unsigned s_order_traps, s_order_found, s_order_found_queued, s_order_queued;
+static uint16_t s_order_last;           /* the last voice found (tests) */
+static volatile bool s_order_gave_up;
+
+static uint16_t link_of(MCPXAPUState *d, uint16_t v)
+{
+    return (uint16_t)vword(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                           NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE);
+}
+
+static void order_trap_opened(MCPXAPUState *d)
+{
+    if (s_order_trace < 0)
+        s_order_trace = recomp_env_on(RENV_APU_ORDER);
+    if (!s_order_trace || !d->regs[NV_PAPU_VPVADDR])
+        return;
+    for (int v = 0; v < MCPX_HW_MAX_VOICES; v++)
+        s_order_link[v] = link_of(d, (uint16_t)v);
+    memset(s_order_queued_on, 0, sizeof(s_order_queued_on));
+    s_order_queued = 0;
+    s_order_gave_up = false;
+    s_order_traps++;
+    s_order_open = true;
+}
+
+/* Every voice the three lists reach now, walked as the frame walks them. */
+static void lists_reach(MCPXAPUState *d, uint8_t reach[MCPX_HW_MAX_VOICES])
+{
+    memset(reach, 0, MCPX_HW_MAX_VOICES);
+    for (int list = 0; list < 3; list++) {
+        uint32_t h = d->regs[s_lists[list].top];
+        for (int i = 0; h < MCPX_HW_MAX_VOICES && i < MCPX_HW_MAX_VOICES; i++) {
+            uint16_t next;
+            if (reach[h])
+                break;
+            reach[h] = 1;
+            next = link_of(d, (uint16_t)h);
+            if (next == h)
+                break;
+            h = next;
+        }
+    }
+}
+
+/* The front end runs again; the queue has not drained yet. d->lock held. */
+static void order_trap_closed(MCPXAPUState *d)
+{
+    uint8_t reach[MCPX_HW_MAX_VOICES];
+
+    if (!s_order_open)
+        return;
+    s_order_open = false;
+    lists_reach(d, reach);
+    for (int v = 0; v < MCPX_HW_MAX_VOICES; v++) {
+        uint16_t now = link_of(d, (uint16_t)v);
+        if (now == s_order_link[v] || now == v || reach[v])
+            continue;
+        s_order_found++;
+        s_order_last = (uint16_t)v;
+        if (s_order_queued_on[v])
+            s_order_found_queued++;
+        /* The ones with a queued VOICE_ON are the signature: their own,
+         * larger budget, so other findings cannot crowd them out. */
+        if (s_order_queued_on[v] ? s_order_found_queued <= 200 : s_order_found <= 40)
+            fprintf(stderr, "[APU-ORDER] trap %u: voice %04X's link was written"
+                    " %04X -> %04X while trapped, but no list reaches it%s;"
+                    " %u method(s) queued%s (%u found)\n",
+                    s_order_traps, (unsigned)v, (unsigned)s_order_link[v],
+                    (unsigned)now,
+                    s_order_queued_on[v] ? " (its VOICE_ON is still queued:"
+                                           " the lists come apart)" : "",
+                    s_order_queued,
+                    s_order_gave_up ? ", PIO_FREE gave up waiting" : "",
+                    s_order_found);
+    }
+}
+
+static void order_method_queued(uint32_t method, uint32_t arg)
+{
+    if (!s_order_open)
+        return;
+    s_order_queued++;
+    if (method == NV1BA0_PIO_VOICE_ON && (arg & NV1BA0_PIO_VOICE_ON_HANDLE) < MCPX_HW_MAX_VOICES)
+        s_order_queued_on[arg & NV1BA0_PIO_VOICE_ON_HANDLE] = 1;
+}
+
 static void fe_drain(MCPXAPUState *d)
 {
     int n = s_fe_queued;
+
+    if (s_order_open && !fe_trapped(d))
+        order_trap_closed(d);
 
     for (int i = 0; i < n; i++)
         fe_run(d, s_fe_queue[i][0], s_fe_queue[i][1]);
@@ -710,6 +951,7 @@ static uint64_t fe_free_bytes(void)
     if (!busy_since_ms) {
         busy_since_ms = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
     } else if (qemu_clock_get_ms(QEMU_CLOCK_REALTIME) - busy_since_ms > 50) {
+        s_order_gave_up = true;
         if (gave_up++ < 4)
             fprintf(stderr, "[APU] front end trapped with %d method(s) queued "
                     "for 50 ms; PIO_FREE reads empty\n", n);
@@ -728,9 +970,11 @@ uint64_t mcpx_apu_vp_read(void *opaque, hwaddr addr, unsigned int size)
  * again, the methods sent while it was trapped run now, in order. */
 void mcpx_apu_fe_resumed(MCPXAPUState *d)
 {
-    if (!s_fe_queued)
+    if (!s_fe_queued && s_order_trace <= 0)
         return;
     qemu_mutex_lock(&d->lock);
+    if (s_order_open && !fe_trapped(d))
+        order_trap_closed(d);
     if (s_fe_queued && !fe_trapped(d)) {
         fe_drain(d);
         if (d->set_irq || s_idle_pending)
@@ -760,9 +1004,12 @@ void mcpx_apu_vp_write(void *opaque, hwaddr addr, uint64_t val, unsigned int siz
     } else {
         qemu_mutex_lock(&d->lock);
     }
+    if (s_order_open && !fe_trapped(d))
+        order_trap_closed(d);           /* resumed, not yet seen */
     if (s_fe_queued && !fe_trapped(d))
         fe_drain(d);                    /* resumed, not yet drained */
     if (fe_trapped(d) && s_fe_queued < FE_QUEUE_MAX) {
+        order_method_queued((uint32_t)addr, (uint32_t)val);
         s_fe_queue[s_fe_queued][0] = (uint32_t)addr;
         s_fe_queue[s_fe_queued][1] = (uint32_t)val;
         s_fe_queued = s_fe_queued + 1;
@@ -775,6 +1022,9 @@ void mcpx_apu_vp_write(void *opaque, hwaddr addr, uint64_t val, unsigned int siz
             if (!warned++)
                 fprintf(stderr, "[APU] front end trapped with %d methods "
                         "queued; running the rest at once\n", s_fe_queued);
+            /* The queued ones first: this one must not pass them (it ran
+             * ahead of all 4096; moff3tt/xboxrecomp 556a2337, MIT). */
+            fe_drain(d);
         }
         fe_run(d, (uint32_t)addr, (uint32_t)val);
     }
@@ -918,6 +1168,11 @@ static void vp_stat_report(void)
     if (s_lock_waits)
         fprintf(stderr, "[APU-VSTAT] t=%us voices waited for VOICE_LOCK %u, "
                 "bound reached %u (since start)\n", secs, s_lock_waits, s_lock_wait_timeouts);
+    if (s_pauses || s_syncs)
+        fprintf(stderr, "[APU-VSTAT] t=%us voice lists paused %u times, frames "
+                "that waited %u (went on still paused %u); syncs %u (held by a "
+                "walk %u) (since start)\n", secs, s_pauses, s_pause_waits,
+                s_pause_overruns, s_syncs, s_syncs_late);
     if (s_vdump)
         fflush(s_vdump);
     for (unsigned v = 0; v < MCPX_HW_MAX_VOICES; v++)
@@ -2757,7 +3012,7 @@ static uint16_t idle_pick_result(const IdlePick *p)
  * when a voice went off, so the trap comes as soon as on hardware; the voice
  * is already silent, so the audio is the same. Returns 1 when it trapped, 0
  * when nothing went off or no listed voice is idle, -1 when the front end
- * is already trapped (tried again on the next call). */
+ * is already trapped or the lists are paused (tried again on the next call). */
 int mcpx_apu_vp_idle_scan(MCPXAPUState *d)
 {
     IdlePick pick;
@@ -2765,7 +3020,7 @@ int mcpx_apu_vp_idle_scan(MCPXAPUState *d)
 
     if (!s_idle_pending)
         return 0;
-    if (fe_trapped(d))
+    if (fe_trapped(d) || lists_paused(d))
         return -1;
     /* Once per VOICE_OFF: a voice the service routine leaves in the list
      * until its DPC must not trap again and again here (the frame keeps
@@ -2797,10 +3052,152 @@ int mcpx_apu_vp_idle_scan(MCPXAPUState *d)
     return 0;                           /* the title does not trap idle voices */
 }
 
+/* ---- Voices cut off from their list (RECOMP_APU_ORPHANS=1; D5) ---------
+ *
+ * A stop-gap, off by default: not hardware (the console's VP never puts a
+ * voice back), but a repair for the lists coming apart as the trap-window
+ * note above describes. The idea is sp00nznet/xboxrecomp PR #402's (Eric
+ * Moffett, MIT; read, not copied): a voice the walk last saw in a list, and
+ * now missing from every list for two frames while the front end runs, not
+ * linked to itself (the routine's mark for a voice it took out) and not in a
+ * list that still loops, goes back after the end of that list -- a chain of
+ * such voices whole, from its head, in its own link order (one at a time in
+ * handle order turned a chain round, and the next stop unlinked by the wrong
+ * order again). With it on, an active self-linked voice is cut out instead
+ * of ending the walk (V17), so what was behind it can come back. */
+static int s_orphans = -1;
+static int8_t s_home[MCPX_HW_MAX_VOICES];       /* the list last seen in; -1 none */
+static uint8_t s_gone[MCPX_HW_MAX_VOICES];      /* frames missing since */
+static unsigned s_orphans_back;
+
+static void orphans_reset(void)
+{
+    memset(s_home, -1, sizeof(s_home));
+    memset(s_gone, 0, sizeof(s_gone));
+}
+
+static int orphans_on(void)
+{
+    if (s_orphans < 0) {
+        const char *e = recomp_env(RENV_APU_ORPHANS);
+        s_orphans = (e && *e) ? atoi(e) != 0 : 0;
+        orphans_reset();
+        if (s_orphans)
+            fprintf(stderr, "[APU] apu_orphans: voices cut off from their list"
+                            " go back after its end (a stop-gap, not hardware)\n");
+    }
+    return s_orphans;
+}
+
+/* After the walk: seen[v] is 1 + the list the walk met v in, 0 if none;
+ * tail[list] the list's last voice (0xFFFF empty), loops[list] whether its
+ * walk ran into a cycle. */
+static void orphans_pass(MCPXAPUState *d, const uint8_t seen[MCPX_HW_MAX_VOICES],
+                         uint16_t tail[3], const bool loops[3])
+{
+    uint8_t cand[MCPX_HW_MAX_VOICES], pointed[MCPX_HW_MAX_VOICES];
+    uint8_t missing[MCPX_HW_MAX_VOICES];
+    int n = 0;
+
+    memset(cand, 0, sizeof(cand));
+    memset(missing, 0, sizeof(missing));
+    for (int v = 0; v < MCPX_HW_MAX_VOICES; v++) {
+        if (seen[v]) {
+            s_home[v] = (int8_t)(seen[v] - 1);
+            s_gone[v] = 0;
+            continue;
+        }
+        if (s_home[v] < 0 || loops[s_home[v]])
+            continue;
+        if (link_of(d, (uint16_t)v) == v) {     /* taken out by the title */
+            s_home[v] = -1;
+            s_gone[v] = 0;
+            continue;
+        }
+        if (s_gone[v] < 255)
+            s_gone[v]++;
+        missing[v] = 1;
+        if (s_gone[v] >= 2) {
+            cand[v] = 1;
+            n++;
+        }
+    }
+    if (!n)
+        return;
+
+    /* A chain's head: a candidate no missing voice of the same list links
+     * to. A voice behind one that went missing a frame later waits for it,
+     * so the two go back together, in order. A detached ring of missing
+     * voices has no head and stays out (a list that loops is left alone). */
+    memset(pointed, 0, sizeof(pointed));
+    for (int v = 0; v < MCPX_HW_MAX_VOICES; v++)
+        if (missing[v]) {
+            uint16_t nx = link_of(d, (uint16_t)v);
+            if (nx < MCPX_HW_MAX_VOICES && missing[nx] && s_home[nx] == s_home[v])
+                pointed[nx] = 1;
+        }
+    for (int h = 0; h < MCPX_HW_MAX_VOICES; h++) {
+            int list, len = 0;
+            uint16_t cur, last;
+            if (!cand[h] || pointed[h])
+                continue;
+            list = s_home[h];
+            /* A tail the walk met in another list: the lists share a voice,
+             * and a put-back here would be one there too. Left alone. */
+            if (tail[list] != 0xFFFF && seen[tail[list]] != list + 1)
+                continue;
+            {
+                /* The whole chain eligible, or it waits a frame: a link into
+                 * a voice missing for one frame only would cut it. */
+                int ready = 1, k = 0;
+                for (cur = (uint16_t)h; k < MCPX_HW_MAX_VOICES; k++) {
+                    uint16_t nx = link_of(d, cur);
+                    if (nx >= MCPX_HW_MAX_VOICES || !missing[nx] || s_home[nx] != list)
+                        break;
+                    if (!cand[nx]) { ready = 0; break; }
+                    cur = nx;
+                }
+                if (!ready)
+                    continue;
+            }
+            for (cur = (uint16_t)h, last = cur; ; ) {
+                uint16_t nx;
+                cand[cur] = 0;
+                s_gone[cur] = 0;
+                last = cur;
+                len++;
+                nx = link_of(d, cur);
+                if (nx >= MCPX_HW_MAX_VOICES || !cand[nx] || s_home[nx] != list)
+                    break;
+                cur = nx;
+            }
+            vword_set(d, last, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                      NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE, 0xFFFF);
+            if (tail[list] == 0xFFFF)
+                d->regs[s_lists[list].top] = (uint32_t)h;
+            else
+                vword_set(d, tail[list], NV_PAVS_VOICE_TAR_PITCH_LINK,
+                          NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE, (uint32_t)h);
+            if (++s_orphans_back <= 20)
+                fprintf(stderr, "[APU] list %d: voice %04X%s fell out of the list:"
+                        " put back after %04X (%u)\n", list, (unsigned)h,
+                        len > 1 ? " and the voices it links to" : "",
+                        (unsigned)tail[list], s_orphans_back);
+            tail[list] = last;
+    }
+}
+
 void mcpx_apu_vp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
 {
     IdlePick pick;
     int64_t lock_wait_start = 0;
+    const int orphans = orphans_on();
+    uint8_t seen[MCPX_HW_MAX_VOICES];
+    uint16_t tail[3] = { 0xFFFF, 0xFFFF, 0xFFFF };
+    bool loops[3] = { false, false, false };
+
+    if (orphans)
+        memset(seen, 0, sizeof(seen));
 
     tables_build();
     memset(d->vp.sample_buf, 0, sizeof(d->vp.sample_buf));
@@ -2808,8 +3205,7 @@ void mcpx_apu_vp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_P
     /* The host mixer: off (the default) this is one branch. */
     if (apu_bus_enabled()) {
         static int8_t map[32];
-        static int have_map;
-        if (!have_map) { mcpx_apu_speaker_map_get(map); have_map = 1; }
+        mcpx_apu_speaker_map_get(map);  /* each frame: the send policy is live */
         s_bus_rt = apu_bus_frame_begin(d->monitor.channels, map);
         s_bus_audition = s_bus_rt && apu_bus_audition_playing();
     } else {
@@ -2818,6 +3214,7 @@ void mcpx_apu_vp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_P
     }
 
     idle_pick_init(d, &pick);
+    d->vp.walking = true;
     for (int list = 0; list < 3; list++) {
         hwaddr top = s_lists[list].top, current = s_lists[list].current, next = s_lists[list].next;
         uint16_t prev = 0xFFFF;
@@ -2826,8 +3223,10 @@ void mcpx_apu_vp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_P
         for (int i = 0; d->regs[current] != 0xFFFF; i++) {
             uint16_t v;
             bool idle;
-            if (i >= MCPX_HW_MAX_VOICES)
+            if (i >= MCPX_HW_MAX_VOICES) {
+                loops[list] = true;
                 break;                  /* a cycle */
+            }
             /* A handle past the voice table (a link read while DirectSound
              * rewrites it) ends the list (MarkPremier 46a36953a, MIT:
              * Turok). */
@@ -2862,6 +3261,23 @@ void mcpx_apu_vp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_P
              * played once and ends the walk. */
             if (d->regs[next] == v) {
                 d->regs[next] = 0xFFFF;
+                if (!idle && orphans) {
+                    /* RECOMP_APU_ORPHANS: cut out, played this once; the
+                     * orphan pass puts back what was behind it. */
+                    static unsigned cut;
+                    if (prev == 0xFFFF)
+                        d->regs[top] = 0xFFFF;
+                    else
+                        vword_set(d, prev, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                                  NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE, 0xFFFF);
+                    if (++cut <= 20)
+                        fprintf(stderr, "[APU] list %d: active voice %04X links "
+                                "to itself but is still listed after %04X: "
+                                "unlinked (%u)\n", list, v, prev, cut);
+                    voice_process(d, mixbins, d->vp.sample_buf, v);
+                    idle_pick_see(d, &pick, v, idle);
+                    break;
+                }
                 if (idle) {
                     static unsigned healed;
                     if (prev == 0xFFFF)
@@ -2879,17 +3295,24 @@ void mcpx_apu_vp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_P
             if (!idle)
                 voice_process(d, mixbins, d->vp.sample_buf, v);
             idle_pick_see(d, &pick, v, idle);
+            if (orphans && !seen[v])
+                seen[v] = (uint8_t)(list + 1);
             prev = v;
             d->regs[current] = d->regs[next];
         }
+        tail[list] = (d->regs[top] == 0xFFFF) ? 0xFFFF : prev;
     }
+    if (orphans && !fe_trapped(d) && !lists_paused(d))
+        orphans_pass(d, seen, tail, loops);
+    walk_end(d);
 
     /* One trap at a time: a second idle voice in the same frame would
      * overwrite FEDECPARAM before the ISR has read the first; the rest trap
-     * on later frames, once the ISR has resumed the front end. */
+     * on later frames, once the ISR has resumed the front end. None while the
+     * title has the lists paused: the ISR would edit them beside it. */
     {
         uint16_t v = idle_pick_result(&pick);
-        if (v != 0xFFFF && !fe_trapped(d)) {
+        if (v != 0xFFFF && !fe_trapped(d) && !lists_paused(d)) {
             fe_run(d, SE2FE_IDLE_VOICE, v);
             d->vp.idle_trap_last = v;
         }
@@ -2944,6 +3367,9 @@ void mcpx_apu_vp_finalize(MCPXAPUState *d)
 void mcpx_apu_vp_reset(MCPXAPUState *d)
 {
     tables_build();
+    /* Methods queued behind a trap belong to the state being reset; they
+     * ran at the next resume, against the new state (moff3tt 556a2337). */
+    s_fe_queued = 0;
     d->vp.ssl_base_page = 0;
     d->vp.hrtf_headroom = 0;
     memset(d->vp.ssl, 0, sizeof(d->vp.ssl));
@@ -2952,6 +3378,10 @@ void mcpx_apu_vp_reset(MCPXAPUState *d)
     memset(d->vp.voice_locked, 0, sizeof(d->vp.voice_locked));
     memset(d->vp.lock_wait_exempt, 0, sizeof(d->vp.lock_wait_exempt));
     d->vp.idle_trap_last = 0xFFFF;
+    d->vp.lists_paused = 0;
+    d->vp.sync_due = false;
     for (int v = 0; v < MCPX_HW_MAX_VOICES; v++)
         apu_voice_run_clear(&d->vp.voice_run[v]);
+    orphans_reset();
+    s_order_open = false;
 }

@@ -9,6 +9,7 @@
  *   - interpreter: outputs, step count, constant writes and disassembly,
  *     bit for bit, over random programs, constants and inputs;
  *   - parser: the same NV2AVshProgram for random microcode.
+ * And nv2a_vsh_fog_slice's part of a program leaves oFog as the whole does.
  *
  * FUZZ_ITERS overrides the iteration count (default 300000 / 200000).
  */
@@ -96,6 +97,81 @@ static long fuzz_interp(void)
     return bad;
 }
 
+/* oFog from the slots it depends on alone (nv2a_vsh_fog_slice) against the
+ * whole program's. */
+static long fuzz_fog_slice(void)
+{
+    static uint32_t prog[NV2A_VSH_SLOTS][4];
+    static float c[NV2A_VSH_CONSTANTS][4];
+    long it, n_it = iters(300000), bad = 0, wrote = 0, all = 0, ran = 0;
+
+    for (it = 0; it < n_it; it++) {
+        int n = 1 + (int)(rnd() % 24), start = (int)(rnd() % 100), i, k, ns, writes = 0;
+        uint8_t slot[NV2A_VSH_SLOTS];
+        float v[NV2A_VSH_INPUTS][4], fog[4], in[4];
+        Nv2aVshOut o;
+        for (i = 0; i < n; i++) {
+            uint32_t *w = prog[start + i];
+            for (k = 0; k < 4; k++)
+                w[k] = rnd();
+            w[3] &= ~1u;
+            if (rnd() % 6 == 0)                     /* oFog; oPos (R12) */
+                w[3] = (w[3] & ~(0xFFu << 3)) | 1u << 11 | (rnd() & 1 ? NV2A_VSH_O_FOG << 3 : 0u);
+            if (rnd() & 1)                          /* whole-register writes */
+                w[3] |= 0xFu << 24 | 0xFu << 16;
+            writes |= (w[3] >> 11 & 1u) && (w[3] >> 3 & 0xFFu) == NV2A_VSH_O_FOG;
+        }
+        prog[start + n - 1][3] |= 1u;               /* FINAL */
+        for (i = 0; i < NV2A_VSH_CONSTANTS; i++)
+            for (k = 0; k < 4; k++)
+                c[i][k] = rf();
+        for (i = 0; i < NV2A_VSH_INPUTS; i++)
+            for (k = 0; k < 4; k++)
+                v[i][k] = rf();
+        for (k = 0; k < 4; k++)
+            fog[k] = in[k] = rf();
+        nv2a_vsh_run_fog((const uint32_t (*)[4])prog, (uint32_t)start, c, 0,
+                         (const float (*)[4])v, in, &o);
+        ns = nv2a_vsh_fog_slice((const uint32_t (*)[4])prog, (uint32_t)start, slot);
+        if (ns > 0)
+            nv2a_vsh_run_fog_slice((const uint32_t (*)[4])prog, slot, ns, c,
+                                   (const float (*)[4])v, fog);
+        wrote += ns > 0;
+        all += ns > 0 ? n : 0;
+        ran += ns > 0 ? ns : 0;
+        if (ns < 0 || ns > n || (!writes && ns) || memcmp(fog, o.o[NV2A_VSH_O_FOG], sizeof fog)) {
+            if (bad++ < 5)
+                printf("FAIL: oFog's slice differs, iteration %ld (%d of %d insns)\n", it, ns, n);
+        }
+    }
+    printf("oFog slice: %ld programs, %ld write it (%ld of their %ld insns run), %ld mismatches\n",
+           n_it, wrote, ran, all, bad);
+    return bad || !wrote || ran >= all;
+}
+
+/* A program loaded after the count of words passed 32 bits: its slice is found
+ * again, not taken for one from before (an empty one's count is 0). */
+static long fog_slice_gen(void)
+{
+    static uint32_t prog[NV2A_VSH_SLOTS][4];
+    static struct nv2a_vsh_fog_slices s;
+    const uint8_t *slot;
+    int n0, n1, n2;
+
+    prog[0][1] = 1u << 21 | 0x1Bu;                  /* MOV oFog, v0 */
+    prog[0][2] = 2u << 26;
+    prog[0][3] = 0xFu << 12 | 1u << 11 | NV2A_VSH_O_FOG << 3 | 1u;
+    s.gen = 0xFFFFFFFFu;
+    s.gen++;
+    n0 = nv2a_vsh_fog_slice_at(&s, (const uint32_t (*)[4])prog, 0, &slot);
+    prog[0][3] = 0xFu << 12 | 1u << 11 | 3u << 3 | 1u;                   /* now oD0 */
+    n1 = nv2a_vsh_fog_slice_at(&s, (const uint32_t (*)[4])prog, 0, &slot);
+    s.gen++;
+    n2 = nv2a_vsh_fog_slice_at(&s, (const uint32_t (*)[4])prog, 0, &slot);
+    printf("oFog slice past 2^32 words: %d, kept %d, reloaded %d (want 1 1 0)\n", n0, n1, n2);
+    return n0 != 1 || n1 != 1 || n2 != 0;
+}
+
 static long fuzz_parse(void)
 {
     static uint32_t code[NV2A_VSH_SLOTS * 4];
@@ -119,7 +195,7 @@ static long fuzz_parse(void)
 
 int main(void)
 {
-    long bad = fuzz_interp() + fuzz_parse();
+    long bad = fuzz_interp() + fuzz_fog_slice() + fog_slice_gen() + fuzz_parse();
     puts(bad ? "nv2a_vsh_fuzz: FAILED" : "nv2a_vsh_fuzz: all passed");
     return bad != 0;
 }

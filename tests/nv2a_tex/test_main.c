@@ -141,7 +141,8 @@ static int volume_decode(void)
         r[0] = 0x1000;
         r[0x08 / 4] = 0x00030101u;
         r[0x0C / 4] = (1u << 30) | (0xFFFu << 6);
-        r[0x04 / 4] = (2u << 28) | (6u << 24) | (6u << 20) | (7u << 16) | (0x1Au << 8) | (3u << 4);
+        /* bit 3, BORDER_SOURCE colour: without it the size counts the texture's own border texels */
+        r[0x04 / 4] = (2u << 28) | (6u << 24) | (6u << 20) | (7u << 16) | (0x1Au << 8) | (3u << 4) | 8u;
         nv2a_stage_decode(0, r, set, 0, 0, resolve_id, NV2A_STAGE_MIPS, &st);
         CHECK(st.dims == 3 && st.depth == 4 && st.width == 64 && st.height == 64);
         CHECK(st.addr_p == 3 && st.levels == 5 && st.lod_max == 4);
@@ -232,6 +233,85 @@ static int dxt_block_vs_texel(void)
                fmts[f], (t1 - t0) * 1e3 / reps, (t2 - t1) * 1e3 / reps,
                (t1 - t0) / (t2 - t1 > 0 ? t2 - t1 : 1e-9), sink == 1 ? " " : "");
     }
+    return 0;
+}
+
+/* YUY2 / UYVY decode raw (red Y, green Cb, blue Cr), and SET_CONTROL0's
+ * conversion after the combiners (nv2a_csc_apply8) against the hardware
+ * frames' swatches (Color_space_convert, golden results 91ff0b66): the model
+ * is a fit, so a few greens are 1 off the hardware's (noted). Full range
+ * keeps 16 / 235 / 0 / 128 / 255 grey. */
+static int csc_rgb(int mode, int y, int cb, int cr, int r, int g, int b)
+{
+    uint8_t c[3];
+    c[0] = (uint8_t)y; c[1] = (uint8_t)cb; c[2] = (uint8_t)cr;
+    nv2a_csc_apply8(mode, c);
+    if (c[0] == r && c[1] == g && c[2] == b)
+        return 1;
+    printf("  csc %d (%d,%d,%d) -> (%d,%d,%d), want (%d,%d,%d)\n", mode, y, cb, cr,
+           c[0], c[1], c[2], r, g, b);
+    return 0;
+}
+
+static int yuv_csc(void)
+{
+    static const uint8_t yuy2[8] = { 235, 128, 16, 128,   41, 240, 200, 110 };
+    static const uint8_t uyvy[8] = { 128, 235, 128, 16,   240, 41, 110, 200 };
+    uint32_t a, b;
+    int u;
+    float col[4];
+
+    for (u = 0; u < 4; u++) {
+        CHECK(nv2a_tex_decode_texel(0x24, yuy2, (uint32_t)u, NULL, 0, &a));
+        CHECK(nv2a_tex_decode_texel(0x25, uyvy, (uint32_t)u, NULL, 0, &b));
+        CHECK(a == b);
+    }
+    CHECK(nv2a_tex_decode_texel(0x24, yuy2, 0, NULL, 0, &a) && a == 0xFFEB8080u);
+    CHECK(nv2a_tex_decode_texel(0x24, yuy2, 1, NULL, 0, &a) && a == 0xFF108080u);
+    CHECK(nv2a_tex_decode_texel(0x24, yuy2, 2, NULL, 0, &a) && a == 0xFF29F06Eu);
+    CHECK(nv2a_tex_decode_texel(0x24, yuy2, 3, NULL, 0, &a) && a == 0xFFC8F06Eu);
+
+    CHECK(nv2a_csc_mode(0x00100001u) == 0);
+    CHECK(nv2a_csc_mode(0x10100001u) == 1);
+    CHECK(nv2a_csc_mode(0x20000000u) == 2);
+    CHECK(nv2a_csc_mode(0x30000000u) == 0 && nv2a_csc_mode(0xF0000000u) == 0);
+    CHECK(nv2a_csc_mode(0x40000000u) == 0);     /* PGRAPH's own CONTROL_0 bits, not the method's */
+
+    CHECK(csc_rgb(1, 235, 128, 128, 254, 255, 254));
+    CHECK(csc_rgb(1, 16, 128, 128, 0, 0, 0));
+    CHECK(csc_rgb(1, 0, 128, 128, 0, 0, 0));
+    CHECK(csc_rgb(1, 41, 240, 110, 0, 2, 253));
+    CHECK(csc_rgb(1, 200, 240, 110, 183, 187, 255));
+    CHECK(csc_rgb(1, 136, 128, 192, 241, 89, 139));
+    CHECK(csc_rgb(1, 125, 128, 128, 126, 127, 126));
+    CHECK(csc_rgb(1, 126, 128, 128, 127, 128, 127));
+    CHECK(csc_rgb(1, 81, 90, 240, 253, 1, 0));          /* hardware (253, 2, 0) */
+    CHECK(csc_rgb(1, 255, 0, 255, 255, 225, 19));       /* hardware (255, 226, 19) */
+    CHECK(csc_rgb(2, 81, 90, 240, 237, 15, 13));        /* hardware, exact */
+    CHECK(csc_rgb(2, 255, 0, 255, 255, 209, 27));
+    CHECK(csc_rgb(2, 16, 128, 128, 16, 16, 16));
+    CHECK(csc_rgb(2, 235, 128, 128, 235, 235, 235));
+    CHECK(csc_rgb(2, 0, 128, 128, 0, 0, 0));
+    CHECK(csc_rgb(2, 128, 128, 128, 128, 128, 128));
+    CHECK(csc_rgb(2, 255, 128, 128, 255, 255, 255));
+    CHECK(csc_rgb(0, 81, 90, 240, 81, 90, 240));
+
+    /* The float form: 8 bits first, alpha kept; mode 0 changes nothing. */
+    col[0] = 235.0f / 255.0f; col[1] = col[2] = 128.0f / 255.0f; col[3] = 0.25f;
+    nv2a_csc_apply(1, col);
+    CHECK(NEAR(col[0], 254.0f / 255.0f) && NEAR(col[1], 1.0f) && NEAR(col[2], 254.0f / 255.0f));
+    CHECK(col[3] == 0.25f);
+    col[0] = 0.3f;
+    nv2a_csc_apply(0, col);
+    CHECK(col[0] == 0.3f);
+
+    /* The frozen renderers' decode-time form: what the decoder gave before. */
+    a = 0xFFEB8080u;
+    nv2a_tex_yuv_legacy_rgb(0x24, &a, 1);
+    CHECK(a == 0xFFFFFFFFu);
+    a = 0xFFEB8080u;
+    nv2a_tex_yuv_legacy_rgb(0x06, &a, 1);
+    CHECK(a == 0xFFEB8080u);
     return 0;
 }
 
@@ -351,6 +431,8 @@ int main(void)
         CHECK(st.dims == 2 && st.cube);
     }
 
+    if (yuv_csc())
+        return 1;
     if (dxt_block_vs_texel())
         return 1;
     if (volume_decode())

@@ -32,6 +32,7 @@
 #include <errno.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <strings.h>    /* strcasecmp */
 #include <dirent.h>
 #include <fnmatch.h>
 #endif
@@ -137,7 +138,7 @@ static ULONG xbox_utility_sectors_per_cluster(void)
 
 /* "PartitionN.img" with N in 3..5: the image kernel_path.c backs
  * \Device\Harddisk0\PartitionN with, i.e. a cache partition. `name` is the
- * last path component. */
+ * last path component. N, or 0. */
 static int xbox_is_cache_partition_image(const char *name)
 {
     static const char head[] = "partition";
@@ -148,7 +149,7 @@ static int xbox_is_cache_partition_image(const char *name)
     if (name[9] < '3' || name[9] > '5') return 0;
     for (i = 0; i < 4; i++)
         if ((name[10 + i] | (tail[i] == '.' ? 0 : 0x20)) != tail[i]) return 0;
-    return name[14] == '\0';
+    return name[14] == '\0' ? name[9] - '0' : 0;
 }
 
 /* Open handles on partition device images (kernel_path.c), with the size of
@@ -210,34 +211,230 @@ static ULONG part_zero_fill(ULONGLONG part_bytes, ULONGLONG start, ULONG got,
     return fill;
 }
 
-/* Volume handles opened on a cache partition. The free-space open of a
- * partition is redirected to the directory holding its image (see
- * NtCreateFile), so by the time NtQueryVolumeInformationFile sees the handle
- * nothing about it says which partition it was. NtCreateFile records it here
- * while it still knows, and NtClose forgets it before the handle value can be
- * reused. A full table only means a later query reports 16 KB, which is what
- * every handle got before. */
-#define XBOX_CACHE_VOL_MAX 16
+/* Handles on a cache partition (3-5, or XBOX_VOL_UTILITY for an unlinked
+ * Z:), with the partition: a file or folder on it, its root, or the raw
+ * device's free-space open, which is redirected to the directory holding
+ * its image (see NtCreateFile), so by the time NtQueryVolumeInformationFile
+ * sees the handle nothing about it says which partition it was.
+ * NtCreateFile records it here while it still knows, and NtClose forgets it
+ * before the handle value can be reused. A full table only means a later
+ * query reports 16 KB, which is what every handle got before D3; it is said
+ * once. */
+#define XBOX_CACHE_VOL_MAX 512
 static PVOID volatile s_cache_vol[XBOX_CACHE_VOL_MAX];
+static volatile LONG  s_cache_vol_part[XBOX_CACHE_VOL_MAX];
 
-static void cache_vol_mark(HANDLE h)
+static void cache_vol_mark(HANDLE h, int part)
 {
+    static volatile LONG said;
     int i;
+    if (!part || !h || h == INVALID_HANDLE_VALUE)
+        return;
+    /* The slot is taken first and its number written after: a thread that
+     * loses the slot never writes over the winner's number. Only the opener
+     * has the handle yet, so nobody reads the slot in between. */
     for (i = 0; i < XBOX_CACHE_VOL_MAX; i++)
-        if (InterlockedCompareExchangePointer(&s_cache_vol[i], (PVOID)h, NULL) == NULL)
+        if (s_cache_vol[i] == NULL
+                && InterlockedCompareExchangePointer(&s_cache_vol[i], (PVOID)h, NULL) == NULL) {
+            InterlockedExchange(&s_cache_vol_part[i], part);
             return;
+        }
+    if (InterlockedExchange(&said, 1) == 0)
+        xbox_log(XBOX_LOG_WARN, XBOX_LOG_FILE,
+                 "more than %d handles open on the cache partitions: later ones answer 16 KB",
+                 XBOX_CACHE_VOL_MAX);
 }
 
+/* The handle's cache partition, or 0. */
 static int cache_vol_take(HANDLE h, int remove)
 {
     int i;
+    if (!h || h == INVALID_HANDLE_VALUE)
+        return 0;
     for (i = 0; i < XBOX_CACHE_VOL_MAX; i++)
         if (s_cache_vol[i] == (PVOID)h) {
+            int part = (int)s_cache_vol_part[i];
             if (remove)
                 InterlockedCompareExchangePointer(&s_cache_vol[i], NULL, (PVOID)h);
-            return 1;
+            return part;
         }
     return 0;
+}
+
+/* The cache partition an open lands on: by its path (kernel_path.c), or,
+ * relative to a directory handle, that handle's. */
+static int cache_vol_open(PXBOX_OBJECT_ATTRIBUTES oa, const char *xbox_path)
+{
+    if (oa && oa->RootDirectory && xbox_path && xbox_path[0] != '\\'
+            && !(xbox_path[0] && xbox_path[1] == ':'))
+        return cache_vol_take(oa->RootDirectory, 0);
+    return xbox_path_cache_partition(xbox_path);
+}
+
+/* A cache partition's cluster, in sectors: what its own FATX header says
+ * (a title formats it, kernel_path.c reads it back), else the size the XBE
+ * would have XAPI format it with (xbox_utility_sectors_per_cluster), which
+ * is also the answer for Z: before its partition is known. Anything else
+ * (part 0) is FATX's 16 KB. */
+static ULONG cache_vol_sectors(int part)
+{
+    xbox_volume_desc d;
+    if (!part)
+        return XBOX_SECTORS_PER_CLUSTER;
+    if (part >= 3 && part <= 5 && xbox_volume_describe(part, &d) && d.sectors_per_cluster)
+        return d.sectors_per_cluster;
+    return xbox_utility_sectors_per_cluster();
+}
+
+#ifndef STATUS_SHARING_VIOLATION
+#define STATUS_SHARING_VIOLATION        ((NTSTATUS)0xC0000043L)
+#endif
+#ifndef STATUS_DISK_FULL
+#define STATUS_DISK_FULL                ((NTSTATUS)0xC000007FL)
+#endif
+
+/* kernel_path.c: the guest path is on the title media (CdRom0, D:); it has
+ * a ".." component, which FATX has not. */
+int xbox_path_is_media(const char *xbox_path);
+int xbox_path_has_dot_dot(const char *path);
+#if !defined(_WIN32)
+/* kernel_path.c: the names after the first `keep` bytes as the disk spells
+ * them (FATX ignores case). */
+void xbox_path_fold_case(char *path, size_t keep);
+#endif
+/* kernel_path.c: FATX names a Windows host cannot hold, escaped and back. */
+BOOL xbox_host_path_escape(const xbox_host_char *in, xbox_host_char *out, size_t room);
+void xbox_host_name_unescape(const xbox_host_char *in, xbox_host_char *out, size_t room);
+
+/* Handles opened on the title media. A volume query answers GDFX for them
+ * and FATX for the rest; the media is read only (see media_open_refused).
+ * Marked by NtCreateFile while it still has the guest path, dropped by
+ * NtClose before the value can be reused. A full table only means a handle
+ * answers like the hard disk; it is said once. */
+#define XBOX_MEDIA_HANDLE_MAX 512
+static PVOID volatile s_media_handle[XBOX_MEDIA_HANDLE_MAX];
+
+static void media_mark(HANDLE h)
+{
+    static volatile LONG said;
+    int i;
+    for (i = 0; i < XBOX_MEDIA_HANDLE_MAX; i++)
+        if (InterlockedCompareExchangePointer(&s_media_handle[i], (PVOID)h, NULL) == NULL)
+            return;
+    if (InterlockedExchange(&said, 1) == 0)
+        xbox_log(XBOX_LOG_WARN, XBOX_LOG_FILE,
+                 "more than %d media handles open: later ones answer as FATX",
+                 XBOX_MEDIA_HANDLE_MAX);
+}
+
+static void media_drop(HANDLE h)
+{
+    int i;
+    for (i = 0; i < XBOX_MEDIA_HANDLE_MAX; i++)
+        if (s_media_handle[i] == (PVOID)h)
+            InterlockedCompareExchangePointer(&s_media_handle[i], NULL, (PVOID)h);
+}
+
+static int media_handle(HANDLE h)
+{
+    int i;
+    if (!h || h == INVALID_HANDLE_VALUE)
+        return 0;
+    for (i = 0; i < XBOX_MEDIA_HANDLE_MAX; i++)
+        if (s_media_handle[i] == (PVOID)h)
+            return 1;
+    return 0;
+}
+
+/* The open is on the media: by its name, or, relative to a directory handle
+ * (XAPI opens a folder's children that way), by that handle. */
+static int media_open(PXBOX_OBJECT_ATTRIBUTES oa, const char *xbox_path)
+{
+    if (oa && oa->RootDirectory && xbox_path && xbox_path[0] != '\\'
+            && !(xbox_path[0] && xbox_path[1] == ':'))
+        return media_handle(oa->RootDirectory);
+    return xbox_path_is_media(xbox_path);
+}
+
+/* The title media is read only, as the console's DVD is. D: is the game
+ * folder here, and the host would let a title create, replace, rename into
+ * or delete files there: a title misled by bad data (a save, a patch) could
+ * change its own files for good. So on the media nothing is created,
+ * replaced, overwritten, renamed or deleted (STATUS_ACCESS_DENIED), and an
+ * open that asks for write access is opened for reading only: the open
+ * works, a read works, a write or a size change is then refused by the host
+ * handle (ACCESS_DENIED). CaiusCodes' MechAssault recomp acf679d4
+ * (Unlicense) does the same; the console's own answer for a write-access
+ * open of a disc file is [guess: refused outright, as NT's CDFS does], and
+ * opening it read-only is the gentler reading of that. The rest of the game
+ * folder (Partition1, C:, Y:) is hard disk and stays writable. */
+static int media_open_refused(ULONG disposition, int exists)
+{
+    return disposition != XBOX_FILE_OPEN && !(disposition == XBOX_FILE_OPEN_IF && exists);
+}
+
+static ACCESS_MASK media_read_access(ACCESS_MASK access)
+{
+    ACCESS_MASK w = XBOX_GENERIC_WRITE | XBOX_GENERIC_ALL | XBOX_FILE_WRITE_DATA
+                  | XBOX_FILE_APPEND_DATA | XBOX_FILE_WRITE_ATTRIBUTES | XBOX_DELETE;
+    if (access & (XBOX_GENERIC_WRITE | XBOX_GENERIC_ALL))
+        access |= XBOX_GENERIC_READ;
+    return access & ~w;
+}
+
+/* NtDeleteFile, a rename onto the media, the delete mark. */
+static NTSTATUS media_refuse(const char *what, const char *xbox_path)
+{
+    xbox_log(XBOX_LOG_WARN, XBOX_LOG_FILE, "%s on the read-only media refused: %s",
+             what, xbox_path ? xbox_path : "(handle)");
+    return STATUS_ACCESS_DENIED;
+}
+
+/* A rename's new name is on the media: beside the file, under a directory
+ * handle, or by its own path. */
+static int media_rename_target(HANDLE file, PXBOX_OBJECT_ATTRIBUTES new_name)
+{
+    const char *name = get_xbox_path(new_name);
+    if (media_handle(file))
+        return 1;
+    if (!name)
+        return 0;
+    if (new_name->RootDirectory)
+        return media_open(new_name, name);
+    if (!strchr(name, '\\') && !strchr(name, ':'))
+        return 0;                      /* beside the file: not media */
+    return xbox_path_is_media(name);
+}
+
+/* FILE_FS_ATTRIBUTE_INFORMATION (class 5): FileSystemAttributes,
+ * MaximumComponentNameLength, FileSystemNameLength, then the name in OCHAR
+ * (one byte a character; nxdk xboxkrnl.h). XAPI's GetVolumeInformation
+ * reads it, and Conker: Live and Reloaded asks it of D:\ until the name is
+ * GDFX, FATX or UDFX: with NOT_IMPLEMENTED it kept asking (Xermu 1304331d,
+ * GPL, idea only). GDFX for the disc and FATX for the hard disk are what
+ * Xermu answers [guess: not checked on a console]; so are the 42-character
+ * names (FATX's limit) and attributes 0. A name that does not fit is cut and
+ * the call says BUFFER_OVERFLOW, as NT does. */
+static NTSTATUS fs_attribute_info(HANDLE h, void *out, ULONG Length,
+                                  PXBOX_IO_STATUS_BLOCK IoStatusBlock)
+{
+    const char *name = media_handle(h) ? "GDFX" : "FATX";
+    uint8_t *b = (uint8_t *)out;
+    uint32_t attrs = 0, max_name = 42, name_len = 4;
+    ULONG copy;
+    NTSTATUS st;
+
+    if (Length < 12)
+        return STATUS_INFO_LENGTH_MISMATCH;
+    memcpy(b, &attrs, 4);
+    memcpy(b + 4, &max_name, 4);
+    memcpy(b + 8, &name_len, 4);
+    copy = Length - 12 < name_len ? Length - 12 : name_len;
+    memcpy(b + 12, name, copy);
+    st = copy < name_len ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
+    IoStatusBlock->Status = st;
+    IoStatusBlock->Information = 12 + copy;
+    return st;
 }
 
 /* ======================================================================== */
@@ -273,20 +470,20 @@ uint32_t xbox_LastFileError(void)
  * does not, so on POSIX that mask skipped every name without a dot (a save
  * folder's, for one). Burnout 3 passes "*", NULL and a name; this is for a
  * title that passes "*.*". */
-/* What xbox_saveguard_open is told about an open (kernel_saveguard.h): 1
- * when it can change the file's bytes (write access, or an open that
- * empties or replaces it). An open-if without write access only makes an
- * empty file that is not there: in place, as before. */
+/* What xbox_saveguard_open is told about an open (kernel_saveguard.h):
+ * whether it can change the file's bytes (write access, or an open that
+ * empties or replaces it), or delete or rename it. An open-if without write
+ * access only makes an empty file that is not there: in place, as before. */
 static int guard_mode(ACCESS_MASK access, ULONG disposition)
 {
     if (access & (XBOX_GENERIC_WRITE | XBOX_GENERIC_ALL | XBOX_FILE_WRITE_DATA | XBOX_FILE_APPEND_DATA))
-        return 1;
+        return XBOX_SAVE_OPEN_WRITE;
     switch (disposition) {
         case XBOX_FILE_SUPERSEDE:
         case XBOX_FILE_CREATE:
         case XBOX_FILE_OVERWRITE:
-        case XBOX_FILE_OVERWRITE_IF: return 1;
-        default:                     return 0;
+        case XBOX_FILE_OVERWRITE_IF: return XBOX_SAVE_OPEN_WRITE;
+        default:                     return access & XBOX_DELETE ? XBOX_SAVE_OPEN_DELETE : XBOX_SAVE_OPEN_READ;
     }
 }
 
@@ -316,6 +513,27 @@ static NTSTATUS dirinfo_finish(PXBOX_FILE_DIRECTORY_INFORMATION entry, ULONG Len
     return st;
 }
 
+/* IoStatusBlock.Information for a successful NtCreateFile: what the open
+ * did, not what was asked (NT's FILE_SUPERSEDED 0, FILE_OPENED 1,
+ * FILE_CREATED 2, FILE_OVERWRITTEN 3; ZwCreateFile's documentation). XAPI's
+ * CreateFile reads it: OPEN_ALWAYS and CREATE_ALWAYS on a file that was
+ * already there set ERROR_ALREADY_EXISTS, which a title's save code can ask
+ * for. Both backends said 2 for FILE_CREATE and 1 for everything else
+ * (MisterAlex95/Xrecomp 6e6a7c50, rtaranu/xboxrecomp 3663722e; MIT).
+ * existed: the name was there before the open. */
+static ULONG_PTR create_information(ULONG disposition, int existed)
+{
+    switch (disposition) {
+        case XBOX_FILE_SUPERSEDE:    return existed ? 0 : 2;
+        case XBOX_FILE_OPEN:         return 1;
+        case XBOX_FILE_CREATE:       return 2;
+        case XBOX_FILE_OPEN_IF:      return existed ? 1 : 2;
+        case XBOX_FILE_OVERWRITE:    return 3;
+        case XBOX_FILE_OVERWRITE_IF: return existed ? 3 : 2;
+        default:                     return 1;
+    }
+}
+
 #if defined(_WIN32)
 /* ====================  Win32 backend  =================================== */
 /* ======================================================================== */
@@ -328,7 +546,11 @@ static DWORD xbox_disposition_to_win32(ULONG Disposition)
         case XBOX_FILE_OPEN:         return OPEN_EXISTING;
         case XBOX_FILE_CREATE:       return CREATE_NEW;
         case XBOX_FILE_OPEN_IF:      return OPEN_ALWAYS;
-        case XBOX_FILE_OVERWRITE:    return TRUNCATE_EXISTING;
+        /* Not TRUNCATE_EXISTING: it needs GENERIC_WRITE, which a title's
+         * FILE_WRITE_DATA access is not, and fails with
+         * ERROR_INVALID_PARAMETER even on a missing file. NtCreateFile
+         * truncates after the open (rtaranu/xboxrecomp bd95c2b1, MIT). */
+        case XBOX_FILE_OVERWRITE:    return OPEN_EXISTING;
         case XBOX_FILE_OVERWRITE_IF: return CREATE_ALWAYS;
         default:                     return OPEN_EXISTING;
     }
@@ -361,6 +583,30 @@ static DWORD xbox_share_to_win32(ULONG Share)
     if (Share & 0x02) result |= FILE_SHARE_WRITE;
     if (Share & 0x04) result |= FILE_SHARE_DELETE;
     return result;
+}
+
+/* The status for what a host file call failed with. A title branches on
+ * these and XAPI turns them into GetLastError codes; STATUS_UNSUCCESSFUL
+ * matches none of them. A sharing conflict is 0xC0000043 (nxdk PR #788
+ * names it, MIT/CC0), CREATE_NEW's ERROR_FILE_EXISTS a name collision, and
+ * reads and writes map too (rtaranu/xboxrecomp bd95c2b1, MIT, from its
+ * "kernel lab v9"). The POSIX backend's errno_to_status is the twin. */
+static NTSTATUS win32_file_status(DWORD err)
+{
+    switch (err) {
+        case ERROR_FILE_NOT_FOUND:      return STATUS_OBJECT_NAME_NOT_FOUND;
+        case ERROR_PATH_NOT_FOUND:      return STATUS_OBJECT_PATH_NOT_FOUND;
+        case ERROR_ACCESS_DENIED:       return STATUS_ACCESS_DENIED;
+        case ERROR_ALREADY_EXISTS:
+        case ERROR_FILE_EXISTS:         return STATUS_OBJECT_NAME_COLLISION;
+        case ERROR_SHARING_VIOLATION:   return STATUS_SHARING_VIOLATION;
+        case ERROR_INVALID_HANDLE:      return STATUS_INVALID_HANDLE;
+        case ERROR_TOO_MANY_OPEN_FILES: return STATUS_TOO_MANY_OPENED_FILES;
+        case ERROR_DIR_NOT_EMPTY:       return STATUS_DIRECTORY_NOT_EMPTY;
+        case ERROR_HANDLE_EOF:          return STATUS_END_OF_FILE;
+        case ERROR_DISK_FULL:           return STATUS_DISK_FULL;
+        default:                        return STATUS_UNSUCCESSFUL;
+    }
 }
 
 /* FATX overwrite semantics (Win32 side; the POSIX backend below has the
@@ -499,14 +745,18 @@ static BOOL translate_obj_path(PXBOX_OBJECT_ATTRIBUTES ObjectAttributes,
         return FALSE;
     if (ObjectAttributes->RootDirectory && xbox_path[0] != '\\' &&
         !(xbox_path[0] && xbox_path[1] == ':')) {
-        /* XDeleteSaveGame opens each child relative to its save directory. */
+        /* XDeleteSaveGame opens each child relative to its save directory.
+         * A ".." would climb out of it (see xbox_path_has_dot_dot). */
+        if (xbox_path_has_dot_dot(xbox_path))
+            return FALSE;
         DWORD used = GetFinalPathNameByHandleW(ObjectAttributes->RootDirectory,
             win_path, buf_size, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
         if (!used || used >= buf_size || used + 1 >= buf_size) return FALSE;
         if (win_path[used - 1] != L'\\') win_path[used++] = L'\\';
-        int count = MultiByteToWideChar(XBOX_GUEST_CP, 0, xbox_path, -1,
-            win_path + used, (int)(buf_size - used));
-        return count != 0;
+        WCHAR rel[MAX_PATH];
+        int count = MultiByteToWideChar(XBOX_GUEST_CP, 0, xbox_path, -1, rel, MAX_PATH);
+        /* Names Windows cannot hold, escaped as the path layer does. */
+        return count != 0 && xbox_host_path_escape(rel, win_path + used, buf_size - used);
     }
     return xbox_translate_path(xbox_path, win_path, buf_size);
 }
@@ -530,6 +780,7 @@ static NTSTATUS __stdcall xbox_NtCreateFile(
         xbox_log(XBOX_LOG_ERROR, XBOX_LOG_FILE, "NtCreateFile: path translation failed");
         return STATUS_OBJECT_PATH_NOT_FOUND;
     }
+    int media = media_open(ObjectAttributes, get_xbox_path(ObjectAttributes));
 
     /* A partition device opened as a directory.
      *
@@ -562,18 +813,64 @@ static NTSTATUS __stdcall xbox_NtCreateFile(
         }
     }
 
+    /* An existing directory opens with neither FILE_DIRECTORY_FILE nor
+     * FILE_NON_DIRECTORY_FILE too, as on POSIX (open() takes a directory),
+     * but CreateFileW only opens one with backup semantics, so it failed
+     * with ERROR_ACCESS_DENIED (MisterAlex95/Xrecomp f2fa37e2, MIT).
+     * FILE_NON_DIRECTORY_FILE still refuses one. */
+    if (!(CreateOptions & (XBOX_FILE_DIRECTORY_FILE | XBOX_FILE_NON_DIRECTORY_FILE))) {
+        DWORD existing = GetFileAttributesW(win_path);
+        if (existing != INVALID_FILE_ATTRIBUTES && (existing & FILE_ATTRIBUTE_DIRECTORY))
+            CreateOptions |= XBOX_FILE_DIRECTORY_FILE;
+    }
+
+    /* What the open did, for IoStatusBlock.Information: the name as the
+     * title sees it, before a save's shadow stands in for it. */
+    int existed = GetFileAttributesW(win_path) != INVALID_FILE_ATTRIBUTES;
+    if (media) {
+        if (media_open_refused(CreateDisposition, existed)) {
+            g_xbox_last_file_error = 5u;    /* ERROR_ACCESS_DENIED */
+            if (IoStatusBlock) {
+                IoStatusBlock->Status = media_refuse("NtCreateFile", get_xbox_path(ObjectAttributes));
+                IoStatusBlock->Information = 0;
+            }
+            return STATUS_ACCESS_DENIED;
+        }
+        DesiredAccess = media_read_access(DesiredAccess);
+        CreateDisposition = XBOX_FILE_OPEN;     /* it exists, or was refused */
+    }
+
     /* A save file opened for writing is a new file beside it (kernel_saveguard.h). */
     guard = xbox_saveguard_open(win_path, MAX_PATH, guard_mode(DesiredAccess, CreateDisposition),
                                 (CreateOptions & XBOX_FILE_DIRECTORY_FILE) != 0);
+    /* The guard reads that new file by name at a flush, with the title's
+     * handle open: a title that shares nothing would refuse it. */
+    if (guard && guard_mode(DesiredAccess, CreateDisposition) == XBOX_SAVE_OPEN_WRITE)
+        ShareAccess |= 0x01;            /* FILE_SHARE_READ */
 
     if (CreateOptions & XBOX_FILE_DIRECTORY_FILE) {
-        if (CreateDisposition == XBOX_FILE_CREATE || CreateDisposition == XBOX_FILE_OPEN_IF)
-            CreateDirectoryW(win_path, NULL);
+        if (CreateDisposition == XBOX_FILE_CREATE || CreateDisposition == XBOX_FILE_OPEN_IF) {
+            if (CreateDirectoryW(win_path, NULL))
+                existed = 0;
+            else if (GetLastError() == ERROR_ALREADY_EXISTS) {
+                existed = 1;
+                /* FILE_CREATE of a directory that is there collides, as
+                 * for a file: XAPI's CreateDirectory reports
+                 * ERROR_ALREADY_EXISTS from it. */
+                if (CreateDisposition == XBOX_FILE_CREATE) {
+                    xbox_saveguard_opened(guard, NULL, 0);
+                    g_xbox_last_file_error = ERROR_ALREADY_EXISTS;
+                    if (IoStatusBlock) {
+                        IoStatusBlock->Status = STATUS_OBJECT_NAME_COLLISION;
+                        IoStatusBlock->Information = 0;
+                    }
+                    return STATUS_OBJECT_NAME_COLLISION;
+                }
+            }
+        }
         h = CreateFileW(win_path, xbox_access_to_win32(DesiredAccess),
             xbox_share_to_win32(ShareAccess), NULL, OPEN_EXISTING,
             FILE_FLAG_BACKUP_SEMANTICS, NULL);
-        if (cache_volume && h != INVALID_HANDLE_VALUE)
-            cache_vol_mark(h);
     } else {
         /* FILE_NO_INTERMEDIATE_BUFFERING is not passed on as
          * FILE_FLAG_NO_BUFFERING. The title sizes unbuffered reads for the
@@ -601,10 +898,13 @@ static NTSTATUS __stdcall xbox_NtCreateFile(
             else if (h != INVALID_HANDLE_VALUE)
                 XBOX_TRACE(XBOX_LOG_FILE, "NtCreateFile: overwrite of %S deferred", win_path);
         }
-        if (h == INVALID_HANDLE_VALUE)      /* not deferred, or it vanished */
+        if (h == INVALID_HANDLE_VALUE) {    /* not deferred, or it vanished */
             h = CreateFileW(win_path, access,
                 xbox_share_to_win32(ShareAccess), NULL,
                 xbox_disposition_to_win32(CreateDisposition), flags_and_attrs, NULL);
+            if (h != INVALID_HANDLE_VALUE && CreateDisposition == XBOX_FILE_OVERWRITE)
+                truncate_to_zero(h);        /* OPEN_EXISTING above */
+        }
     }
 
     if (h == INVALID_HANDLE_VALUE) {
@@ -621,15 +921,7 @@ static NTSTATUS __stdcall xbox_NtCreateFile(
          * build that decision was invisible. */
         xbox_log(XBOX_LOG_WARN, XBOX_LOG_FILE,
                  "NtCreateFile FAILED: %S (err=%u)", win_path, err);
-        NTSTATUS st;
-        switch (err) {
-            case ERROR_FILE_NOT_FOUND: st = STATUS_OBJECT_NAME_NOT_FOUND; break;
-            case ERROR_PATH_NOT_FOUND: st = STATUS_OBJECT_PATH_NOT_FOUND; break;
-            case ERROR_ACCESS_DENIED:  st = STATUS_ACCESS_DENIED; break;
-            case ERROR_ALREADY_EXISTS: st = STATUS_OBJECT_NAME_COLLISION; break;
-            case ERROR_TOO_MANY_OPEN_FILES: st = STATUS_TOO_MANY_OPENED_FILES; break;
-            default:                   st = STATUS_UNSUCCESSFUL; break;
-        }
+        NTSTATUS st = win32_file_status(err);
         if (IoStatusBlock) {
             IoStatusBlock->Status = st;
             IoStatusBlock->Information = 0;
@@ -639,11 +931,15 @@ static NTSTATUS __stdcall xbox_NtCreateFile(
 
     *FileHandle = h;
     xbox_saveguard_opened(guard, h, 1);
+    if (media)
+        media_mark(h);
+    cache_vol_mark(h, cache_volume ? cache_volume
+                                   : cache_vol_open(ObjectAttributes, get_xbox_path(ObjectAttributes)));
     if (!(CreateOptions & XBOX_FILE_DIRECTORY_FILE))
         part_handle_add(h, xbox_partition_image_bytes(xbox_partition_image_number(win_path)));
     if (IoStatusBlock) {
         IoStatusBlock->Status = STATUS_SUCCESS;
-        IoStatusBlock->Information = (CreateDisposition == XBOX_FILE_CREATE) ? 2 : 1;
+        IoStatusBlock->Information = create_information(CreateDisposition, existed);
     }
     XBOX_TRACE(XBOX_LOG_FILE, "NtCreateFile: %S -> handle=%p", win_path, h);
     return STATUS_SUCCESS;
@@ -713,11 +1009,15 @@ static NTSTATUS __stdcall xbox_NtReadFile(
         return STATUS_SUCCESS;
     }
 
-    XBOX_TRACE(XBOX_LOG_FILE, "NtReadFile(handle=%p, len=%u) failed err=%u",
-               FileHandle, Length, GetLastError());
-    IoStatusBlock->Status = STATUS_UNSUCCESSFUL;
-    IoStatusBlock->Information = 0;
-    return STATUS_UNSUCCESSFUL;
+    {
+        DWORD err = GetLastError();
+        NTSTATUS st = win32_file_status(err);
+        XBOX_TRACE(XBOX_LOG_FILE, "NtReadFile(handle=%p, len=%u) failed err=%u",
+                   FileHandle, Length, err);
+        IoStatusBlock->Status = st;
+        IoStatusBlock->Information = 0;
+        return st;
+    }
 }
 
 static NTSTATUS __stdcall xbox_NtWriteFile(
@@ -748,18 +1048,25 @@ static NTSTATUS __stdcall xbox_NtWriteFile(
     }
 
     if (result) {
-        xbox_saveguard_wrote(FileHandle, bytes_written);
+        xbox_saveguard_wrote(FileHandle, bytes_written, ByteOffset && ByteOffset->QuadPart >= 0
+                                                        ? (long long)ByteOffset->QuadPart : -1);
         IoStatusBlock->Status = STATUS_SUCCESS;
         IoStatusBlock->Information = bytes_written;
         if (Event) SetEvent(Event);
         return STATUS_SUCCESS;
     }
 
-    XBOX_TRACE(XBOX_LOG_FILE, "NtWriteFile(handle=%p, len=%u) failed err=%u",
-               FileHandle, Length, GetLastError());
-    IoStatusBlock->Status = STATUS_UNSUCCESSFUL;
-    IoStatusBlock->Information = 0;
-    return STATUS_UNSUCCESSFUL;
+    {
+        DWORD err = GetLastError();
+        NTSTATUS st = win32_file_status(err);
+        XBOX_TRACE(XBOX_LOG_FILE, "NtWriteFile(handle=%p, len=%u) failed err=%u",
+                   FileHandle, Length, err);
+        xbox_saveguard_failed(FileHandle, ByteOffset && ByteOffset->QuadPart >= 0
+                                          ? (long long)ByteOffset->QuadPart : -1, Length, err, 0);
+        IoStatusBlock->Status = st;
+        IoStatusBlock->Information = 0;
+        return st;
+    }
 }
 
 static void dir_context_release(HANDLE FileHandle);
@@ -773,6 +1080,7 @@ static NTSTATUS __stdcall xbox_NtClose(HANDLE Handle)
         xbox_saveguard_close(Handle);
         cache_vol_take(Handle, 1);
         part_handle_drop(Handle);
+        media_drop(Handle);
         CloseHandle(Handle);
         return STATUS_SUCCESS;
     }
@@ -782,13 +1090,27 @@ static NTSTATUS __stdcall xbox_NtClose(HANDLE Handle)
 NTSTATUS __stdcall xbox_NtDeleteFile(PXBOX_OBJECT_ATTRIBUTES ObjectAttributes)
 {
     WCHAR win_path[MAX_PATH];
+    if (media_open(ObjectAttributes, get_xbox_path(ObjectAttributes)))
+        return media_refuse("NtDeleteFile", get_xbox_path(ObjectAttributes));
     if (!translate_obj_path(ObjectAttributes, win_path, MAX_PATH))
         return STATUS_OBJECT_PATH_NOT_FOUND;
     XBOX_TRACE(XBOX_LOG_FILE, "NtDeleteFile: %S", win_path);
-    xbox_saveguard_settle(win_path);
-    if (DeleteFileW(win_path))    return STATUS_SUCCESS;
+    xbox_saveguard_deleting(win_path);
+    if (DeleteFileW(win_path)) {
+        xbox_saveguard_name_deleted(win_path);
+        return STATUS_SUCCESS;
+    }
+    if (GetLastError() == ERROR_FILE_NOT_FOUND && xbox_saveguard_name_deleted(win_path))
+        return STATUS_SUCCESS;
     if (RemoveDirectoryW(win_path)) return STATUS_SUCCESS;
-    return STATUS_OBJECT_NAME_NOT_FOUND;
+    /* Why it failed, not "no such name" for everything: a directory with
+     * something in it says so (MisterAlex95/Xrecomp f6775f90, MIT). */
+    switch (GetLastError()) {
+        case ERROR_DIR_NOT_EMPTY:  return STATUS_DIRECTORY_NOT_EMPTY;
+        case ERROR_ACCESS_DENIED:  return STATUS_ACCESS_DENIED;
+        case ERROR_PATH_NOT_FOUND: return STATUS_OBJECT_PATH_NOT_FOUND;
+        default:                   return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
 }
 
 static NTSTATUS __stdcall xbox_NtQueryInformationFile(
@@ -937,12 +1259,16 @@ static NTSTATUS __stdcall xbox_NtSetInformationFile(
                     (long long)info->EndOfFile.QuadPart, err,
                     (unsigned)handle_granted_access(FileHandle), p);
                 SetFilePointerEx(FileHandle, cur, NULL, FILE_BEGIN);
+                if (GetFileSizeEx(FileHandle, &cur))
+                    xbox_saveguard_failed(FileHandle, cur.QuadPart,
+                                          info->EndOfFile.QuadPart - cur.QuadPart, err, 1);
                 return err == ERROR_ACCESS_DENIED ? STATUS_ACCESS_DENIED
+                     : err == ERROR_DISK_FULL     ? STATUS_DISK_FULL
                                                   : STATUS_UNSUCCESSFUL;
             }
             if (cur.QuadPart <= info->EndOfFile.QuadPart)
                 SetFilePointerEx(FileHandle, cur, NULL, FILE_BEGIN);
-            xbox_saveguard_wrote(FileHandle, 0);
+            xbox_saveguard_resized(FileHandle, info->EndOfFile.QuadPart);
             IoStatusBlock->Status = STATUS_SUCCESS;
             return STATUS_SUCCESS;
         }
@@ -959,11 +1285,14 @@ static NTSTATUS __stdcall xbox_NtSetInformationFile(
             PXBOX_FILE_END_OF_FILE_INFORMATION info =
                 (PXBOX_FILE_END_OF_FILE_INFORMATION)FileInformation;
             FILE_ALLOCATION_INFO fai;
+            LARGE_INTEGER before;
             if (!handle_may_write(FileHandle)) {
                 IoStatusBlock->Status = STATUS_ACCESS_DENIED;
                 return STATUS_ACCESS_DENIED;
             }
             overwrite_settle(FileHandle);
+            before.QuadPart = 0;
+            GetFileSizeEx(FileHandle, &before);
             fai.AllocationSize = info->EndOfFile;
             if (!SetFileInformationByHandle(FileHandle, FileAllocationInfo,
                                             &fai, sizeof(fai))) {
@@ -973,20 +1302,39 @@ static NTSTATUS __stdcall xbox_NtSetInformationFile(
                 SetEndOfFile(FileHandle);
                 SetFilePointerEx(FileHandle, cur, NULL, FILE_BEGIN);
             }
+            {
+                LARGE_INTEGER now;      /* below the end it cuts the file */
+                if (GetFileSizeEx(FileHandle, &now) && now.QuadPart != before.QuadPart)
+                    xbox_saveguard_resized(FileHandle, now.QuadPart);
+            }
             IoStatusBlock->Status = STATUS_SUCCESS;
             return STATUS_SUCCESS;
         }
         case XboxFileDispositionInformation: {
             PXBOX_FILE_DISPOSITION_INFORMATION info = (PXBOX_FILE_DISPOSITION_INFORMATION)FileInformation;
+            if (info->DeleteFile && media_handle(FileHandle)) {
+                IoStatusBlock->Status = media_refuse("delete mark", NULL);
+                return STATUS_ACCESS_DENIED;
+            }
             FILE_DISPOSITION_INFO fdi;
             fdi.DeleteFile = info->DeleteFile;
             if (!info->DeleteFile)
                 xbox_saveguard_undeleted(FileHandle);
             if (info->DeleteFile)
                 xbox_saveguard_deleted(FileHandle);
-            if (!SetFileInformationByHandle(FileHandle, FileDispositionInfo, &fdi, sizeof(fdi)))
+            if (!SetFileInformationByHandle(FileHandle, FileDispositionInfo, &fdi, sizeof(fdi))) {
+                DWORD err = GetLastError();
                 xbox_log(XBOX_LOG_WARN, XBOX_LOG_FILE,
-                         "SetFileDispositionInfo failed: err=%u", GetLastError());
+                         "SetFileDispositionInfo failed: err=%u", err);
+                /* A directory with something in it refuses the mark, as
+                 * the FAT/FATX file systems do (fastfat FatSetDispositionInfo):
+                 * the caller learns it now, not from a directory that stays. */
+                if (err == ERROR_DIR_NOT_EMPTY && info->DeleteFile) {
+                    xbox_saveguard_undeleted(FileHandle);
+                    IoStatusBlock->Status = STATUS_DIRECTORY_NOT_EMPTY;
+                    return STATUS_DIRECTORY_NOT_EMPTY;
+                }
+            }
             IoStatusBlock->Status = STATUS_SUCCESS;
             return STATUS_SUCCESS;
         }
@@ -1014,6 +1362,28 @@ static NTSTATUS __stdcall xbox_NtSetInformationFile(
             fflush(stderr);
             return STATUS_NOT_IMPLEMENTED;
     }
+}
+
+/* The folder to ask for the free space of the volume h is on: its own, or
+ * the one its file is in; for a handle without a path the save folder. The
+ * current directory's volume, asked before, is where the game was started,
+ * and the saves can be on another drive (kernel_fs_size test). */
+BOOL xbox_volume_query_dir(HANDLE h, WCHAR *dir, DWORD n)
+{
+    BY_HANDLE_FILE_INFORMATION fi;
+    char save[MAX_PATH * 3];
+    DWORD used = GetFinalPathNameByHandleW(h, dir, n, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (used && used + 1 < n && GetFileInformationByHandle(h, &fi)) {
+        if (!(fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+            while (used && dir[used - 1] != L'\\')
+                used--;
+        else if (dir[used - 1] != L'\\')
+            dir[used++] = L'\\';      /* a share's root needs it */
+        dir[used] = 0;
+        return used > 0;
+    }
+    return xbox_path_save_dir(save, sizeof save)
+        && MultiByteToWideChar(CP_UTF8, 0, save, -1, dir, (int)n) > 0;
 }
 
 NTSTATUS __stdcall xbox_NtQueryVolumeInformationFile(
@@ -1048,9 +1418,15 @@ NTSTATUS __stdcall xbox_NtQueryVolumeInformationFile(
         case XboxFileFsSizeInformation: {
             PXBOX_FILE_FS_SIZE_INFORMATION info = (PXBOX_FILE_FS_SIZE_INFORMATION)FsInformation;
             ULARGE_INTEGER free_bytes, total_bytes, total_free;
-            ULONG spc = cache_vol_take(FileHandle, 0)
-                      ? xbox_utility_sectors_per_cluster() : XBOX_SECTORS_PER_CLUSTER;
-            BOOL ok = GetDiskFreeSpaceExW(NULL, &free_bytes, &total_bytes, &total_free);
+            if (Length < sizeof(XBOX_FILE_FS_SIZE_INFORMATION)) {
+                IoStatusBlock->Status = STATUS_INFO_LENGTH_MISMATCH;
+                IoStatusBlock->Information = 0;
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            ULONG spc = cache_vol_sectors(cache_vol_take(FileHandle, 0));
+            WCHAR dir[1024];
+            BOOL ok = GetDiskFreeSpaceExW(xbox_volume_query_dir(FileHandle, dir, 1024) ? dir : NULL,
+                                          &free_bytes, &total_bytes, &total_free);
             info->BytesPerSector = XBOX_BYTES_PER_SECTOR;
             info->SectorsPerAllocationUnit = spc;
             xbox_fs_size_fill(info, (ULONGLONG)XBOX_BYTES_PER_SECTOR * spc, ok != 0,
@@ -1059,6 +1435,8 @@ NTSTATUS __stdcall xbox_NtQueryVolumeInformationFile(
             IoStatusBlock->Information = sizeof(XBOX_FILE_FS_SIZE_INFORMATION);
             return STATUS_SUCCESS;
         }
+        case XboxFileFsAttributeInformation:
+            return fs_attribute_info(FileHandle, FsInformation, Length, IoStatusBlock);
         default:
             xbox_log(XBOX_LOG_WARN, XBOX_LOG_FILE,
                 "NtQueryVolumeInformationFile: unhandled class %d", FsInformationClass);
@@ -1068,7 +1446,14 @@ NTSTATUS __stdcall xbox_NtQueryVolumeInformationFile(
 
 NTSTATUS __stdcall xbox_NtFlushBuffersFile(HANDLE FileHandle, PXBOX_IO_STATUS_BLOCK IoStatusBlock)
 {
-    FlushFileBuffers(FileHandle);
+    if (!FlushFileBuffers(FileHandle)) {
+        /* Said once: the guard's own flush at the close would not hear it. */
+        DWORD err = GetLastError();
+        LARGE_INTEGER size;
+        if (GetFileSizeEx(FileHandle, &size))
+            xbox_saveguard_failed(FileHandle, 0, size.QuadPart, err, 0);
+    }
+    xbox_saveguard_flushed(FileHandle);
     if (IoStatusBlock) {
         IoStatusBlock->Status = STATUS_SUCCESS;
         IoStatusBlock->Information = 0;
@@ -1089,9 +1474,16 @@ NTSTATUS __stdcall xbox_NtQueryFullAttributesFile(
         return STATUS_OBJECT_PATH_NOT_FOUND;
     xbox_saveguard_settle(win_path);
 
+    /* A missing name in a folder that is there is NAME_NOT_FOUND, a missing
+     * folder on the way PATH_NOT_FOUND, as NtCreateFile answers: Conker:
+     * Live and Reloaded makes a Z: folder's parents only when told the path
+     * is missing (Xermu a68158f7, GPL, idea only). Both were NAME_NOT_FOUND. */
     if (!GetFileAttributesExW(win_path, GetFileExInfoStandard, &fad)) {
         DWORD err = GetLastError();
-        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)
+        if (err == ERROR_PATH_NOT_FOUND
+                || (err == ERROR_FILE_NOT_FOUND && !xbox_host_parent_exists(win_path)))
+            return STATUS_OBJECT_PATH_NOT_FOUND;
+        if (err == ERROR_FILE_NOT_FOUND)
             return STATUS_OBJECT_NAME_NOT_FOUND;
         return STATUS_UNSUCCESSFUL;
     }
@@ -1109,17 +1501,35 @@ NTSTATUS __stdcall xbox_NtQueryFullAttributesFile(
     return STATUS_SUCCESS;
 }
 
+/* Directory scans: see the POSIX version for the rules (a scan stays with
+ * its handle past its end, the first call's mask is kept, a first call that
+ * matches nothing is NO_SUCH_FILE, a file handle is refused). Ported from
+ * rtaranu/xboxrecomp 0c391fea (MIT), with this file's saveguard names and
+ * "*.*" reading kept. */
 #define MAX_DIR_CONTEXTS 64
 typedef struct {
-    HANDLE file_handle;
-    HANDLE find_handle;
+    HANDLE file_handle;             /* the slot's owner; NULL when free */
+    HANDLE find_handle;             /* NULL before the first call and after the end */
     BOOL   first_done;
+    BOOL   ended;                   /* past the end: NO_MORE_FILES until a restart */
+    WCHAR  mask[MAX_PATH];          /* the scan's mask, kept for later calls */
     WIN32_FIND_DATAW find_data;
 } DIR_CONTEXT;
 
 static DIR_CONTEXT s_dir_contexts[MAX_DIR_CONTEXTS];
 static CRITICAL_SECTION s_dir_cs;
 static BOOL s_dir_cs_init = FALSE;
+
+static void dir_context_reset(DIR_CONTEXT *c, HANDLE owner)
+{
+    if (c->find_handle && c->find_handle != INVALID_HANDLE_VALUE)
+        FindClose(c->find_handle);
+    c->file_handle = owner;
+    c->find_handle = NULL;
+    c->first_done = FALSE;
+    c->ended = FALSE;
+    c->mask[0] = 0;
+}
 
 /* The handle is being closed: its enumeration ends with it. An enumeration
  * the title stopped before STATUS_NO_MORE_FILES used to stay in the table,
@@ -1131,39 +1541,56 @@ static void dir_context_release(HANDLE FileHandle)
     if (!s_dir_cs_init)
         return;
     EnterCriticalSection(&s_dir_cs);
-    for (int i = 0; i < MAX_DIR_CONTEXTS; i++) {
-        if (s_dir_contexts[i].file_handle == FileHandle && s_dir_contexts[i].find_handle) {
-            if (s_dir_contexts[i].find_handle != INVALID_HANDLE_VALUE)
-                FindClose(s_dir_contexts[i].find_handle);
-            s_dir_contexts[i].find_handle = NULL;
-            s_dir_contexts[i].file_handle = NULL;
-            s_dir_contexts[i].first_done = FALSE;
-        }
-    }
+    for (int i = 0; i < MAX_DIR_CONTEXTS; i++)
+        if (s_dir_contexts[i].file_handle == FileHandle)
+            dir_context_reset(&s_dir_contexts[i], NULL);
     LeaveCriticalSection(&s_dir_cs);
 }
 
+/* The handle's scan, or a new one: a free slot, else one whose scan ended
+ * (that handle then starts afresh, all a full table can offer). */
 static DIR_CONTEXT* find_or_create_dir_context(HANDLE FileHandle, BOOL create)
 {
     if (!s_dir_cs_init) { InitializeCriticalSection(&s_dir_cs); s_dir_cs_init = TRUE; }
     EnterCriticalSection(&s_dir_cs);
     for (int i = 0; i < MAX_DIR_CONTEXTS; i++) {
-        if (s_dir_contexts[i].file_handle == FileHandle && s_dir_contexts[i].find_handle != NULL) {
+        if (s_dir_contexts[i].file_handle == FileHandle) {
             LeaveCriticalSection(&s_dir_cs);
             return &s_dir_contexts[i];
         }
     }
     if (!create) { LeaveCriticalSection(&s_dir_cs); return NULL; }
-    for (int i = 0; i < MAX_DIR_CONTEXTS; i++) {
-        if (s_dir_contexts[i].find_handle == NULL) {
-            s_dir_contexts[i].file_handle = FileHandle;
-            s_dir_contexts[i].first_done = FALSE;
-            LeaveCriticalSection(&s_dir_cs);
-            return &s_dir_contexts[i];
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < MAX_DIR_CONTEXTS; i++) {
+            DIR_CONTEXT *c = &s_dir_contexts[i];
+            if (pass == 0 ? c->file_handle == NULL : c->find_handle == NULL) {
+                dir_context_reset(c, FileHandle);
+                LeaveCriticalSection(&s_dir_cs);
+                return c;
+            }
         }
     }
     LeaveCriticalSection(&s_dir_cs);
     return NULL;
+}
+
+/* Step to the next entry that is neither a host dot directory (FATX has
+ * none) nor a saveguard file. FALSE at the end, with the search closed. */
+static BOOL dir_next_entry(DIR_CONTEXT *ctx, BOOL have_one)
+{
+    for (;;) {
+        if (!have_one && !FindNextFileW(ctx->find_handle, &ctx->find_data))
+            break;
+        have_one = FALSE;
+        if (wcscmp(ctx->find_data.cFileName, L".") &&
+            wcscmp(ctx->find_data.cFileName, L"..") &&
+            !xbox_saveguard_hidden_name(ctx->find_data.cFileName))
+            return TRUE;
+    }
+    FindClose(ctx->find_handle);
+    ctx->find_handle = NULL;
+    ctx->ended = TRUE;
+    return FALSE;
 }
 
 NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
@@ -1174,6 +1601,8 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
 {
     DIR_CONTEXT* ctx;
     PXBOX_FILE_DIRECTORY_INFORMATION entry;
+    NTSTATUS st;
+    BOOL first;
     (void)Event; (void)ApcRoutine; (void)ApcContext;
 
     if (!IoStatusBlock || !FileInformation)
@@ -1188,20 +1617,55 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
         IoStatusBlock->Status = STATUS_INFO_LENGTH_MISMATCH;
         return STATUS_INFO_LENGTH_MISMATCH;
     }
+    if (!FileHandle || FileHandle == INVALID_HANDLE_VALUE) {
+        IoStatusBlock->Status = STATUS_INVALID_HANDLE;
+        return STATUS_INVALID_HANDLE;    /* a NULL owner marks a free slot */
+    }
 
-    ctx = find_or_create_dir_context(FileHandle, TRUE);
-    if (!ctx)
-        return STATUS_INSUFFICIENT_RESOURCES;
+    ctx = find_or_create_dir_context(FileHandle, FALSE);
+    if (!ctx) {
+        BY_HANDLE_FILE_INFORMATION fi;
+        if (GetFileInformationByHandle(FileHandle, &fi)
+                && !(fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            IoStatusBlock->Status = STATUS_INVALID_PARAMETER;
+            return STATUS_INVALID_PARAMETER;
+        }
+        ctx = find_or_create_dir_context(FileHandle, TRUE);
+        if (!ctx)
+            return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    first = !ctx->first_done;
 
-    if (RestartScan || !ctx->first_done) {
-        if (ctx->find_handle && ctx->find_handle != INVALID_HANDLE_VALUE) {
+    if (first || RestartScan) {
+        WCHAR search_path[MAX_PATH];
+        WCHAR dir_path[MAX_PATH];
+        DWORD path_len;
+        if (ctx->find_handle) {
             FindClose(ctx->find_handle);
             ctx->find_handle = NULL;
         }
-        WCHAR search_path[MAX_PATH];
-        WCHAR dir_path[MAX_PATH];
-        DWORD path_len = GetFinalPathNameByHandleW(FileHandle, dir_path, MAX_PATH,
-                                                   FILE_NAME_NORMALIZED);
+        /* A restart may name a new mask; without one it keeps the old. A
+         * zero-length mask is no mask, even with a buffer: it built "dir\"
+         * here, which matches nothing (Crimson Skies indexes the disc root
+         * with one and called it a dirty disc; nacholuver1 021fb1b1, MIT). */
+        if (FileName && FileName->Buffer && FileName->Length > 0
+                && FileName->Length < MAX_PATH) {
+            if (dirinfo_mask_is_all(FileName)) {
+                wcscpy_s(ctx->mask, MAX_PATH, L"*");
+            } else {
+                WCHAR raw[MAX_PATH];
+                int n = MultiByteToWideChar(XBOX_GUEST_CP, 0, FileName->Buffer,
+                                            FileName->Length, raw, MAX_PATH - 1);
+                raw[n > 0 ? n : 0] = L'\0';
+                /* An exact name (no wildcard) is looked for as it is kept. */
+                if (wcspbrk(raw, L"*?<>\"") || !xbox_host_path_escape(raw, ctx->mask, MAX_PATH))
+                    wcscpy_s(ctx->mask, MAX_PATH, raw);
+            }
+        }
+        if (!ctx->mask[0])
+            wcscpy_s(ctx->mask, MAX_PATH, L"*");
+        path_len = GetFinalPathNameByHandleW(FileHandle, dir_path, MAX_PATH,
+                                             FILE_NAME_NORMALIZED);
         if (path_len == 0 || path_len >= MAX_PATH) {
             IoStatusBlock->Status = STATUS_UNSUCCESSFUL;
             return STATUS_UNSUCCESSFUL;
@@ -1209,50 +1673,31 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
         WCHAR* clean_path = dir_path;
         if (wcsncmp(clean_path, L"\\\\?\\", 4) == 0)
             clean_path += 4;
-        if (FileName && FileName->Buffer && !dirinfo_mask_is_all(FileName)) {
-            WCHAR pattern_wide[MAX_PATH];
-            MultiByteToWideChar(XBOX_GUEST_CP, 0, FileName->Buffer, FileName->Length,
-                                pattern_wide, MAX_PATH);
-            pattern_wide[FileName->Length] = L'\0';
-            swprintf_s(search_path, MAX_PATH, L"%s\\%s", clean_path, pattern_wide);
-        } else {
-            swprintf_s(search_path, MAX_PATH, L"%s\\*", clean_path);
-        }
+        swprintf_s(search_path, MAX_PATH, L"%s\\%s", clean_path, ctx->mask);
         xbox_saveguard_settle(search_path);
+        ctx->first_done = TRUE;
+        ctx->ended = FALSE;
         ctx->find_handle = FindFirstFileW(search_path, &ctx->find_data);
         if (ctx->find_handle == INVALID_HANDLE_VALUE) {
             ctx->find_handle = NULL;
-            IoStatusBlock->Status = STATUS_NO_MORE_FILES;
-            return STATUS_NO_MORE_FILES;
+            ctx->ended = TRUE;
         }
-        ctx->first_done = TRUE;
-    } else {
-        if (!FindNextFileW(ctx->find_handle, &ctx->find_data)) {
-            FindClose(ctx->find_handle);
-            ctx->find_handle = NULL;
-            ctx->file_handle = NULL;
-            IoStatusBlock->Status = STATUS_NO_MORE_FILES;
-            return STATUS_NO_MORE_FILES;
+        if (!ctx->find_handle || !dir_next_entry(ctx, TRUE)) {
+            st = first ? STATUS_NO_SUCH_FILE : STATUS_NO_MORE_FILES;
+            IoStatusBlock->Status = st;
+            return st;
         }
-    }
-
-    /* FATX enumeration never exposes the host's dot directories. */
-    while (!wcscmp(ctx->find_data.cFileName, L".") ||
-           !wcscmp(ctx->find_data.cFileName, L"..") ||
-           xbox_saveguard_hidden_name(ctx->find_data.cFileName)) {
-        if (!FindNextFileW(ctx->find_handle, &ctx->find_data)) {
-            FindClose(ctx->find_handle);
-            ctx->find_handle = NULL;
-            ctx->file_handle = NULL;
-            IoStatusBlock->Status = STATUS_NO_MORE_FILES;
-            return STATUS_NO_MORE_FILES;
-        }
+    } else if (ctx->ended || !ctx->find_handle || !dir_next_entry(ctx, FALSE)) {
+        IoStatusBlock->Status = STATUS_NO_MORE_FILES;
+        return STATUS_NO_MORE_FILES;
     }
 
     entry = (PXBOX_FILE_DIRECTORY_INFORMATION)FileInformation;
     memset(entry, 0, Length);
     char filename_ansi[MAX_PATH];
-    int name_len = WideCharToMultiByte(XBOX_GUEST_CP, 0, ctx->find_data.cFileName, -1,
+    WCHAR title_name[MAX_PATH];
+    xbox_host_name_unescape(ctx->find_data.cFileName, title_name, MAX_PATH);
+    int name_len = WideCharToMultiByte(XBOX_GUEST_CP, 0, title_name, -1,
                                        filename_ansi, MAX_PATH, NULL, NULL);
     if (name_len > 0) name_len--;
 
@@ -1272,7 +1717,6 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
                           IoStatusBlock);
 }
 
-
 /* Rename an open file. See the POSIX version for the cases; this one asks
  * the handle to do it (FileRenameInfo), which needs DELETE access, and falls
  * back to MoveFileExW on the path the handle names.
@@ -1286,6 +1730,10 @@ NTSTATUS __stdcall xbox_RenameFileByHandle(
 
     if (!name || !*name)
         return STATUS_INVALID_PARAMETER;
+    if (xbox_path_has_dot_dot(name))
+        return STATUS_OBJECT_NAME_INVALID;
+    if (media_rename_target(FileHandle, NewName))
+        return media_refuse("rename", name);
     n = GetFinalPathNameByHandleW(FileHandle, src, MAX_PATH,
                                   FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
     if (!n || n >= MAX_PATH)
@@ -1295,12 +1743,14 @@ NTSTATUS __stdcall xbox_RenameFileByHandle(
         WCHAR *slash = wcsrchr(src, L'\\');
         size_t dir = slash ? (size_t)(slash - src) + 1 : 0;
         memcpy(dst, src, dir * sizeof(WCHAR));
-        if (!MultiByteToWideChar(XBOX_GUEST_CP, 0, name, -1, dst + dir,
-                                 (int)(MAX_PATH - dir)))
+        WCHAR raw[MAX_PATH];
+        if (!MultiByteToWideChar(XBOX_GUEST_CP, 0, name, -1, raw, MAX_PATH)
+                || !xbox_host_path_escape(raw, dst + dir, MAX_PATH - dir))
             return STATUS_OBJECT_NAME_INVALID;
     } else if (!translate_obj_path(NewName, dst, MAX_PATH)) {
         return STATUS_OBJECT_PATH_NOT_FOUND;
     }
+    xbox_saveguard_renaming(dst);
 
     {
         size_t len = wcslen(dst);
@@ -1319,14 +1769,10 @@ NTSTATUS __stdcall xbox_RenameFileByHandle(
         if (!ok)
             ok = MoveFileExW(src, dst,
                              ReplaceIfExists ? MOVEFILE_REPLACE_EXISTING : 0);
-        if (!ok) {
-            DWORD e = GetLastError();
-            return e == ERROR_ALREADY_EXISTS || e == ERROR_FILE_EXISTS
-                 ? STATUS_OBJECT_NAME_COLLISION
-                 : e == ERROR_ACCESS_DENIED ? STATUS_ACCESS_DENIED
-                 : STATUS_UNSUCCESSFUL;
-        }
+        if (!ok)
+            return win32_file_status(GetLastError());
     }
+    xbox_saveguard_renamed(FileHandle, dst);
     fprintf(stderr, "  [FILE] rename %S -> %S\n", src, dst);
     fflush(stderr);
     return STATUS_SUCCESS;
@@ -1357,7 +1803,11 @@ static int posix_open_flags(ACCESS_MASK access, ULONG disposition)
     /* O_TRUNC / O_CREAT imply write intent */
     if ((extra & (O_TRUNC | O_CREAT)) && rw == O_RDONLY)
         rw = O_RDWR;
-    if (access & XBOX_FILE_APPEND_DATA)
+    /* Append access alone writes at the end whatever the offset (NT); with
+     * write access too (FILE_ALL_ACCESS) the offset counts, and Linux's
+     * pwrite ignores it on an O_APPEND descriptor. */
+    if ((access & XBOX_FILE_APPEND_DATA)
+            && !(access & (XBOX_FILE_WRITE_DATA | XBOX_GENERIC_WRITE | XBOX_GENERIC_ALL)))
         extra |= O_APPEND;
     return rw | extra;
 }
@@ -1451,6 +1901,31 @@ int xbox_host_parent_exists(const xbox_host_char *host_path)
     return stat(dir, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
+/* 0 for a handle on a directory that has entries; 1 for an empty one and
+ * for anything that is not a directory. */
+static int posix_dir_empty(HANDLE h)
+{
+    int fd = w32_handle_fd(h), dfd, empty = 1;
+    struct stat st;
+    DIR *d;
+    struct dirent *e;
+
+    if (fd < 0 || fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode))
+        return 1;
+    dfd = openat(fd, ".", O_RDONLY | O_DIRECTORY);
+    if (dfd < 0 || !(d = fdopendir(dfd))) {
+        if (dfd >= 0) close(dfd);
+        return 1;
+    }
+    while ((e = readdir(d)) != NULL)
+        if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) {
+            empty = 0;
+            break;
+        }
+    closedir(d);
+    return empty;
+}
+
 static NTSTATUS errno_to_status(int e)
 {
     switch (e) {
@@ -1466,6 +1941,22 @@ static NTSTATUS errno_to_status(int e)
     }
 }
 
+/* A failed read or write on a handle that is open: EBADF there is a read
+ * through a write-only handle or the reverse, which the console and the
+ * Win32 backend answer ACCESS_DENIED; a full disk is DISK_FULL. It was
+ * STATUS_UNSUCCESSFUL for everything (rtaranu/xboxrecomp bd95c2b1, MIT, for
+ * the Win32 side). */
+static NTSTATUS io_errno_status(int e)
+{
+    switch (e) {
+        case EBADF:  return STATUS_ACCESS_DENIED;
+        case ENOSPC:
+        case EDQUOT:                    /* the player's quota is the disk */
+        case EFBIG:  return STATUS_DISK_FULL;
+        default:     return errno_to_status(e);
+    }
+}
+
 /* An Xbox OBJECT_ATTRIBUTES path to a host path, relative to its
  * RootDirectory handle when it has one and the name is not absolute, as the
  * Win32 backend's translate_obj_path does. XAPI opens a save's files that
@@ -1478,17 +1969,20 @@ static BOOL posix_obj_path(PXBOX_OBJECT_ATTRIBUTES ObjectAttributes,
 {
     const char *xbox_path = get_xbox_path(ObjectAttributes);
     const char *base;
-    size_t n, i;
+    size_t n, keep, i;
 
     if (!xbox_path)
         return FALSE;
     if (!ObjectAttributes->RootDirectory || xbox_path[0] == '\\'
             || (xbox_path[0] && xbox_path[1] == ':'))
         return xbox_translate_path(xbox_path, host_path, (DWORD)size);
+    /* A ".." would climb out of the directory (see xbox_path_has_dot_dot). */
+    if (xbox_path_has_dot_dot(xbox_path))
+        return FALSE;
     base = w32_handle_path(ObjectAttributes->RootDirectory);
     if (!base)
         return FALSE;
-    n = strlen(base);
+    n = keep = strlen(base);
     if (n + 1 + strlen(xbox_path) >= size)
         return FALSE;
     memcpy(host_path, base, n);
@@ -1497,6 +1991,7 @@ static BOOL posix_obj_path(PXBOX_OBJECT_ATTRIBUTES ObjectAttributes,
     for (i = 0; xbox_path[i]; i++)
         host_path[n++] = xbox_path[i] == '\\' ? '/' : xbox_path[i];
     host_path[n] = 0;
+    xbox_path_fold_case(host_path, keep);   /* as for a full path */
     return TRUE;
 }
 
@@ -1516,6 +2011,7 @@ static NTSTATUS __stdcall xbox_NtCreateFile(
         xbox_log(XBOX_LOG_ERROR, XBOX_LOG_FILE, "NtCreateFile: path translation failed");
         return STATUS_OBJECT_PATH_NOT_FOUND;
     }
+    int media = media_open(ObjectAttributes, get_xbox_path(ObjectAttributes));
 
     int fd;
     int cache_volume = 0;
@@ -1562,12 +2058,46 @@ static NTSTATUS __stdcall xbox_NtCreateFile(
             }
         }
     }
+    /* What the open did, for IoStatusBlock.Information: the name as the
+     * title sees it, before a save's shadow stands in for it. */
+    struct stat pre;
+    int existed = stat(host_path, &pre) == 0;
+    if (media) {
+        if (media_open_refused(CreateDisposition, existed)) {
+            g_xbox_last_file_error = 5u;    /* ERROR_ACCESS_DENIED */
+            if (IoStatusBlock) {
+                IoStatusBlock->Status = media_refuse("NtCreateFile", get_xbox_path(ObjectAttributes));
+                IoStatusBlock->Information = 0;
+            }
+            return STATUS_ACCESS_DENIED;
+        }
+        DesiredAccess = media_read_access(DesiredAccess);
+        CreateDisposition = XBOX_FILE_OPEN;     /* it exists, or was refused */
+    }
+
     /* A save file opened for writing is a new file beside it (kernel_saveguard.h). */
     void *guard = xbox_saveguard_open(host_path, MAX_PATH, guard_mode(DesiredAccess, CreateDisposition),
                                       (CreateOptions & XBOX_FILE_DIRECTORY_FILE) != 0);
     if (CreateOptions & XBOX_FILE_DIRECTORY_FILE) {
-        if (CreateDisposition == XBOX_FILE_CREATE || CreateDisposition == XBOX_FILE_OPEN_IF)
-            mkdir(host_path, 0755);   /* EEXIST is fine */
+        if (CreateDisposition == XBOX_FILE_CREATE || CreateDisposition == XBOX_FILE_OPEN_IF) {
+            if (mkdir(host_path, 0755) == 0)
+                existed = 0;
+            else if (errno == EEXIST) {
+                existed = 1;
+                /* FILE_CREATE of a directory that is there collides, as
+                 * for a file: XAPI's CreateDirectory reports
+                 * ERROR_ALREADY_EXISTS from it. */
+                if (CreateDisposition == XBOX_FILE_CREATE) {
+                    xbox_saveguard_opened(guard, NULL, 0);
+                    g_xbox_last_file_error = 80u;   /* ERROR_FILE_EXISTS */
+                    if (IoStatusBlock) {
+                        IoStatusBlock->Status = STATUS_OBJECT_NAME_COLLISION;
+                        IoStatusBlock->Information = 0;
+                    }
+                    return STATUS_OBJECT_NAME_COLLISION;
+                }
+            }
+        }
         fd = open(host_path, O_RDONLY | O_DIRECTORY);
     } else {
         int flags = posix_open_flags(DesiredAccess, CreateDisposition);
@@ -1622,13 +2152,15 @@ static NTSTATUS __stdcall xbox_NtCreateFile(
 
     *FileHandle = w32_open_handle(fd, host_path);
     xbox_saveguard_opened(guard, *FileHandle, 1);
+    if (media && *FileHandle && *FileHandle != INVALID_HANDLE_VALUE)
+        media_mark(*FileHandle);
     if (!(CreateOptions & XBOX_FILE_DIRECTORY_FILE))
         part_handle_add(*FileHandle, xbox_partition_image_bytes(xbox_partition_image_number(host_path)));
-    if (cache_volume && *FileHandle && *FileHandle != INVALID_HANDLE_VALUE)
-        cache_vol_mark(*FileHandle);
+    cache_vol_mark(*FileHandle, cache_volume ? cache_volume
+                                             : cache_vol_open(ObjectAttributes, get_xbox_path(ObjectAttributes)));
     if (IoStatusBlock) {
         IoStatusBlock->Status = STATUS_SUCCESS;
-        IoStatusBlock->Information = (CreateDisposition == XBOX_FILE_CREATE) ? 2 : 1;
+        IoStatusBlock->Information = create_information(CreateDisposition, existed);
     }
     XBOX_TRACE(XBOX_LOG_FILE, "NtCreateFile: %s -> handle=%p", host_path, *FileHandle);
     return STATUS_SUCCESS;
@@ -1718,10 +2250,11 @@ static NTSTATUS __stdcall xbox_NtReadFile(
                     (long long)pos, fstat(fd, &est) == 0 ? (long long)est.st_size : -1LL);
     }
     if (n < 0) {
+        NTSTATUS st = io_errno_status(errno);
         XBOX_TRACE(XBOX_LOG_FILE, "NtReadFile(handle=%p) errno=%d", FileHandle, errno);
-        IoStatusBlock->Status = STATUS_UNSUCCESSFUL;
+        IoStatusBlock->Status = st;
         IoStatusBlock->Information = 0;
-        return STATUS_UNSUCCESSFUL;
+        return st;
     }
 
     IoStatusBlock->Information = (ULONG_PTR)n;
@@ -1754,25 +2287,38 @@ static NTSTATUS __stdcall xbox_NtWriteFile(
      * that went through moves the position (BO-221). FILE_WRITE_TO_END_OF_FILE
      * and FILE_USE_FILE_POINTER_POSITION are negative and take the plain
      * write at the position. */
-    ssize_t n;
-    if (ByteOffset && ByteOffset->QuadPart >= 0) {
-        off_t at = (off_t)ByteOffset->QuadPart;
-        n = pwrite(fd, Buffer, Length, at);
-        if (n > 0)
-            lseek(fd, at + n, SEEK_SET);
-    } else {
-        n = write(fd, Buffer, Length);
-    }
-    if (n < 0) {
-        XBOX_TRACE(XBOX_LOG_FILE, "NtWriteFile(handle=%p) errno=%d", FileHandle, errno);
-        IoStatusBlock->Status = STATUS_UNSUCCESSFUL;
-        IoStatusBlock->Information = 0;
-        return STATUS_UNSUCCESSFUL;
-    }
+    int own = ByteOffset && ByteOffset->QuadPart >= 0;
+    off_t at = own ? (off_t)ByteOffset->QuadPart : 0;
+    ULONG done = 0;
+    /* A disk that fills part way gives a short count first and ENOSPC only
+     * for the rest: the request failed then (NT writes all of it or fails),
+     * and a title that looks only at the result must hear so. */
+    do {
+        const char *from = (const char *)Buffer + done;
+        ssize_t n = own ? pwrite(fd, from, Length - done, at + (off_t)done)
+                        : write(fd, from, Length - done);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0 || (n == 0 && Length)) {
+            int e = n < 0 ? errno : ENOSPC;
+            NTSTATUS st = io_errno_status(e);
+            XBOX_TRACE(XBOX_LOG_FILE, "NtWriteFile(handle=%p) errno=%d after %u of %u",
+                       FileHandle, e, done, Length);
+            if (done && !own)
+                lseek(fd, -(off_t)done, SEEK_CUR);
+            xbox_saveguard_failed(FileHandle, own ? (long long)at : -1, Length, (unsigned)e, 0);
+            IoStatusBlock->Status = st;
+            IoStatusBlock->Information = 0;
+            return st;
+        }
+        done += (ULONG)n;
+    } while (done < Length);
+    if (own && done)
+        lseek(fd, at + (off_t)done, SEEK_SET);
 
-    xbox_saveguard_wrote(FileHandle, (unsigned)n);
+    xbox_saveguard_wrote(FileHandle, done, own ? (long long)at : -1);
     IoStatusBlock->Status = STATUS_SUCCESS;
-    IoStatusBlock->Information = (ULONG_PTR)n;
+    IoStatusBlock->Information = done;
     if (Event) SetEvent(Event);
     return STATUS_SUCCESS;
 }
@@ -1788,6 +2334,7 @@ static NTSTATUS __stdcall xbox_NtClose(HANDLE Handle)
         xbox_saveguard_close(Handle);
         cache_vol_take(Handle, 1);
         part_handle_drop(Handle);
+        media_drop(Handle);
         CloseHandle(Handle);
         return STATUS_SUCCESS;
     }
@@ -1797,13 +2344,25 @@ static NTSTATUS __stdcall xbox_NtClose(HANDLE Handle)
 NTSTATUS __stdcall xbox_NtDeleteFile(PXBOX_OBJECT_ATTRIBUTES ObjectAttributes)
 {
     char host_path[MAX_PATH];
+    if (media_open(ObjectAttributes, get_xbox_path(ObjectAttributes)))
+        return media_refuse("NtDeleteFile", get_xbox_path(ObjectAttributes));
     if (!posix_obj_path(ObjectAttributes, host_path, MAX_PATH))
         return STATUS_OBJECT_PATH_NOT_FOUND;
     XBOX_TRACE(XBOX_LOG_FILE, "NtDeleteFile: %s", host_path);
-    xbox_saveguard_settle(host_path);
-    if (unlink(host_path) == 0) return STATUS_SUCCESS;
+    xbox_saveguard_deleting(host_path);
+    if (unlink(host_path) == 0) {
+        xbox_saveguard_name_deleted(host_path);
+        return STATUS_SUCCESS;
+    }
+    if (errno == ENOENT)
+        return xbox_saveguard_name_deleted(host_path) ? STATUS_SUCCESS : STATUS_OBJECT_NAME_NOT_FOUND;
+    if (errno != EISDIR && errno != EPERM)
+        return errno_to_status(errno);
     if (rmdir(host_path)  == 0) return STATUS_SUCCESS;
-    return STATUS_OBJECT_NAME_NOT_FOUND;
+    /* Why it failed, not "no such name" for everything: a directory with
+     * something in it says so (MisterAlex95/Xrecomp f6775f90, MIT). */
+    if (errno == ENOTEMPTY || errno == EEXIST) return STATUS_DIRECTORY_NOT_EMPTY;
+    return errno == ENOENT ? STATUS_OBJECT_NAME_NOT_FOUND : errno_to_status(errno);
 }
 
 static NTSTATUS __stdcall xbox_NtQueryInformationFile(
@@ -1929,9 +2488,15 @@ static NTSTATUS __stdcall xbox_NtSetInformationFile(
                 return STATUS_ACCESS_DENIED;
             }
             overwrite_take(fd);
-            if (ftruncate(fd, (off_t)info->EndOfFile.QuadPart) != 0)
-                return STATUS_UNSUCCESSFUL;
-            xbox_saveguard_wrote(FileHandle, 0);
+            if (ftruncate(fd, (off_t)info->EndOfFile.QuadPart) != 0) {
+                int e = errno;
+                struct stat st;
+                if (fstat(fd, &st) == 0)
+                    xbox_saveguard_failed(FileHandle, st.st_size,
+                                          info->EndOfFile.QuadPart - st.st_size, (unsigned)e, 1);
+                return io_errno_status(e);
+            }
+            xbox_saveguard_resized(FileHandle, info->EndOfFile.QuadPart);
             IoStatusBlock->Status = STATUS_SUCCESS;
             return STATUS_SUCCESS;
         }
@@ -1957,19 +2522,36 @@ static NTSTATUS __stdcall xbox_NtSetInformationFile(
                 return STATUS_ACCESS_DENIED;
             }
             overwrite_settle(fd);
-            if (fstat(fd, &st) == 0 && (off_t)info->EndOfFile.QuadPart < st.st_size
-                    && ftruncate(fd, (off_t)info->EndOfFile.QuadPart) != 0)
-                return STATUS_UNSUCCESSFUL;
+            if (fstat(fd, &st) == 0 && (off_t)info->EndOfFile.QuadPart < st.st_size) {
+                if (ftruncate(fd, (off_t)info->EndOfFile.QuadPart) != 0)
+                    return STATUS_UNSUCCESSFUL;
+                xbox_saveguard_resized(FileHandle, info->EndOfFile.QuadPart);
+            }
             IoStatusBlock->Status = STATUS_SUCCESS;
             return STATUS_SUCCESS;
         }
         case XboxFileDispositionInformation: {
             PXBOX_FILE_DISPOSITION_INFORMATION info = (PXBOX_FILE_DISPOSITION_INFORMATION)FileInformation;
+            if (info->DeleteFile && media_handle(FileHandle)) {
+                IoStatusBlock->Status = media_refuse("delete mark", NULL);
+                return STATUS_ACCESS_DENIED;
+            }
             /* NT: the file is marked, its name stays until the last handle
              * closes, and DeleteFile=FALSE takes the mark back. An unlink
              * here took the name at once: Halo 2 marks its cache maps, then
              * probes them by name, and rebuilt its cache at every boot
              * (Tiptup300/xboxrecomp-halo-2 40218a1c18, MIT). */
+            /* A directory with something in it refuses the mark, as the
+             * FAT/FATX file systems check at the set (fastfat
+             * FatSetDispositionInfo): XAPI's RemoveDirectory then fails with
+             * ERROR_DIR_NOT_EMPTY. An empty one is removed at the last
+             * close (w32 obj_release; it used to unlink() it, which a
+             * directory refuses, so XDeleteSaveGame left the save's folder
+             * behind: MisterAlex95/Xrecomp f6775f90, Duron27 d38fbe58; MIT). */
+            if (info->DeleteFile && !posix_dir_empty(FileHandle)) {
+                IoStatusBlock->Status = STATUS_DIRECTORY_NOT_EMPTY;
+                return STATUS_DIRECTORY_NOT_EMPTY;
+            }
             w32_handle_set_delete(FileHandle, info->DeleteFile ? 1 : 0);
             if (info->DeleteFile)
                 xbox_saveguard_deleted(FileHandle);
@@ -2016,12 +2598,16 @@ NTSTATUS __stdcall xbox_RenameFileByHandle(
     char dst[MAX_PATH];
     const char *src = w32_handle_path(FileHandle);
     const char *name = get_xbox_path(NewName);
-    struct stat st;
+    struct stat st, own;
 
     if (!src)
         return STATUS_INVALID_HANDLE;
     if (!name || !*name)
         return STATUS_INVALID_PARAMETER;
+    if (xbox_path_has_dot_dot(name))
+        return STATUS_OBJECT_NAME_INVALID;
+    if (media_rename_target(FileHandle, NewName))
+        return media_refuse("rename", name);
 
     if (NewName->RootDirectory
             || (!strchr(name, '\\') && !strchr(name, ':'))) {
@@ -2046,12 +2632,25 @@ NTSTATUS __stdcall xbox_RenameFileByHandle(
         strcpy(dst + dir + 1, name[0] == '\\' ? name + 1 : name);
         for (p = dst + dir + 1; *p; p++)
             if (*p == '\\') *p = '/';
+        /* A file already there under another case is the one meant. */
+        xbox_path_fold_case(dst, dir);
     } else if (!xbox_translate_path(name, dst, MAX_PATH)) {
         return STATUS_OBJECT_PATH_NOT_FOUND;
     }
+    if (strcmp(src, dst) == 0) {
+        /* The one there is this file: the new name may differ in case. */
+        const char *leaf = strrchr(name, '\\');
+        char *to = strrchr(dst, '/');
+        leaf = leaf ? leaf + 1 : name;
+        if (to && strcasecmp(to + 1, leaf) == 0)
+            memcpy(to + 1, leaf, strlen(leaf));
+    }
 
+    xbox_saveguard_renaming(dst);
     if (strcmp(src, dst) != 0) {
-        if (!ReplaceIfExists && stat(dst, &st) == 0)
+        /* Itself, on a host that ignores case, is no collision. */
+        if (!ReplaceIfExists && stat(dst, &st) == 0
+                && !(stat(src, &own) == 0 && own.st_dev == st.st_dev && own.st_ino == st.st_ino))
             return STATUS_OBJECT_NAME_COLLISION;
         if (rename(src, dst) != 0) {
             int e = errno;
@@ -2060,6 +2659,7 @@ NTSTATUS __stdcall xbox_RenameFileByHandle(
             fflush(stderr);
             return errno_to_status(e);
         }
+        xbox_saveguard_renamed(FileHandle, dst);
     }
     fprintf(stderr, "  [FILE] rename %s -> %s\n", src, dst);
     fflush(stderr);
@@ -2101,11 +2701,15 @@ NTSTATUS __stdcall xbox_NtQueryVolumeInformationFile(
             PXBOX_FILE_FS_SIZE_INFORMATION info = (PXBOX_FILE_FS_SIZE_INFORMATION)FsInformation;
             struct statvfs vfs;
             int fd = w32_handle_fd(FileHandle);
+            if (Length < sizeof(XBOX_FILE_FS_SIZE_INFORMATION)) {
+                IoStatusBlock->Status = STATUS_INFO_LENGTH_MISMATCH;
+                IoStatusBlock->Information = 0;
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
             /* Xbox geometry, not the host's -- see the note on
              * XBOX_SECTORS_PER_CLUSTER above. */
             info->BytesPerSector = XBOX_BYTES_PER_SECTOR;
-            info->SectorsPerAllocationUnit = cache_vol_take(FileHandle, 0)
-                ? xbox_utility_sectors_per_cluster() : XBOX_SECTORS_PER_CLUSTER;
+            info->SectorsPerAllocationUnit = cache_vol_sectors(cache_vol_take(FileHandle, 0));
             {
                 ULONGLONG cs = (ULONGLONG)info->BytesPerSector * info->SectorsPerAllocationUnit;
                 int ok = fd >= 0 && fstatvfs(fd, &vfs) == 0;
@@ -2117,6 +2721,8 @@ NTSTATUS __stdcall xbox_NtQueryVolumeInformationFile(
             IoStatusBlock->Information = sizeof(XBOX_FILE_FS_SIZE_INFORMATION);
             return STATUS_SUCCESS;
         }
+        case XboxFileFsAttributeInformation:
+            return fs_attribute_info(FileHandle, FsInformation, Length, IoStatusBlock);
         default:
             xbox_log(XBOX_LOG_WARN, XBOX_LOG_FILE,
                 "NtQueryVolumeInformationFile: unhandled class %d", FsInformationClass);
@@ -2127,7 +2733,14 @@ NTSTATUS __stdcall xbox_NtQueryVolumeInformationFile(
 NTSTATUS __stdcall xbox_NtFlushBuffersFile(HANDLE FileHandle, PXBOX_IO_STATUS_BLOCK IoStatusBlock)
 {
     int fd = w32_handle_fd(FileHandle);
-    if (fd >= 0) fsync(fd);
+    struct stat st;
+    if (fd >= 0 && fsync(fd) != 0) {
+        /* Said once: the guard's own flush at the close would not hear it. */
+        int e = errno;
+        if (fstat(fd, &st) == 0)
+            xbox_saveguard_failed(FileHandle, 0, st.st_size, (unsigned)e, 0);
+    }
+    xbox_saveguard_flushed(FileHandle);
     if (IoStatusBlock) {
         IoStatusBlock->Status = STATUS_SUCCESS;
         IoStatusBlock->Information = 0;
@@ -2147,8 +2760,11 @@ NTSTATUS __stdcall xbox_NtQueryFullAttributesFile(
     if (!posix_obj_path(ObjectAttributes, host_path, MAX_PATH))
         return STATUS_OBJECT_PATH_NOT_FOUND;
     xbox_saveguard_settle(host_path);
+    /* NAME_NOT_FOUND for a missing name, PATH_NOT_FOUND for a missing folder
+     * on the way; see the Win32 version. */
     if (stat(host_path, &st) != 0)
-        return STATUS_OBJECT_NAME_NOT_FOUND;
+        return errno == ENOTDIR || !xbox_host_parent_exists(host_path)
+             ? STATUS_OBJECT_PATH_NOT_FOUND : STATUS_OBJECT_NAME_NOT_FOUND;
 
     unix_to_filetime(st.st_ctime, 0, &FileInformation->CreationTime);
     unix_to_filetime(st.st_atime, 0, &FileInformation->LastAccessTime);
@@ -2160,12 +2776,26 @@ NTSTATUS __stdcall xbox_NtQueryFullAttributesFile(
     return STATUS_SUCCESS;
 }
 
-/* Directory enumeration state, keyed by the directory's Nt handle. */
+/* Directory enumeration state, keyed by the directory's Nt handle.
+ *
+ * A scan stays with its handle until NtClose, past its end too: after the
+ * last entry every call answers NO_MORE_FILES until a restart, and the first
+ * call's mask is kept for calls that give none. It used to be dropped at the
+ * end, so the next call on the handle started the listing again, and under
+ * "*" when that call gave no mask: a title that loops until NO_MORE_FILES
+ * with a stale restart flag read the folder twice. The first call of a scan
+ * that matches nothing answers NO_SUCH_FILE, not NO_MORE_FILES (XAPI's
+ * FindFirstFile then says ERROR_FILE_NOT_FOUND); a restart that matches
+ * nothing is NO_MORE_FILES, as fastfat's InitialQuery rule has it. A file
+ * handle is refused with INVALID_PARAMETER. rtaranu/xboxrecomp 0c391fea
+ * (MIT; Win32 only there, "kernel lab v9"), and Xermu a3178894 (GPL, idea
+ * only) for NO_SUCH_FILE [guess: neither names a console test]. */
 #define MAX_DIR_CONTEXTS 64
 typedef struct {
-    HANDLE handle;
-    DIR*   dir;
-    char   pattern[64];
+    HANDLE handle;          /* the slot's owner; NULL when free */
+    DIR*   dir;             /* NULL before the first call and after the end */
+    int    started;         /* a first call was made */
+    char   pattern[64];     /* the scan's mask */
 } DIR_CONTEXT;
 
 static DIR_CONTEXT s_dir_contexts[MAX_DIR_CONTEXTS];
@@ -2197,9 +2827,37 @@ static void dir_context_release(HANDLE FileHandle)
                 closedir(s_dir_contexts[i].dir);
             s_dir_contexts[i].dir = NULL;
             s_dir_contexts[i].handle = NULL;
+            s_dir_contexts[i].started = 0;
         }
     }
     LeaveCriticalSection(&s_dir_cs);
+}
+
+/* The DOS readings of a mask that fnmatch lacks, for a name with no dot:
+ * "x.*" matches it as "x" does, as FindFirstFileW (the Windows path) reads
+ * it: "~*.*" finds "~save". 50 Cent: Bulletproof listed its saves as damaged
+ * without it (hk21x's XboxXBERecomp 60fc186, MIT). And "x." matches it as
+ * "x" does: Trivial Pursuit: Unhinged finds its language folders with
+ * d:\Data\*. (xbemu d31e1bca, GPL, idea only); fnmatch matched only names
+ * that end in a dot. */
+static int dir_mask_dos_match(const char *pattern, const char *name)
+{
+    size_t pl = strlen(pattern), cut;
+    char stem[64];
+
+    if (strchr(name, '.'))
+        return 0;
+    if (pl >= 2 && !strcmp(pattern + pl - 2, ".*"))
+        cut = 2;
+    else if (pl >= 2 && pattern[pl - 1] == '.')
+        cut = 1;
+    else
+        return 0;
+    if (pl - cut >= sizeof stem)
+        return 0;
+    memcpy(stem, pattern, pl - cut);
+    stem[pl - cut] = 0;
+    return fnmatch(stem, name, FNM_CASEFOLD) == 0;
 }
 
 NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
@@ -2221,6 +2879,10 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
         IoStatusBlock->Status = STATUS_INFO_LENGTH_MISMATCH;
         return STATUS_INFO_LENGTH_MISMATCH;
     }
+    if (!FileHandle || FileHandle == INVALID_HANDLE_VALUE) {
+        IoStatusBlock->Status = STATUS_INVALID_HANDLE;
+        return STATUS_INVALID_HANDLE;    /* a NULL owner marks a free slot */
+    }
 
     if (!s_dir_cs_init) { InitializeCriticalSection(&s_dir_cs); s_dir_cs_init = TRUE; }
     EnterCriticalSection(&s_dir_cs);
@@ -2230,15 +2892,49 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
     for (int i = 0; i < MAX_DIR_CONTEXTS; i++)
         if (s_dir_contexts[i].handle == FileHandle) { ctx = &s_dir_contexts[i]; break; }
     if (!ctx) {
-        for (int i = 0; i < MAX_DIR_CONTEXTS; i++)
-            if (s_dir_contexts[i].handle == NULL) { ctx = &s_dir_contexts[i]; break; }
+        /* Only a directory lists. */
+        struct stat hst;
+        int hfd = w32_handle_fd(FileHandle);
+        if (hfd >= 0 && fstat(hfd, &hst) == 0 && !S_ISDIR(hst.st_mode)) {
+            LeaveCriticalSection(&s_dir_cs);
+            IoStatusBlock->Status = STATUS_INVALID_PARAMETER;
+            return STATUS_INVALID_PARAMETER;
+        }
+        /* A free slot, else one whose scan has ended (its handle then
+         * starts afresh, which is all a full table can offer). */
+        for (int pass = 0; pass < 2 && !ctx; pass++)
+            for (int i = 0; i < MAX_DIR_CONTEXTS; i++) {
+                DIR_CONTEXT *c = &s_dir_contexts[i];
+                if (pass == 0 ? c->handle == NULL : c->dir == NULL) {
+                    ctx = c;
+                    break;
+                }
+            }
         if (!ctx) { LeaveCriticalSection(&s_dir_cs); return STATUS_INSUFFICIENT_RESOURCES; }
+        if (ctx->dir) closedir(ctx->dir);
         ctx->handle = FileHandle;
         ctx->dir = NULL;
+        ctx->started = 0;
     }
 
-    if (RestartScan || ctx->dir == NULL) {
+    int first = !ctx->started;
+    if (first || RestartScan) {
         if (ctx->dir) { closedir(ctx->dir); ctx->dir = NULL; }
+        /* A restart may name a new mask; without one it keeps the old. An
+         * empty mask lists everything, as "*" does. */
+        if (FileName && FileName->Buffer && FileName->Length > 0) {
+            if (dirinfo_mask_is_all(FileName)) {
+                strcpy(ctx->pattern, "*");
+            } else {
+                USHORT n = FileName->Length;
+                if (n >= sizeof(ctx->pattern)) n = sizeof(ctx->pattern) - 1;
+                memcpy(ctx->pattern, FileName->Buffer, n);
+                ctx->pattern[n] = '\0';
+            }
+        } else if (first) {
+            strcpy(ctx->pattern, "*");
+        }
+        ctx->started = 1;
         const char* dpath = w32_handle_path(FileHandle);
         if (!dpath) { LeaveCriticalSection(&s_dir_cs); return STATUS_UNSUCCESSFUL; }
         xbox_saveguard_settle(dpath);
@@ -2250,15 +2946,11 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
             IoStatusBlock->Status = STATUS_NO_MORE_FILES;
             return STATUS_NO_MORE_FILES;
         }
-        if (FileName && FileName->Buffer && FileName->Length > 0
-            && !dirinfo_mask_is_all(FileName)) {
-            USHORT n = FileName->Length;
-            if (n >= sizeof(ctx->pattern)) n = sizeof(ctx->pattern) - 1;
-            memcpy(ctx->pattern, FileName->Buffer, n);
-            ctx->pattern[n] = '\0';
-        } else {
-            strcpy(ctx->pattern, "*");
-        }
+    } else if (!ctx->dir) {
+        /* Past the end: until a restart. */
+        LeaveCriticalSection(&s_dir_cs);
+        IoStatusBlock->Status = STATUS_NO_MORE_FILES;
+        return STATUS_NO_MORE_FILES;
     }
 
     /* Advance to the next entry matching the search pattern. */
@@ -2268,32 +2960,19 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
     for (;;) {
         de = readdir(ctx->dir);
         if (!de) {
+            NTSTATUS end = first ? STATUS_NO_SUCH_FILE : STATUS_NO_MORE_FILES;
             closedir(ctx->dir);
             ctx->dir = NULL;
-            ctx->handle = NULL;
             LeaveCriticalSection(&s_dir_cs);
-            IoStatusBlock->Status = STATUS_NO_MORE_FILES;
-            return STATUS_NO_MORE_FILES;
+            IoStatusBlock->Status = end;
+            return end;
         }
         if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")
             || xbox_saveguard_hidden_name(de->d_name))
             continue;
-        if (fnmatch(ctx->pattern, de->d_name, FNM_CASEFOLD) == 0)
+        if (fnmatch(ctx->pattern, de->d_name, FNM_CASEFOLD) == 0
+            || dir_mask_dos_match(ctx->pattern, de->d_name))
             break;
-        /* A mask ending in ".*" also matches a name with no dot, as
-         * FindFirstFileW (the Windows path) reads it: "~*.*" finds "~save".
-         * 50 Cent: Bulletproof listed its saves as damaged without it
-         * (hk21x's XboxXBERecomp 60fc186, MIT). */
-        if (!strchr(de->d_name, '.')) {
-            size_t pl = strlen(ctx->pattern);
-            if (pl >= 2 && !strcmp(ctx->pattern + pl - 2, ".*") && pl - 2 < 260) {
-                char stem[260];
-                memcpy(stem, ctx->pattern, pl - 2);
-                stem[pl - 2] = 0;
-                if (fnmatch(stem, de->d_name, FNM_CASEFOLD) == 0)
-                    break;
-            }
-        }
     }
 
     /* The name is copied while the lock is held: the dirent lives in the
@@ -2499,6 +3178,28 @@ NTSTATUS __stdcall xbox_NtQueryInformationFile(
     HANDLE FileHandle, PXBOX_IO_STATUS_BLOCK IoStatusBlock,
     PVOID FileInformation, ULONG Length, XBOX_FILE_INFORMATION_CLASS FileInformationClass)
 {
+    /* The fixed-size classes need room for the whole record: the backends
+     * write it whole, and Length was not looked at, so a short guest buffer
+     * (IoQueryFileInformation's or NtQueryInformationFile's) was written
+     * past. NT answers STATUS_INFO_LENGTH_MISMATCH and writes nothing. */
+    {
+        ULONG need = 0;
+        switch (FileInformationClass) {
+        case XboxFileBasicInformation:       need = sizeof(XBOX_FILE_BASIC_INFORMATION); break;
+        case XboxFileStandardInformation:    need = sizeof(XBOX_FILE_STANDARD_INFORMATION); break;
+        case XboxFileInternalInformation:    need = 8; break;
+        case XboxFilePositionInformation:    need = sizeof(XBOX_FILE_POSITION_INFORMATION); break;
+        case XboxFileNetworkOpenInformation: need = sizeof(XBOX_FILE_NETWORK_OPEN_INFORMATION); break;
+        default: break;
+        }
+        if (Length < need) {
+            if (IoStatusBlock) {
+                IoStatusBlock->Status = STATUS_INFO_LENGTH_MISMATCH;
+                IoStatusBlock->Information = 0;
+            }
+            return STATUS_INFO_LENGTH_MISMATCH;
+        }
+    }
     file_sync_t *e = fsync_enter(FileHandle);
     NTSTATUS st = be_NtQueryInformationFile(FileHandle, IoStatusBlock, FileInformation,
                                             Length, FileInformationClass);
@@ -2580,6 +3281,19 @@ long long xbox_FileHandleTell(HANDLE FileHandle)
 #else
     int fd = w32_handle_fd(FileHandle);
     return fd < 0 ? -1 : (long long)lseek(fd, 0, SEEK_CUR);
+#endif
+}
+
+int xbox_FileHandleIsFile(HANDLE FileHandle)
+{
+    if (!FileHandle || FileHandle == INVALID_HANDLE_VALUE)
+        return 0;
+#if defined(_WIN32)
+    /* Files, directories and the partition images; events, threads and the
+     * rest are FILE_TYPE_UNKNOWN. */
+    return GetFileType(FileHandle) == FILE_TYPE_DISK;
+#else
+    return w32_handle_fd(FileHandle) >= 0;
 #endif
 }
 

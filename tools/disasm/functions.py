@@ -218,6 +218,17 @@ class FunctionDetector:
             self.functions.clear()
             self._build_functions(sections)
 
+        # The tail-jump pass again: it follows only branches recursive descent
+        # reaches from a known start, and the passes since (immediates, thread
+        # routines, gap prologues) found starts whose tail jumps it has not
+        # seen. MechAssault 2's sub_003271CB, an immediate, tail-jumps to
+        # 0x0009C1D0, which nothing else reaches (census, sweep L75 follow-up).
+        for _round in range(8):
+            if not self._pass_tail_jump_targets(sections):
+                break
+            self.functions.clear()
+            self._build_functions(sections)
+
         # Then the same for addresses that only ever exist as table entries.
         # After the immediate pass, so its results narrow the gaps first. These
         # become aliases rather than function starts, so no rebuild: aliases are
@@ -385,6 +396,53 @@ class FunctionDetector:
         target = self.engine.probe_tail_call(addr)
         return (target is not None and target != addr
                 and target in self.functions)
+
+    # Kernel routines that never return: a body ends at a call to one.
+    NORETURN_IMPORTS = frozenset({
+        "HalReturnToFirmware", "KeBugCheck", "KeBugCheckEx",
+        "PsTerminateSystemThread",
+    })
+
+    def _noreturn_thunks(self) -> Set[int]:
+        cached = self.__dict__.get("_noreturn_thunk_set")
+        if cached is None:
+            cached = self._noreturn_thunk_set = {
+                ki.thunk_addr for ki in getattr(self.image, "kernel_imports", ())
+                if ki.name in self.NORETURN_IMPORTS}
+        return cached
+
+    def _branch_targets(self) -> Set[int]:
+        """Every address a decoded branch or a measured switch table names
+        (cached per instruction count: the engine only grows)."""
+        n, targets = self.__dict__.get("_branch_target_cache", (-1, None))
+        if n != len(self.engine.instructions):
+            targets = {i.jump_target for i in self.engine.instructions.values()
+                       if i.is_branch and i.jump_target is not None}
+            for tbl in self.engine.jump_tables:
+                targets.update(self.engine.jump_table_entries(tbl))
+            self._branch_target_cache = (len(self.engine.instructions), targets)
+        return targets
+
+    def _is_noreturn_call(self, insn: Instruction) -> bool:
+        """Does the path end at this call?
+
+        A call through a noreturn kernel import's thunk (HalReturnToFirmware,
+        KeBugCheck(Ex), PsTerminateSystemThread). Or a direct call with an
+        int3 right behind it that no branch reaches: MSVC emits nothing after
+        a call it knows never returns (exit, _CxxThrowException, ExitThread),
+        so when that call ends a function the alignment int3 follows it.
+        Their own bodies read as returning; their callers say otherwise.
+        After MisterAlex95/Xrecomp 96e99113 and b0eac087 (MIT; NOTICE)."""
+        if not getattr(insn, "is_call", False):
+            return False
+        ref = getattr(insn, "memory_ref", None)
+        if ref is not None and ref in self._noreturn_thunks():
+            return True
+        if getattr(insn, "call_target", None) is None:
+            return False
+        after = insn.end_address
+        byte = self.image.read_bytes_at_va(after, 1)
+        return byte == b"\xcc" and after not in self._branch_targets()
 
     def _follows_a_boundary(self, addr: int) -> bool:
         """Does a ret, an unconditional jmp or int3 padding end exactly at
@@ -815,13 +873,21 @@ class FunctionDetector:
                         check_addr = before_addr - check_offset
                         insn = self.engine.get_instruction(check_addr)
                         if (insn and insn.end_address == before_addr
-                                and (insn.is_ret or insn.is_jump)):
+                                and (insn.is_ret or insn.is_jump
+                                     or self._is_noreturn_call(insn))):
                             found_ret = True
                             break
 
                     if found_ret:
                         next_addr = va_start + i
-                        if next_addr in self.engine.instructions:
+                        # After a noreturn call the int3 is padding only
+                        # when nothing branches past it: `jz over; call
+                        # exit; int3; over:` goes on in the same body.
+                        if (not insn.is_ret and not insn.is_jump
+                                and next_addr in self._branch_targets()):
+                            next_addr = None
+                        if (next_addr is not None
+                                and next_addr in self.engine.instructions):
                             self._add_candidate(
                                 next_addr,
                                 config.CONFIDENCE_CC_BOUNDARY,
@@ -836,10 +902,12 @@ class FunctionDetector:
         sec = self.image.get_section_at_va(addr)
         if sec is None or not sec.executable:
             return None
+        # By address, not name: a title can carry several sections of one
+        # name (Bink's four BINKYUY2 in MechAssault 2 and Test Drive 2002).
         cache = self.__dict__.setdefault("_jmp_sec_bytes", {})
-        data = cache.get(sec.name)
+        data = cache.get(sec.virtual_addr)
         if data is None:
-            data = cache[sec.name] = self.image.get_section_data(sec)
+            data = cache[sec.virtual_addr] = self.image.get_section_data(sec)
         o = addr - sec.virtual_addr
         if o + 2 <= len(data) and data[o] == 0xEB:
             rel = data[o + 1] - 0x100 if data[o + 1] & 0x80 else data[o + 1]
@@ -1210,8 +1278,9 @@ class FunctionDetector:
     def _pass_thread_routines(self, sections: List[SectionInfo]) -> bool:
         """
         A thread's start routine, pushed as an argument to the function that
-        creates the thread (and an interrupt or DPC routine, pushed to
-        KeInitializeInterrupt or KeInitializeDpc).
+        creates the thread (and an interrupt, DPC or APC routine, pushed to
+        KeInitializeInterrupt, KeInitializeDpc, KeInitializeApc or
+        NtQueueApcThread).
 
         _pass_imm_ref_targets wants a body that reaches a ret in a straight
         line, and a thread routine is a loop: its back jmp comes before any
@@ -1234,7 +1303,8 @@ class FunctionDetector:
         # 0x000F0430, MM3's 0x00348000, all seeded by hand).
         thunks = {ki.thunk_addr for ki in getattr(self.image, "kernel_imports", ())
                   if ki.name in ("PsCreateSystemThreadEx", "PsCreateSystemThread",
-                                 "KeInitializeInterrupt", "KeInitializeDpc")}
+                                 "KeInitializeInterrupt", "KeInitializeDpc",
+                                 "KeInitializeApc", "NtQueueApcThread")}
         if not thunks:
             return False
         bounds = sorted((f.start, f.end) for f in self.functions.values())
@@ -1247,18 +1317,6 @@ class FunctionDetector:
         calls = [i for i in self.engine.instructions.values() if i.is_call]
         creators = {owner(i.address) for i in calls if i.memory_ref in thunks}
         creators.discard(None)
-        # One level of wrappers, kept small: a big function that calls
-        # CreateThread itself pushes its routine right there, at a call
-        # already counted.
-        wrappers = set()
-        for i in calls:
-            if i.call_target in creators:
-                f = owner(i.address)
-                if f is not None and f not in creators:
-                    end = bounds[bisect.bisect_right(starts, f) - 1][1]
-                    if end - f <= 0x200:
-                        wrappers.add(f)
-        targets_of = creators | wrappers
         code_ranges = [(sec.virtual_addr, sec.virtual_addr + sec.virtual_size)
                        for sec in sections]
 
@@ -1272,19 +1330,75 @@ class FunctionDetector:
                     return insn
             return None
 
-        routines = set()
-        for i in calls:
-            if not (i.call_target in targets_of or i.memory_ref in thunks):
-                continue
-            prev, a = None, i.address
+        def pushes_before(call_insn):
+            """The (up to 8) instructions before a call, nearest first."""
+            out, a = [], call_insn.address
             for _ in range(8):
                 prev = before(a)
                 if prev is None:
                     break
-                if (prev.mnemonic.lower() == "push" and prev.imm_ref is not None
-                        and in_code(prev.imm_ref)):
-                    routines.add(prev.imm_ref)
+                out.append(prev)
                 a = prev.address
+            return out
+
+        def forwards_an_argument(call_insn) -> bool:
+            """Does a push before the call hand on the caller's own stack
+            argument (`push [ebp+n]` / `push [esp+n]`)?"""
+            for prev in pushes_before(call_insn):
+                if prev.mnemonic.lower() != "push":
+                    continue
+                op = prev.op_str.replace(" ", "")
+                if op.startswith("dwordptr[ebp+") or op.startswith("dwordptr[esp+"):
+                    return True
+            return False
+
+        def small(f: int) -> bool:
+            end = bounds[bisect.bisect_right(starts, f) - 1][1]
+            return end - f <= 0x200
+
+        # Wrappers, kept small: a big function that calls CreateThread itself
+        # pushes its routine right there, at a call already counted. The
+        # first level as before; deeper ones only when the wrapper hands on
+        # an argument of its own (XAPI's CreateThread under a title's own
+        # thread helper under another; after MisterAlex95/Xrecomp 55e7cfa7,
+        # MIT; NOTICE).
+        wrappers = set()
+        level = set(creators)
+        for depth in range(4):
+            found_level = set()
+            for i in calls:
+                if i.call_target in level:
+                    f = owner(i.address)
+                    if (f is not None and f not in creators and f not in wrappers
+                            and small(f)
+                            and (depth == 0 or forwards_an_argument(i))):
+                        found_level.add(f)
+            if not found_level:
+                break
+            wrappers |= found_level
+            level = found_level
+        targets_of = creators | wrappers
+
+        routines = set()
+        for i in calls:
+            if not (i.call_target in targets_of or i.memory_ref in thunks):
+                continue
+            window = pushes_before(i)
+            for k, prev in enumerate(window):
+                if prev.mnemonic.lower() != "push":
+                    continue
+                if prev.imm_ref is not None and in_code(prev.imm_ref):
+                    routines.add(prev.imm_ref)
+                    continue
+                # push reg, after mov reg, offset routine
+                reg = prev.op_str.strip()
+                for load in window[k + 1:]:
+                    if load.op_str.replace(" ", "").startswith(reg + ","):
+                        if (load.mnemonic.lower() == "mov"
+                                and load.imm_ref is not None
+                                and in_code(load.imm_ref)):
+                            routines.add(load.imm_ref)
+                        break
 
         found = aliased = 0
         for target in sorted(routines):
@@ -1326,14 +1440,19 @@ class FunctionDetector:
         bodies = sorted((f.start, f.end) for f in self.functions.values())
         starts = [b[0] for b in bodies]
         added = False
+        # A measured range can hold inline data and padding the sweep decoded
+        # into branch shapes. Follow only branches reachable from an entry, a
+        # switch arm or an alias (after MisterAlex95/Xrecomp afb99af0, MIT;
+        # NOTICE).
+        reachable = self._reachable(sections)
 
-        for insn in self.engine.instructions.values():
+        for insn in list(self.engine.instructions.values()):
+            if insn.address not in reachable:
+                continue
             if not insn.is_jump or insn.is_cond_jump:
                 continue
             target = insn.jump_target
             if target is None or target in self._candidates:
-                continue
-            if target not in self.engine.instructions:
                 continue
 
             # The jump is a tail jump only if it leaves its own function.
@@ -1358,17 +1477,40 @@ class FunctionDetector:
             # an alias entry instead: same end address, translated separately.
             j = bisect.bisect_right(starts, target) - 1
             if j >= 0 and bodies[j][0] < target < bodies[j][1]:
+                if target not in self.engine.instructions:
+                    continue
                 if target not in self._alias_entries:
                     self._alias_entries[target] = bodies[j][1]
                     added = True
                 continue
 
+            # A reachable tail jump into a gap the sweep decoded out of phase:
+            # decode there, when the bytes read as a body. Only in a gap,
+            # never inside another body (after MisterAlex95/Xrecomp
+            # 2674824f, MIT; NOTICE). The old decode stays, as decode_at
+            # always leaves overlaps.
+            if target not in self.engine.instructions:
+                if not self.engine.probes_as_function_body(target):
+                    continue
+                if not self.engine.decode_at(target):
+                    continue
+
             self._add_candidate(target, config.CONFIDENCE_TAIL_JUMP,
                                 "tail_jump_target")
             added = True
 
-        added = self._pass_cond_branch_orphans(bodies, starts) or added
+        added = self._pass_cond_branch_orphans(bodies, starts, reachable) or added
         return added
+
+    def _reachable(self, sections: List[SectionInfo]) -> Set[int]:
+        """Instructions reachable from every function start, alias entry
+        and measured switch arm (engine.recursive_descent)."""
+        entries = list(self.functions) + list(self._alias_entries)
+        for table in self.engine.jump_tables:
+            entries.extend(self.engine.jump_table_entries(table))
+        return self.engine.recursive_descent(entries, [
+            (sec.virtual_addr, sec.virtual_addr + sec.virtual_size)
+            for sec in sections])
 
     def _pass_data_ptr_targets(self, sections: List[SectionInfo]) -> bool:
         """
@@ -1509,9 +1651,11 @@ class FunctionDetector:
         # An alias is the whole point: a callable entry that shares the
         # enclosing extent, built after every boundary is fixed, so it cannot
         # clamp anyone. Exactly what the tail-jump pass does for the same shape.
+        # By address, not name (several sections can share one, as in
+        # _direct_jmp_target).
         section_end = {}
         for sec in sections:
-            section_end[sec.name] = sec.virtual_addr + sec.virtual_size
+            section_end[sec.virtual_addr] = sec.virtual_addr + sec.virtual_size
 
         found = 0
         for target in sorted(targets):
@@ -1546,8 +1690,24 @@ class FunctionDetector:
                 # Padding is what the boundary check buys: a run of int3 is not
                 # an instruction the sweep records a start for, and a table does
                 # not point into it anyway.
+                #
+                # Except where the sweep came out of data one byte off:
+                # Burnout 3's XPP section opens with its class-driver tables,
+                # the sweep decoded `00 55 8B` one byte early, and the XID
+                # driver's Init (`push ebp; mov ebp, esp`), named only by a
+                # table word, was no boundary (_realign_table_target).
+                realigned = []
                 if target not in self.engine.instructions:
-                    continue
+                    realigned = self._realign_table_target(target)
+                    if not realigned:
+                        continue
+
+                def drop_realigned():
+                    for address in realigned:
+                        self.engine.instructions.pop(address, None)
+                    if realigned:
+                        self.engine._sorted_addrs = None
+
                 first = self.engine.instructions[target]
                 if first.mnemonic.lower() in ("int3", "nop"):
                     continue
@@ -1572,11 +1732,15 @@ class FunctionDetector:
                     budget = self.DATA_PTR_TABLE_PROBE_INSNS
                 if not self.engine.probes_as_function_body(target,
                                                            max_insns=budget):
+                    drop_realigned()
                     continue
                 i = bisect.bisect_right(starts, target)
                 sec = self.image.get_section_at_va(target)
                 end = starts[i] if i < len(starts) else section_end.get(
-                    sec.name if sec else "", target + 4)
+                    sec.virtual_addr if sec else -1, target + 4)
+                if end <= target:
+                    drop_realigned()
+                    continue
             if end <= target:
                 continue
             self._alias_entries[target] = end
@@ -1585,6 +1749,45 @@ class FunctionDetector:
         if found:
             print(f"  {found} function address(es) found in data tables")
         return found > 0
+
+    def _realign_table_target(self, target: int, max_bytes: int = 32) -> List[int]:
+        """Decode a table-named address the linear sweep stepped over.
+
+        Only for a target right after a byte of zero fill or padding (00, 90,
+        CC: the sweep swallowed it into an instruction that runs into the
+        target), that opens with a prologue (the one shape that does not
+        occur by accident), and whose own stream lands on an instruction
+        boundary of the sweep's within `max_bytes` through ordinary
+        instructions: from there the two streams agree, so only the
+        out-of-phase head is new. The fill byte keeps out a word naming the
+        middle of real code (Burnout 3's 0x00230012, the `53` of
+        `mov edx, [ebx+0xc]`, reads as push ebx). After
+        MisterAlex95/Xrecomp 1f021dc9 (MIT; NOTICE).
+
+        Returns the addresses newly decoded (empty: nothing done), so the
+        caller can drop them again when the body probe rejects the target.
+        """
+        section = self.image.get_section_at_va(target)
+        data = self.image.get_section_data(section) if section else None
+        if not data:
+            return []
+        offset = target - section.virtual_addr
+        if not (0 < offset < len(data)) or data[offset - 1] not in (0x00, 0x90, 0xCC):
+            return []
+        if not self.engine.probes_as_prologue(target):
+            return []
+        head = []
+        for insn in self.engine._cs.disasm(data[offset:offset + max_bytes], target):
+            if insn.address != target and insn.address in self.engine.instructions:
+                break                       # back in step with the sweep
+            if insn.mnemonic in ("int3", "nop", "ret", "retn", "jmp"):
+                return []                   # padding, or it ends before rejoining
+            head.append(insn.address)
+        else:
+            return []                       # undecodable, or no rejoin in reach
+        known = set(self.engine.instructions)
+        self.engine.decode_at(target, max_insns=len(head))
+        return [a for a in head if a in self.engine.instructions and a not in known]
 
     @staticmethod
     def _data_named(name: str) -> bool:
@@ -1805,7 +2008,7 @@ class FunctionDetector:
                   + (f" ({n_imm} of them immediates)" if n_imm else ""))
         return found > 0
 
-    def _pass_cond_branch_orphans(self, bodies, starts) -> bool:
+    def _pass_cond_branch_orphans(self, bodies, starts, reachable=None) -> bool:
         """
         A conditional branch out of its function into unclaimed bytes.
 
@@ -1834,7 +2037,9 @@ class FunctionDetector:
         qualify on the strength of one branch.
         """
         added = False
-        for insn in self.engine.instructions.values():
+        for insn in list(self.engine.instructions.values()):
+            if reachable is not None and insn.address not in reachable:
+                continue
             if not insn.is_cond_jump:
                 continue
             target = insn.jump_target
@@ -1986,9 +2191,12 @@ class FunctionDetector:
         callable. The alternative -- a stub that returns immediately -- silently
         skips the epilogue and leaks the caller's frame.
         """
+        bodies = sorted((f.start, f.end) for f in self.functions.values())
+        body_starts = [b[0] for b in bodies]
         for addr, end in sorted(self._alias_entries.items()):
             if addr in self.functions:
                 continue
+            end = self._gap_alias_end(addr, end, bodies, body_starts)
             insns = self.engine.get_instructions_in_range(addr, end)
             if not insns:
                 continue
@@ -2009,6 +2217,31 @@ class FunctionDetector:
                 num_instructions=len(insns),
                 has_prologue=False,
             )
+
+    def _gap_alias_end(self, addr, end, bodies, body_starts):
+        """An alias outside every body (a gap) keeps its end, but never past
+        its own section's bytes.
+
+        An alias inside a body shares that body's tail. One in a gap could
+        end in a later section: Test Drive 2002's three small BINKYUY2
+        sections, one alias each, all ended at 0xE7140. Clamped to the
+        section's raw bytes after MisterAlex95/Xrecomp ca86c0f6 (MIT).
+
+        Not cut at the next alias or body start (Xrecomp 1446779c): gap
+        aliases overlap the code after them as aliases in a body do, and a
+        call into that code resolves through the alias's decode. Cut there,
+        the farm census (2026-12-14) found new stubs: Test Drive 2002
+        0x8BD70/0x8BD98, Maximum Chase 0x1FEB43/0x1FEB5E (each fell to a
+        later alias whose decode starts misaligned) and Wreckless 0x119596
+        (4 bytes after a body, covered only by the alias before it)."""
+        i = bisect.bisect_right(body_starts, addr) - 1
+        if i >= 0 and bodies[i][0] < addr < bodies[i][1]:
+            return end
+        sec = self.image.get_section_at_va(addr)
+        if sec is not None:
+            backed = getattr(sec, "raw_size", 0) or sec.virtual_size
+            end = min(end, sec.virtual_addr + backed)
+        return max(end, addr + 1)
 
     def _build_functions(self, sections: List[SectionInfo]) -> None:
         """
@@ -2183,7 +2416,11 @@ class FunctionDetector:
                     addr = skipped
                     continue
 
-            if insn.is_ret or (insn.is_jump and not insn.is_cond_jump):
+            if (insn.is_ret or (insn.is_jump and not insn.is_cond_jump)
+                    or self._is_noreturn_call(insn)):
+                # A call that never returns (_is_noreturn_call) ends a path
+                # as a ret does.
+                #
                 # Stop only once we have decoded *past* every internal branch
                 # target. A target is an address that must be inside the
                 # function, so landing exactly on it is not coverage -- the

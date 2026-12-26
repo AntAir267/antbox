@@ -1,13 +1,16 @@
-/* No game data: exercise the actual runtime helpers under all rounding modes. */
+/* No game data: exercise the actual runtime helpers under all rounding modes
+ * of the guest's MXCSR (RC, bits 13-14), which they round by; the host's own
+ * mode is no longer asked. */
 #include <stdio.h>
 #include <fenv.h>
 #define RECOMP_GENERATED_CODE 1
 #include "../../templates/runtime/recomp_types.h"
 
+RECOMP_TLS uint32_t g_mxcsr = 0x1F80u;      /* the title's generated code has it */
+
 int main(void)
 {
     fenv_t saved;
-    const int modes[] = {FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO};
     volatile float halves[] = {-2.5f, -1.5f, 1.5f, 2.5f};
     const int32_t rounded[4][4] = {
         {-2, -2, 2, 2}, {-3, -2, 1, 2}, {-2, -1, 2, 3}, {-2, -1, 1, 2}
@@ -20,7 +23,7 @@ int main(void)
     unsigned checks = 0, failures = 0;
     if (feholdexcept(&saved)) return 2;
     for (unsigned mode = 0; mode < 4; ++mode) {
-        if (fesetround(modes[mode])) { fesetenv(&saved); return 2; }
+        g_mxcsr = 0x1F80u | mode << 13;     /* nearest, down, up, toward zero */
         for (int truncate = 0; truncate < 2; ++truncate) {
             for (unsigned pair = 0; pair < 4; pair += 2) {
                 RecompMmx result = MMX_FROM_PS(halves[pair], halves[pair + 1], truncate);

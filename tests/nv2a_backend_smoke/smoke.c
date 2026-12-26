@@ -40,7 +40,8 @@
  * Scenes:
  *   clear_quad   colour clear + a solid quad (pre-transformed, INLINE_ARRAY)
  *   checker      + a swizzled A8R8G8B8 checker, stage 0, wrap addressing
- *   yuy2         + a linear YUY2 ramp (the movie texture's format), clamp
+ *   yuy2         + a linear YUY2 ramp (the movie texture's format), clamp,
+ *                converted by CONTROL0 after the combiners (D3DRS_YUVENABLE)
  *   blend        + an alpha-blended quad over the checker (SRC_ALPHA,
  *                  ONE_MINUS_SRC_ALPHA)
  *   bigidx       a grid of 1200 quads from vertex arrays in guest memory,
@@ -84,6 +85,10 @@
  * statistics (MAE per channel, share off by more than 8)
  * are printed alongside. The presented surface must also be the one drawn.
  *
+ * With the argument "fmt16", fmt16_case: 16-bit back buffers (X1R5G5B5,
+ * R5G6B5) in guest memory and through RECOMP_FB_DUMP's writer, on the CPU
+ * path, the backend and (Vulkan) the native renderer.
+ *
  * With the argument "cube2d", only cube2d_case: a 2D texture on a CUBEMAP
  * stage, on the CPU path, the backend and (Vulkan) the native renderer.
  * With "texshader", only dot_case: the texture shader's dot-product modes
@@ -91,7 +96,11 @@
  * DOT_ZW) and a CUBEMAP zero direction, on the same three. With "signed",
  * only signed_filter_case: signed channels filtered as signed, likewise;
  * with "border", border_case: the border colour, raw ARGB; with "flat",
- * flat_case: flat shading's provoking vertex per primitive kind.
+ * flat_case: flat shading's provoking vertex per primitive kind. With
+ * "rbatch", rbatch_cases: the 2026-12-13 sweep's renderer batch (semaphore
+ * release write-back, BEGIN inside BEGIN, inline-array alignment, a 2D
+ * blit into a drawn target, colour into a KEEP stencil, a texture
+ * rewritten in the frame that made it).
  *
  * Backend under test: RECOMP_SMOKE_BACKEND, default "metal" ("vulkan" for
  * the Vulkan backend, the default where there is no Metal; fb_guard is
@@ -394,13 +403,19 @@ static void scene(int sc, uint32_t buf, uint32_t other)
     }
 
     if (sc >= SC_CHECKER) {
-        static const float uv[4][2] = {{0, 0}, {2, 0}, {2, 2}, {0, 2}};
+        /* Off by TIE of a texel: from 0, every 45th pixel centre lies on a
+         * texel's edge and either texel is right there (the CPU path and the
+         * cards differed in just those rows and columns). */
+#define TIE (10.5f / 45.0f)
+        static const float o = TIE / (float)(1 << TEX_LOG2);
+        const float uv[4][2] = {{o, o}, {2 + o, o}, {2 + o, 2 + o}, {o, 2 + o}};
         stage0_checker();
         M(0x1760 + 4 * 9, 0x22u);          /* attr9: float2 */
         quad_uv(440.0f, 40.0f, 620.0f, 220.0f, white, uv);
     }
     if (sc >= SC_YUY2) {
-        static const float uv[4][2] = {{0, 0}, {64, 0}, {64, 32}, {0, 32}};
+        static const float uv[4][2] = {{TIE, TIE}, {64 + TIE, TIE}, {64 + TIE, 32 + TIE},
+                                       {TIE, 32 + TIE}};
         M(0x1B00, TEX_GUEST + (4u << (2 * TEX_LOG2)));
         M(0x1B04, (0x24u << 8) | (1u << 4) | (2u << 0)); /* LC_CR8YB8CB8YA8 */
         M(0x1B08, 0x00000303u);            /* clamp */
@@ -408,7 +423,12 @@ static void scene(int sc, uint32_t buf, uint32_t other)
         M(0x1B10, 128u << 16);             /* CONTROL1: pitch */
         M(0x1B1C, (64u << 16) | 32u);      /* IMAGE_RECT */
         M(0x1760 + 4 * 9, 0x22u);
+        /* CONTROL0 COLOR_SPACE_CONVERT 1, as D3DRS_YUVENABLE sets it: the
+         * texels are sampled raw and the conversion follows the final
+         * combiner (nv2a_csc_mode), on the CPU path and the backend alike. */
+        M(0x0290, 1u << 28);
         quad_uv(440.0f, 260.0f, 620.0f, 350.0f, white, uv);
+        M(0x0290, 0);
     }
     if (sc >= SC_BLEND) {
         /* A half-transparent quad (alpha 0x80) across the solid quad and
@@ -2840,10 +2860,33 @@ static int zminmax_case(const struct nv2a_pb_backend *b, const char *who)
  *                under another target 32 wide (a new buffer there: the
  *                first one's depth written back, then seeded) -- both
  *                columns of the narrow quad must fail
+ *   colour pass, window  the zeta's RAM bytes near left, far right; a colour
+ *                pass at the same offset through the contiguous window
+ *                (0x80000000 +), the opposite: this runtime keeps the window
+ *                apart from RAM by default (xbox_memory_layout.c), so the seed
+ *                takes the RAM bytes on every path, and the GPU paths do not
+ *                write the window's target back for it (no wait; Wreckless's
+ *                mission, nv2a_rt_seeds_zeta). On the console the two alias,
+ *                and with RECOMP_DEBUG=mem_alias=1 they do here too (ctest
+ *                nv2a_backend_smoke_zseed_alias): filling the window fills the
+ *                RAM bytes, the colour pass is what the zeta holds, so every
+ *                path takes its depths (left far, right near: "#."), and the
+ *                Vulkan backend seeds them on the card from the target's image
+ *                without writing it back (dt_seed_gpu; not with
+ *                RECOMP_DEBUG=zseed_gpu=0).
+ *   arena zeta   the zeta's offset an arena block's, which resolves into the
+ *                window as its colour pass does (Wreckless's mission): RAM at
+ *                the offset near left, far right, the colour pass the
+ *                opposite. Every renderer reads the window, the colour pass
+ *                ("#."). With RECOMP_DEBUG=zeta_window=0 (ctest
+ *                nv2a_backend_smoke_zseed_zwin0) the GPU renderers read RAM
+ *                (".#", "#." under mem_alias) and the CPU renderer seeds
+ *                nothing there ("##").
  * Returns the failures. */
 #define ZS_RT 0x01C00000u
 #define ZS_RT2 0x01BC0000u
 #define ZS_Z  0x01C10000u   /* + 0x10000 a sub-case */
+#define ZS_WIN 0x80000000u  /* the contiguous window: its own storage here */
 
 static void zs_fill(uint32_t zeta, int z16, int swz, uint32_t left, uint32_t right)
 {
@@ -2895,44 +2938,247 @@ static void zs_program(void)
     M(0x1EA0, 0);
 }
 
-static int zseed_case(const struct nv2a_pb_backend *b, const char *who)
+/* A colour target and a depth buffer over the same bytes, both drawn since guest
+ * memory had them, then guest memory read (guest_write's `before`, which is the
+ * same sync as a texture's or a vertex array's): the bytes they share are the
+ * later one's, whichever that is. The depth buffer was always written first, so
+ * an older colour target went over it. A 64 x 64 colour target at WO_C(n), the
+ * depth buffer of the same size 4096 bytes up:
+ *   0 colour cleared, then depth       1 depth cleared, then colour
+ *   2, 3 as 0 and 1 with a flip between and after: the first one's write must
+ *        not look like the title rewriting the second one's bytes
+ *   4 as 0, the depth cleared while another colour target is bound
+ *   5 .. 9 the same read by the CPU (sync_guest), which wrote the colour first
+ *   10 as 1, then a draw that writes no colour and only tests the stencil: the
+ *        depth buffer is no newer for it
+ * Returns the failures. */
+#define WO_C(n)  (0x01E00000u + 0x10000u * (uint32_t)(n))   /* its own targets a case */
+#define WO_Z(n)  (WO_C(n) + 0x1000u)
+#define WO_RT(n) (WO_C(n) + 0x8000u)
+
+static void wo_surface(uint32_t colour, uint32_t zeta)
+{
+    zs_surface(zeta, 0, 0, 64);
+    M(0x0210, colour);
+    M(0x030C, 0);
+    M(0x032C, 0);
+}
+
+static int wborder_case(const struct nv2a_pb_backend *b, const char *who)
+{
+    static const uint32_t Z = 0x40000005u, C = 0xFF112233u;
+    int f = 0, n;
+    if (!b->guest_write) {
+        fprintf(stderr, "[backend-smoke] wborder %s: no guest_write\n", who);
+        return 1;
+    }
+    for (n = 0; n < 11; n++) {
+        const int how = n == 10 ? 1 : n % 5, zlast = how != 1 && how != 3;
+        uint32_t lone_c, both, lone_z, want = zlast ? Z : C;
+        int k, bad;
+        nv2a_pb_set_backend(b);
+        memset(guest(WO_C(n)), 0, 0x5000);
+        wo_surface(WO_C(n), WO_Z(n));
+        /* Both made and written back before, the depth buffer last: what the
+         * case then writes of the one changes bytes the other knows. */
+        M(0x1D90, 0xFF000001u);
+        M(0x1D94, 0xF0);
+        M(0x1D8C, 0x10000000u);
+        M(0x1D94, 0x3);
+        b->guest_write(WO_C(n), 0x5000, 0);
+        M(0x012C, 0);
+        M(0x0130, 0);
+        for (k = 0; k < 2; k++) {
+            if ((k == 1) == zlast) {
+                if (how == 4)
+                    wo_surface(WO_RT(n), WO_Z(n));
+                M(0x1D8C, Z);
+                M(0x1D94, 0x3);
+            } else {
+                M(0x1D90, C);
+                M(0x1D94, 0xF0);
+            }
+            if (how == 2 || how == 3) {
+                M(0x012C, 0);                  /* FLIP_INCREMENT_WRITE */
+                M(0x0130, 0);                  /* FLIP_STALL */
+            }
+        }
+        if (n == 10) {
+            const float zq = (float)0x800000;
+            zs_program();
+            M(0x0358, 0);                      /* no colour written */
+            M(0x030C, 0);
+            M(0x032C, 1);                      /* STENCIL_TEST_ENABLE */
+            M(0x0364, 0x202);                  /* EQUAL */
+            M(0x0368, 5);
+            M(0x036C, 0xFF);
+            M(0x0360, 0xFF);
+            M(0x0370, 0x1E00);                 /* KEEP, KEEP, KEEP */
+            M(0x0374, 0x1E00);
+            M(0x0378, 0x1E00);
+            M(0x035C, 0);                      /* depth writes off */
+            M(0x1E94, 2);                      /* EXECUTION_MODE: program */
+            zw_quad(0.0f, 64.0f, zq, zq, 1.0f, 1.0f);
+            M(0x1E94, 0);
+            M(0x032C, 0);
+            M(0x035C, 1);
+            M(0x0358, 0x01010101u);
+        }
+        if (n < 5 || n == 10)
+            b->guest_write(WO_C(n), 0x5000, 0);
+        else
+            b->sync_guest(WO_C(n), 256, 64, 64);
+        memcpy(&lone_c, guest(WO_C(n) + 0x800u), 4);
+        memcpy(&both, guest(WO_Z(n) + 0x800u), 4);
+        memcpy(&lone_z, guest(WO_Z(n) + 0x3800u), 4);
+        bad = lone_c != C || both != want || lone_z != Z;
+        fprintf(stderr, "[backend-smoke] wborder %s %d: colour's 0x%08X, shared 0x%08X (want"
+                " 0x%08X), depth's 0x%08X %s\n", who, n, lone_c, both, want, lone_z,
+                bad ? "FAIL" : "PASS");
+        f += bad;
+        b->guest_write(WO_C(n), 0x5000, 1);       /* the colour target goes */
+        b->guest_write(WO_RT(n), 0x4000, 1);
+    }
+    nv2a_pb_set_backend(NULL);
+    surf_clip(BUF0, 0, 0, W, H);
+    clear_rect(0, 0, W - 1, H - 1);
+    return f;
+}
+
+/* The title rewrites a target's bytes, and it is cleared, with flips around
+ * both; then guest memory is read (guest_write's `before`). A clear after the
+ * rewrite is what memory holds; a rewrite after the clear stays; a clear of a
+ * part leaves the title's bytes outside it. The depth buffer kept its record of
+ * its bytes from before the clear, and was dropped as rewritten. Returns the
+ * failures. */
+#define RW_AT(n) (0x01F00000u + 0x10000u * (uint32_t)(n))
+
+static void rw_flip(void)
+{
+    M(0x012C, 0);                              /* FLIP_INCREMENT_WRITE */
+    M(0x0130, 0);                              /* FLIP_STALL */
+}
+
+static int rewrite_case(const struct nv2a_pb_backend *b, const char *who)
 {
     static const char *const what[7] = {
-        "cpu Z24S8", "cpu Z16", "swizzled", "stencil", "colour pass", "rewritten", "resized"
+        "depth, rewritten then cleared", "depth, cleared then rewritten",
+        "depth, rewritten then part cleared", "colour, rewritten then cleared",
+        "colour, cleared then rewritten", "colour, rewritten then part cleared",
+        "depth, cleared, rewritten, cleared in one flip"
     };
-    static const char *const want[7] = { ".#", ".#", ".#", "#.", ".#", ".#", ".." };
+    static const uint32_t V[2] = { 0x40000005u, 0xFF112233u }, TITLE = 0x77777777u;
     int f = 0, n;
     for (n = 0; n < 7; n++) {
-        const uint32_t zeta = ZS_Z + 0x10000u * (uint32_t)n;
+        const int colour = n >= 3 && n < 6, how = n % 3;
+        const uint32_t at = RW_AT(n), v = V[colour];
+        uint32_t in, out, want_out = how ? TITLE : v;
+        int k, bad;
+        nv2a_pb_set_backend(b);
+        memset(guest(at), 0, 0x4000);
+        zs_surface(colour ? RW_AT(n) + 0x8000u : at, 0, 0, 64);
+        M(0x0210, colour ? at : RW_AT(n) + 0x8000u);
+        M(0x030C, 0);
+        M(0x032C, 0);
+        for (k = 0; k < 2; k++) {              /* made, then the case's own clear */
+            if (k && how != 1) {
+                if (n == 6) {
+                    M(0x1D8C, 0x20000000u);
+                    M(0x1D94, 0x3);
+                }
+                memset(guest(at), 0x77, 0x4000);
+                if (n != 6)
+                    rw_flip();
+            }
+            if (k && how == 2)
+                clear_rect(0, 0, 63, 31);
+            M(colour ? 0x1D90 : 0x1D8C, k ? v : 0x10000000u);
+            M(0x1D94, colour ? 0xF0 : 0x3);
+            clear_rect(0, 0, 63, 63);
+            rw_flip();
+            if (k && how == 1) {
+                memset(guest(at), 0x77, 0x4000);
+                rw_flip();
+            }
+            b->guest_write(at, 0x4000, 0);
+        }
+        memcpy(&in, guest(at + 8u * 256u + 32u), 4);
+        memcpy(&out, guest(at + 48u * 256u + 32u), 4);
+        /* A depth clear of a part clears all of the buffer on the card, which
+         * is then dropped for the title's bytes: only those are looked at. */
+        bad = out != want_out || (n != 2 && in != (how == 1 ? TITLE : v));
+        fprintf(stderr, "[backend-smoke] wborder %s %s: 0x%08X, 0x%08X below %s\n", who, what[n],
+                in, out, bad ? "FAIL" : "PASS");
+        f += bad;
+        b->guest_write(at, 0x4000, 1);
+    }
+    nv2a_pb_set_backend(NULL);
+    surf_clip(BUF0, 0, 0, W, H);
+    clear_rect(0, 0, W - 1, H - 1);
+    return f;
+}
+
+static int zseed_case(const struct nv2a_pb_backend *b, const char *who)
+{
+    static const char *const what[9] = {
+        "cpu Z24S8", "cpu Z16", "swizzled", "stencil", "colour pass", "rewritten", "resized",
+        "colour pass, window", "arena zeta"
+    };
+    static const char *const want_[9] = { ".#", ".#", ".#", "#.", ".#", ".#", "..", ".#", ".#" };
+    static uint32_t arena;
+    const char *want[9];
+    const char *zw = recomp_env(RENV_ZETA_WINDOW);
+    const int zwin = !(zw && zw[0] == '0');
+    const int gpu = strcmp(who, "cpu") != 0, alias = xbox_MemAliasOn();
+    const char *zg = recomp_env(RENV_ZSEED_GPU);
+    const int on_card = alias && !strcmp(who, "vulkan") && !(zg && zg[0] == '0');
+    int f = 0, n;
+    memcpy(want, want_, sizeof want);
+    if (alias)
+        want[7] = "#.";
+    /* 8: the zeta's offset an arena block's (it resolves into the window, as
+     * its colour pass does): RAM at that offset near left, far right; the
+     * colour pass the opposite. The GPU renderers read RAM by default; with
+     * zeta_window (or mem_alias, where the two are one) the window: the
+     * colour pass. The CPU renderer seeds nothing outside RAM by default
+     * (far plane: "##"). */
+    if (!arena)
+        arena = xbox_ContiguousAllocEx(64u * 64u * 4u, 4096, 0, 0xFFFFFFFFu) - ZS_WIN;
+    want[8] = zwin || (gpu && alias) ? "#." : gpu ? ".#" : "##";
+    for (n = 0; n < 9; n++) {
+        const uint32_t zeta = n == 8 ? arena : ZS_Z + 0x10000u * (uint32_t)n;
         const int z16 = n == 1, swz = n == 2;
         const float zq = z16 ? (float)0x8000 : (float)0x800000;
         char got[3] = "..";
         int k;
         memset(guest(ZS_RT), 0x55, 64u * 64u * 4u);
         memset(guest(zeta), 0, 64u * 64u * 4u);
-        if (n == 0 || n == 2)
+        if (n == 0 || n == 2 || n == 7 || n == 8)
             zs_fill(zeta, 0, swz, 0x40000000u, 0xC0000000u);
         else if (n == 1)
             zs_fill(zeta, 1, 0, 0x4000u, 0xC000u);
         else if (n == 3)
             zs_fill(zeta, 0, 0, 0xFFFFFF05u, 0xFFFFFF00u);
         nv2a_pb_set_backend(b);
-        if (n == 4) {
-            /* The colour pass: the zeta's bytes drawn as a target first. */
+        if (n == 7)
+            memset(guest(ZS_WIN + zeta), 0x55, 64u * 64u * 4u);
+        if (n == 4 || n == 7 || n == 8) {
+            /* The colour pass: the zeta's bytes drawn as a target first
+             * (7: through the contiguous window, the opposite depths). */
             identity_composite();
             M(0x0200, 64u << 16);
             M(0x0204, 64u << 16);
             M(0x0208, 0x00000128u);
             M(0x020C, (256u << 16) | 256u);
-            M(0x0210, zeta);
+            M(0x0210, n == 7 ? ZS_WIN + zeta : zeta);
             M(0x0214, 0x02400000u);
             M(0x0304, 0);
             M(0x1B0C, 0);
             clear_rect(0, 0, 31, 63);
-            M(0x1D90, 0x40000000u);
+            M(0x1D90, n >= 7 ? 0xC0000000u : 0x40000000u);
             M(0x1D94, 0xF0);
             clear_rect(32, 0, 63, 63);
-            M(0x1D90, 0xC0000000u);
+            M(0x1D90, n >= 7 ? 0x40000000u : 0xC0000000u);
             M(0x1D94, 0xF0);
         }
         zs_surface(zeta, z16, swz, 64);
@@ -2975,6 +3221,20 @@ static int zseed_case(const struct nv2a_pb_backend *b, const char *who)
         M(0x032C, 0);
         M(0x0360, 0xFF);
         M(0x035C, 1);
+        if (n == 7 && gpu && (!alias || on_card)) {
+            /* The seed read the RAM bytes, which the window's target does
+             * not write: it was not written back for it (nothing to wait
+             * for), its bytes still the filler. With mem_alias, Vulkan
+             * seeds from the target's image on the card: no write-back
+             * either. */
+            uint32_t w0;
+            memcpy(&w0, guest(ZS_WIN + zeta), 4);
+            if (w0 != 0x55555555u) {
+                fprintf(stderr, "[backend-smoke] zseed %s %s: the window's target was written"
+                        " back for the seed (0x%08X) FAIL\n", who, what[n], w0);
+                f++;
+            }
+        }
         if (b->sync_guest)
             b->sync_guest(n == 6 ? ZS_RT2 : ZS_RT, 256, n == 6 ? 32 : 64, 64);
         for (k = 0; k < 2; k++) {
@@ -3899,6 +4159,115 @@ static int clear_cases(const struct nv2a_pb_backend *b, const char *who)
     return f;
 }
 
+/* 16-bit present surfaces through RECOMP_FB_DUMP (fmt16): for each 16-bit
+ * colour code (X1R5G5B5 Z and O, R5G6B5) a 640x480 back buffer cleared
+ * black with five quads (red, green, blue, white, grey), flipped, then (1)
+ * the guest bytes at each quad's centre must be the colour in the surface's
+ * own layout (nv2a_px16_pack), and (2) nv2a_pb_dump_frame, the
+ * RECOMP_FB_DUMP writer, must give the colour back with only the low bits
+ * lost. Double-S.T.E.A.L 2 draws into X1R5G5B5 back buffers; its dumps read
+ * them as R5G6B5 and came out green and banded. Returns the failures. */
+static int fmt16_case(const struct nv2a_pb_backend *b, const char *who)
+{
+    static const struct { float x0, y0; uint32_t argb; } q[5] = {
+        {40, 40, 0xFFFF0000u}, {200, 40, 0xFF00FF00u}, {360, 40, 0xFF0000FFu},
+        {40, 240, 0xFFFFFFFFu}, {200, 240, 0xFF808080u},
+    };
+    static const uint32_t codes[3] = {0x1, 0x2, 0x3};
+    /* A buffer each: the guest bytes are filled from the CPU first, and a
+     * GPU backend takes a target the CPU rewrote as the title's (not
+     * written back: alias_cases), so one buffer reused would test that. */
+    static const uint32_t bufs[3] = {BUF0, BUF1, BUF3};
+    const char *pre = getenv("RECOMP_SMOKE_DUMP");
+    char path[512];
+    int f = 0, ci, a;
+
+    if (pre)
+        snprintf(path, sizeof path, "%sfmt16_%s.bmp", pre, who);
+    else
+        snprintf(path, sizeof path, "/tmp/nv2a_smoke_fmt16_%d.bmp", (int)getpid());
+    for (ci = 0; ci < 3; ci++) {
+        const uint32_t code = codes[ci], buf = bufs[ci];
+        const struct nv2a_pb_present *p;
+        uint8_t *bmp = NULL;
+        size_t n = 54u + (size_t)W * H * 3u;
+        FILE *fp;
+        int k, bad = 0;
+
+        memset(guest(buf), 0x55, W * H * 2u);
+        nv2a_pb_set_backend(b);
+        identity_composite();
+        M(0x0200, W << 16);
+        M(0x0204, H << 16);
+        M(0x0208, 0x00000120u | code);     /* linear, Z24S8 */
+        M(0x020C, W * 2u);
+        M(0x0210, buf);
+        M(0x0214, 0x02400000u);
+        M(0x0304, 0);
+        M(0x1B0C, 0);
+        for (a = 0; a < 16; a++)
+            M(0x1760 + 4 * a, a == 0 ? 0x42u : a == 3 ? 0x40u : 0x02u);
+        M(0x1D90, 0);
+        M(0x1D94, 0xF0);
+        for (k = 0; k < 5; k++) {
+            const uint32_t c[4] = {q[k].argb, q[k].argb, q[k].argb, q[k].argb};
+            quad_uv(q[k].x0, q[k].y0, q[k].x0 + 120.0f, q[k].y0 + 120.0f, c, NULL);
+        }
+        M(0x0210, BUF2);
+        M(0x0130, 0);                      /* FLIP_STALL */
+        p = nv2a_pb_present_state();
+        if (p->offset != buf || p->pitch != W * 2u) {
+            fprintf(stderr, "[backend-smoke] fmt16 %s code %u: flip presented 0x%08X"
+                    " pitch %u, drew 0x%08X pitch %u FAIL\n", who, code, p->offset,
+                    p->pitch, buf, W * 2u);
+            f++;
+            continue;
+        }
+        if (b->sync_guest)
+            b->sync_guest(p->offset, p->pitch, p->w, p->h);
+        if (!nv2a_pb_dump_frame(path) || !(fp = fopen(path, "rb"))) {
+            fprintf(stderr, "[backend-smoke] fmt16 %s code %u: no dump FAIL\n", who, code);
+            f++;
+            continue;
+        }
+        bmp = (uint8_t *)malloc(n);
+        if (!bmp || fread(bmp, 1, n, fp) != n)
+            bad = 100;
+        fclose(fp);
+        for (k = 0; k < 5 && !bad; k++) {
+            uint32_t x = (uint32_t)q[k].x0 + 60u, y = (uint32_t)q[k].y0 + 60u, ch;
+            uint16_t want = nv2a_px16_pack(code, q[k].argb);
+            uint16_t got = ((const uint16_t *)guest(buf))[y * W + x];
+            const uint8_t *d = bmp + 54u + ((size_t)(H - 1u - y) * W + x) * 3u;
+            uint32_t dump = (uint32_t)d[2] << 16 | (uint32_t)d[1] << 8 | d[0];
+            int ok = got == want;
+            /* Each channel within its format's lost low bits (8 for a 5-bit
+             * channel), not through the same decoder the dump uses. */
+            for (ch = 0; ch < 3; ch++) {
+                int wc = (int)((q[k].argb >> (8 * ch)) & 0xFF);
+                int dc = (int)((dump >> (8 * ch)) & 0xFF);
+                if (dc > wc || wc - dc > 7)
+                    ok = 0;
+            }
+            if (!ok) {
+                fprintf(stderr, "[backend-smoke] fmt16 %s code %u quad %d: guest 0x%04X"
+                        " (want 0x%04X), dump %06X (want ~%06X)\n", who, code, k, got,
+                        want, dump, q[k].argb & 0xFFFFFFu);
+                bad++;
+            }
+        }
+        free(bmp);
+        fprintf(stderr, "[backend-smoke] fmt16 %s %-9s guest bytes and RECOMP_FB_DUMP: %s\n",
+                who, code == 0x3 ? "R5G6B5" : code == 0x2 ? "X1R5G5B5o" : "X1R5G5B5z",
+                bad ? "FAIL" : "PASS");
+        f += bad != 0;
+    }
+    if (!pre)
+        unlink(path);
+    nv2a_pb_set_backend(NULL);
+    return f;
+}
+
 static int poly_offset_case(const struct nv2a_pb_backend *b)
 {
     static const uint32_t col[2] = {0xFFFF0000u, 0xFF0000FFu};
@@ -4006,6 +4375,361 @@ static int poly_offset_prog_case(const struct nv2a_pb_backend *b, const char *pa
                 got[q] == want[q] ? "PASS" : "FAIL");
         f += got[q] != want[q];
     }
+    return f;
+}
+
+/* ---- The renderer batch of the 2026-12-13 sweep ("rbatch") ------------
+ * Executor cases each backend draws: run on the CPU path, the backend and
+ * (Vulkan) the native renderer. The target is the 64x64 RTT1 (pitch 256),
+ * written back with sync_guest before it is read -- except where the
+ * case is the write-back itself. */
+static void rb_vertex3(float x, float y, uint32_t argb)
+{
+    M(0x1818, f2u(x));
+    M(0x1818, f2u(y));
+    M(0x1818, f2u(0.0f));
+    M(0x1818, f2u(1.0f));
+    M(0x1818, argb);
+}
+
+/* RTT1 as a 64x64 A8R8G8B8 target (zeta at 0x02400000), cleared to argb
+ * when `clear`, with one combiner stage passing the diffuse colour through
+ * (the state a mode run on its own starts without). */
+/* RTT1's bytes rewritten from the CPU before a case draws over them: a GPU
+ * backend drops whatever target it still holds there (guest_write's
+ * "after"), as when the 2D engine wrote it, so the next draw seeds from
+ * the bytes. */
+static void rb_guest_wrote(const struct nv2a_pb_backend *b)
+{
+    if (b->guest_write) {
+        nv2a_pb_set_backend(b);
+        b->guest_write(RTT1, 64u * 256u, 1);
+        nv2a_pb_set_backend(NULL);
+    }
+}
+
+static void rb_surf(int clear, uint32_t argb)
+{
+    surf(RTT1, 64, 64, 0, 0);
+    M(0x020C, 256u | (256u << 16));
+    M(0x1E60, 1);                          /* COMBINER_CONTROL: one stage */
+    M(0x0AC0, 0x04200000u);                /* COLOR_ICW 0: A v0.rgb, B 1 */
+    M(0x0260, 0x14200000u);                /* ALPHA_ICW 0: A v0.a, B 1 */
+    M(0x1E40, 0x000000C0u);                /* COLOR_OCW 0: AB to spare0 */
+    M(0x0AA0, 0x000000C0u);                /* ALPHA_OCW 0 */
+    M(0x0288, 0x200C0000u);                /* final: A 1, B spare0, C 0, D 0 */
+    M(0x028C, 0x00001C00u);                /* final: G spare0.a */
+    if (clear) {
+        clear_rect(0, 0, 63, 63);
+        M(0x1D90, argb);
+        M(0x1D94, 0xF0);
+    }
+}
+
+static void rb_formats(void)
+{
+    int a;
+    for (a = 0; a < 16; a++)
+        M(0x1760 + 4 * a, a == 0 ? 0x42u : a == 3 ? 0x40u : 0x02u);
+}
+
+static uint32_t rb_px(const struct nv2a_pb_backend *b, uint32_t x, uint32_t y, int sync)
+{
+    if (sync && b->sync_guest)
+        b->sync_guest(RTT1, 256u, 64u, 64u);
+    return px_at(RTT1, 256u, x, y);
+}
+
+/* L141: BACK_END_WRITE_SEMAPHORE_RELEASE writes a small target drawn since
+ * its last write-back to guest memory first, with no sync_guest of the
+ * test's own: what a title that waits on the semaphore then reads. On a GPU
+ * backend only with RECOMP_GPU_CPU_READS=release (opt 1); without it (opt 0)
+ * the release waits for nothing and guest memory is as it was, since D3D
+ * releases at every fence (Maximum Chase: 2.45 GPU waits a frame). */
+static int release_case(const struct nv2a_pb_backend *b, const char *who, int opt)
+{
+    uint32_t want = opt || !strcmp(who, "cpu") ? 0xFF00FF00u : 0xFF000000u;   /* px_at sets the alpha */
+    static const uint32_t green[4] = {0xFF00FF00u, 0xFF00FF00u, 0xFF00FF00u, 0xFF00FF00u};
+    uint32_t got;
+
+    recomp_env_set(RENV_GPU_CPU_READS, opt ? "16x8,release" : "16x8");
+    nv2a_pb_set_backend(b);
+    rb_surf(1, 0xFFFF0000u);
+    if (b->sync_guest)                     /* clean, then cleared by "the CPU" */
+        b->sync_guest(RTT1, 256u, 64u, 64u);
+    memset(guest(RTT1), 0, 256u * 64u);
+    rb_formats();
+    quad_uv(8.0f, 8.0f, 56.0f, 56.0f, green, NULL);
+    *(uint32_t *)guest(0x00F01000u) = 0;
+    M(0x1D6C, 0x00F01000u);                /* SET_SEMAPHORE_OFFSET */
+    M(0x1D70, 0x12345678u);                /* BACK_END_WRITE_SEMAPHORE_RELEASE */
+    got = rb_px(b, 32, 32, 0);
+    nv2a_pb_set_backend(NULL);
+    recomp_env_set(RENV_GPU_CPU_READS, NULL);
+    fprintf(stderr, "[backend-smoke] semaphore release %s%s: 0x%08X at the target's centre,"
+            " semaphore 0x%08X %s\n", who, opt ? "" : " (not asked for)", got,
+            *(uint32_t *)guest(0x00F01000u),
+            got == want && *(uint32_t *)guest(0x00F01000u) == 0x12345678u
+            ? "PASS" : "FAIL");
+    return got != want || *(uint32_t *)guest(0x00F01000u) != 0x12345678u;
+}
+
+/* L181: a SET_BEGIN_END(TRIANGLES) inside an open TRIANGLES batch goes on
+ * with the vertices sent so far (Degenerate_begin_end BeginWithoutEnd). */
+static int begin_case(const struct nv2a_pb_backend *b, const char *who)
+{
+    uint32_t p1, p2;
+
+    nv2a_pb_set_backend(b);
+    rb_surf(1, 0xFF000000u);
+    rb_formats();
+    M(0x17FC, 5);                          /* TRIANGLES */
+    rb_vertex3(2.0f, 2.0f, 0xFFFF0000u);
+    rb_vertex3(30.0f, 2.0f, 0xFFFF0000u);
+    rb_vertex3(2.0f, 30.0f, 0xFFFF0000u);
+    M(0x17FC, 5);                          /* again, no END between */
+    rb_vertex3(34.0f, 34.0f, 0xFF0000FFu);
+    rb_vertex3(62.0f, 34.0f, 0xFF0000FFu);
+    rb_vertex3(34.0f, 62.0f, 0xFF0000FFu);
+    M(0x17FC, 0);
+    p1 = rb_px(b, 8, 8, 1);
+    p2 = rb_px(b, 40, 40, 0);
+    nv2a_pb_set_backend(NULL);
+    fprintf(stderr, "[backend-smoke] BEGIN inside BEGIN %s: first 0x%08X, second 0x%08X %s\n",
+            who, p1, p2, p1 == 0xFFFF0000u && p2 == 0xFF0000FFu ? "PASS" : "FAIL");
+    return p1 != 0xFFFF0000u || p2 != 0xFF0000FFu;
+}
+
+/* L128: INLINE_ARRAY starts every attribute on a 4-byte boundary: float3
+ * position, a UB x1 "spacer" in the weight slot padded to 4, D3DCOLOR at
+ * byte 16, a 20-byte vertex (Inline_array_attribute_alignment Mid_Padded). */
+static int inline_align_case(const struct nv2a_pb_backend *b, const char *who)
+{
+    static const float xy[4][2] = {{8, 8}, {56, 8}, {56, 56}, {8, 56}};
+    uint32_t got;
+    int i, a;
+
+    nv2a_pb_set_backend(b);
+    rb_surf(1, 0xFF000000u);
+    for (a = 0; a < 16; a++)
+        M(0x1760 + 4 * a, a == 0 ? 0x32u : a == 1 ? 0x14u : a == 3 ? 0x40u : 0x02u);
+    M(0x17FC, 8);                          /* QUADS */
+    for (i = 0; i < 4; i++) {
+        M(0x1818, f2u(xy[i][0]));
+        M(0x1818, f2u(xy[i][1]));
+        M(0x1818, f2u(0.0f));
+        M(0x1818, 0x10u);                  /* the spacer byte, three pad bytes */
+        M(0x1818, 0xFF00FF00u);
+    }
+    M(0x17FC, 0);
+    got = rb_px(b, 32, 32, 1);
+    rb_formats();
+    nv2a_pb_set_backend(NULL);
+    fprintf(stderr, "[backend-smoke] inline array alignment %s: 0x%08X %s\n", who, got,
+            got == 0xFF00FF00u ? "PASS" : "FAIL");
+    return got != 0xFF00FF00u;
+}
+
+/* L106: a 2D SRCCOPY into a target the backend holds on the GPU (drawn,
+ * not written back): the copied rectangle shows, the pixels drawn before
+ * it outside the rectangle survive, and a draw after it lands on top
+ * (Image_blit DirtyOverlappedDestSurf, xemu #950). */
+#define RB_BLIT_SRC 0x01B00000u
+static int blit_dest_case(const struct nv2a_pb_backend *b, const char *who)
+{
+    static const uint32_t red[4] = {0xFFFF0000u, 0xFFFF0000u, 0xFFFF0000u, 0xFFFF0000u};
+    static const uint32_t yel[4] = {0xFFFFFF00u, 0xFFFFFF00u, 0xFFFFFF00u, 0xFFFFFF00u};
+    uint32_t i, blit, drawn, after, clear;
+
+    for (i = 0; i < 16u * 16u; i++)
+        ((uint32_t *)guest(RB_BLIT_SRC))[i] = 0xFF00FF00u;
+    nv2a_pb_set_backend(b);
+    rb_surf(1, 0xFF0000FFu);
+    rb_formats();
+    quad_uv(8.0f, 8.0f, 24.0f, 24.0f, red, NULL);
+    nv2a_pb_exec_method(3, 0x0184, 0);                     /* surfaces-2D: DMA in, out */
+    nv2a_pb_exec_method(3, 0x0188, 0);
+    nv2a_pb_exec_method(3, 0x0300, 0x0A);                  /* A8R8G8B8 */
+    nv2a_pb_exec_method(3, 0x0304, 64u | (256u << 16));    /* pitches: source, destination */
+    nv2a_pb_exec_method(3, 0x0308, RB_BLIT_SRC);
+    nv2a_pb_exec_method(3, 0x030C, RTT1);
+    nv2a_pb_exec_method(2, 0x02FC, 3);                     /* image blit: SRCCOPY */
+    nv2a_pb_exec_method(2, 0x0300, 0);
+    nv2a_pb_exec_method(2, 0x0304, 32u | (32u << 16));
+    nv2a_pb_exec_method(2, 0x0308, 16u | (16u << 16));     /* SIZE: the copy */
+    quad_uv(48.0f, 8.0f, 56.0f, 16.0f, yel, NULL);
+    blit = rb_px(b, 40, 40, 1);
+    drawn = rb_px(b, 16, 16, 0);
+    after = rb_px(b, 52, 12, 0);
+    clear = rb_px(b, 4, 60, 0);
+    nv2a_pb_set_backend(NULL);
+    i = blit == 0xFF00FF00u && drawn == 0xFFFF0000u && after == 0xFFFFFF00u && clear == 0xFF0000FFu;
+    fprintf(stderr, "[backend-smoke] 2D blit into a drawn target %s: copied 0x%08X, drawn before"
+            " 0x%08X, drawn after 0x%08X, cleared 0x%08X %s\n", who, blit, drawn, after, clear,
+            i ? "PASS" : "FAIL");
+    return !i;
+}
+
+/* L131: colour written into the bytes of the bound Z24S8 zeta under a
+ * stencil test that is on but ALWAYS / KEEP x3 survives: the draw does not
+ * touch the zeta, so nothing writes its stencil back over the colour
+ * (Color_zeta_overlap ColorWriteIntoKeepStencil, nxdk_pgraph_tests #412;
+ * Ed, Edd n Eddy, xemu #1010). RTT1 is colour and zeta at once, every word
+ * far depth with stencil 0x80; blue 0x40 alone is written, depth tested
+ * LESS without writes. */
+static int keep_stencil_case(const struct nv2a_pb_backend *b, const char *who)
+{
+    static const uint32_t blue[4] = {0xFF000040u, 0xFF000040u, 0xFF000040u, 0xFF000040u};
+    uint32_t i, got;
+
+    for (i = 0; i < 64u * 64u; i++)
+        ((uint32_t *)guest(RTT1))[i] = 0xFFFFFF80u;
+    rb_guest_wrote(b);
+    nv2a_pb_set_backend(b);
+    rb_surf(0, 0);
+    M(0x0214, RTT1);                       /* zeta: the same bytes */
+    rb_formats();
+    M(0x0358, 0x00000001u);                /* COLOR_MASK: blue */
+    M(0x030C, 1);                          /* depth test LESS, no writes */
+    M(0x0354, 0x201);
+    M(0x035C, 0);
+    M(0x032C, 1);                          /* stencil ALWAYS, KEEP x3, masks 0xFF */
+    M(0x0364, 0x207);
+    M(0x0368, 0x80);
+    M(0x036C, 0xFF);
+    M(0x0360, 0xFF);
+    M(0x0370, 0x1E00);
+    M(0x0374, 0x1E00);
+    M(0x0378, 0x1E00);
+    quad_uv(0.0f, 0.0f, 64.0f, 64.0f, blue, NULL);
+    got = *(const uint32_t *)(guest(RTT1) + 32u * 256u + 32u * 4u);
+    if (b->sync_guest) {
+        b->sync_guest(RTT1, 256u, 64u, 64u);
+        got = *(const uint32_t *)(guest(RTT1) + 32u * 256u + 32u * 4u);
+    }
+    M(0x032C, 0);
+    M(0x030C, 0);
+    M(0x035C, 1);
+    M(0x0358, 0x01010101u);
+    M(0x0214, 0x02400000u);
+    nv2a_pb_set_backend(NULL);
+    fprintf(stderr, "[backend-smoke] colour into a KEEP stencil %s: 0x%08X %s\n", who, got,
+            got == 0xFFFFFF40u ? "PASS" : "FAIL");
+    return got != 0xFFFFFF40u;
+}
+
+/* L195: a texture rewritten between two draws of the frame that first
+ * uploaded it shows its new bytes in the second (Xrecomp ba4917c4: Fable
+ * refilled a texture between two batches). 64x64 linear A8R8G8B8 at
+ * RB_TEX, red for the left quad, then green for the right. */
+#define RB_TEX 0x01C00000u
+static void rb_tex_fill(uint32_t argb)
+{
+    uint32_t i;
+    for (i = 0; i < 64u * 64u; i++)
+        ((uint32_t *)guest(RB_TEX))[i] = argb;
+}
+
+static int tex_rewrite_case(const struct nv2a_pb_backend *b, const char *who)
+{
+    static const uint32_t white[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+    static const float uv[4][2] = {{0, 0}, {64, 0}, {64, 64}, {0, 64}};
+    uint32_t l, r;
+    int a;
+
+    rb_tex_fill(0xFFFF0000u);
+    nv2a_pb_set_backend(b);
+    rb_surf(1, 0xFF000000u);
+    for (a = 0; a < 16; a++)
+        M(0x1760 + 4 * a, a == 0 ? 0x42u : a == 3 ? 0x40u : a == 9 ? 0x22u : 0x02u);
+    M(0x1B00, RB_TEX);
+    M(0x1B04, (0x12u << 8) | (1u << 4) | (2u << 0));   /* linear A8R8G8B8 */
+    M(0x1B08, 0x00000303u);
+    M(0x1B0C, 0x40000000u);
+    M(0x1B10, 256u << 16);
+    M(0x1B1C, (64u << 16) | 64u);
+    M(0x0AC0, 0x08200000u);                /* spare0 = t0 */
+    M(0x0260, 0x18200000u);
+    M(0x1E70, 1u);                         /* SHADER_STAGE_PROGRAM: stage 0 2D */
+    quad_uv(0.0f, 0.0f, 32.0f, 64.0f, white, uv);
+    rb_tex_fill(0xFF00FF00u);                            /* the title refills it */
+    quad_uv(32.0f, 0.0f, 64.0f, 64.0f, white, uv);
+    M(0x1B0C, 0);
+    M(0x1E70, 0);
+    rb_formats();
+    l = rb_px(b, 16, 32, 1);
+    r = rb_px(b, 48, 32, 0);
+    nv2a_pb_set_backend(NULL);
+    fprintf(stderr, "[backend-smoke] texture rewritten in its first frame %s: before 0x%08X,"
+            " after 0x%08X %s\n", who, l, r,
+            l == 0xFFFF0000u && r == 0xFF00FF00u ? "PASS" : "FAIL");
+    return l != 0xFFFF0000u || r != 0xFF00FF00u;
+}
+
+/* L366: ADD_SIGNED (0xF006) and REVERSE_SUBTRACT_SIGNED (0xF005) ignore
+ * the factors and take the source byte as two's complement, saturating
+ * (nxdk_pgraph_tests Blend_tests SignedAdd / SignedReverseSubtract
+ * [verified: its golden]: 0xFFC08040 and sources 0x01, 0xFF, 0x7F, 0x80).
+ * Drawn with factors ZERO / ZERO, which the equations ignore. The GPU
+ * backends cannot blend a negative source (nv2a_blend_gl_for_draw), so
+ * there only the strips of 0x01 and 0x7F are checked. */
+static int signed_blend_case(const struct nv2a_pb_backend *b, const char *who, int gpu)
+{
+    static const uint32_t src[4] = {0x01u, 0xFFu, 0x7Fu, 0x80u};
+    static const uint32_t want[2][4] = {
+        {0xFFC18141u, 0xFEBF7F3Fu, 0xFFFFFFBFu, 0x7F400000u},   /* ADD_SIGNED */
+        {0xFEBF7F3Fu, 0xFFC18141u, 0x80410100u, 0xFFFFFFC0u},   /* REVERSE_SUBTRACT_SIGNED */
+    };
+    int e, k, f = 0;
+
+    for (e = 0; e < 2; e++) {
+        uint32_t got[4], i;
+        int bad = 0;
+        for (i = 0; i < 64u * 64u; i++)
+            ((uint32_t *)guest(RTT1))[i] = 0xFFC08040u;
+        rb_guest_wrote(b);
+        nv2a_pb_set_backend(b);
+        rb_surf(0, 0);
+        rb_formats();
+        M(0x0304, 1);
+        M(0x0344, 0);                          /* ZERO / ZERO: ignored */
+        M(0x0348, 0);
+        M(0x0350, e ? 0xF005u : 0xF006u);
+        for (k = 0; k < 4; k++) {
+            uint32_t c = src[k] * 0x01010101u, cc[4] = {c, c, c, c};
+            quad_uv(16.0f * (float)k, 0.0f, 16.0f * (float)(k + 1), 64.0f, cc, NULL);
+        }
+        M(0x0304, 0);
+        M(0x0350, 0x8006u);
+        if (b->sync_guest)
+            b->sync_guest(RTT1, 256u, 64u, 64u);
+        nv2a_pb_set_backend(NULL);
+        for (k = 0; k < 4; k++) {
+            got[k] = *(const uint32_t *)(guest(RTT1) + 32u * 256u + (uint32_t)(16 * k + 8) * 4u);
+            if ((!gpu || src[k] < 0x80u) && got[k] != want[e][k])
+                bad = 1;
+        }
+        fprintf(stderr, "[backend-smoke] %s %s: 0x%08X 0x%08X 0x%08X 0x%08X%s %s\n",
+                e ? "REVERSE_SUBTRACT_SIGNED" : "ADD_SIGNED", who, got[0], got[1], got[2], got[3],
+                gpu ? " (0x01, 0x7F checked)" : "", bad ? "FAIL" : "PASS");
+        f += bad;
+    }
+    return f;
+}
+
+static int rbatch_cases(const struct nv2a_pb_backend *b, const char *who)
+{
+    int f = 0;
+    if (!b)
+        return 0;
+    f += release_case(b, who, 1);
+    f += release_case(b, who, 0);
+    f += begin_case(b, who);
+    f += inline_align_case(b, who);
+    f += blit_dest_case(b, who);
+    f += keep_stencil_case(b, who);
+    f += tex_rewrite_case(b, who);
+    f += signed_blend_case(b, who, strcmp(who, "cpu") != 0);
     return f;
 }
 
@@ -4369,6 +5093,19 @@ static int hdr_switch_case(const struct nv2a_pb_backend *b)
 }
 #endif
 
+#ifdef SMOKE_WINSLOT
+void winslot_on(void);
+int winslot_case(const struct nv2a_pb_backend *b, const char *name, int hdr,
+                 void (*frame)(uint32_t argb));
+static void winslot_frame(uint32_t argb)
+{
+    surf_clip(BUF0, 0, 0, W, H);
+    clear_to(argb);
+    M(0x012C, 0);                       /* FLIP_INCREMENT_WRITE */
+    M(0x0130, 0);                       /* FLIP_STALL */
+}
+#endif
+
 static void build_xbe(uint8_t *xbe, size_t n)
 {
     uint32_t v;
@@ -4461,6 +5198,10 @@ static int probes_ok(int sc, const char *path, const uint32_t *px)
     return ok;
 }
 
+#ifdef XBOXRECOMP_HAVE_VULKAN
+#include "surfmem.h"
+#endif
+
 int main(int argc, char **argv)
 {
     static uint8_t xbe[0x1000];
@@ -4485,8 +5226,17 @@ int main(int argc, char **argv)
 
     int flat = argc > 1 && !strcmp(argv[1], "flat");
     int zseed = argc > 1 && !strcmp(argv[1], "zseed");
+    int wborder = argc > 1 && !strcmp(argv[1], "wborder");
     int wbuf = argc > 1 && !strcmp(argv[1], "wbuf");
     int vklayout = argc > 1 && !strcmp(argv[1], "vklayout");
+    int fmt16 = argc > 1 && !strcmp(argv[1], "fmt16");
+    int rbatch = argc > 1 && !strcmp(argv[1], "rbatch");
+#ifdef SMOKE_WINSLOT
+    int winslot = argc > 1 && !strcmp(argv[1], "winslot");
+    int winslot_hdr = winslot && argc > 2 && !strcmp(argv[2], "hdr");
+#endif
+    int surfmem = argc > 1 && !strcmp(argv[1], "surfmem");
+    int surfhdr = argc > 1 && !strcmp(argv[1], "surfhdr");
 
     setvbuf(stderr, NULL, _IONBF, 0);
     {
@@ -4522,12 +5272,20 @@ int main(int argc, char **argv)
     }
     /* The index limit is the walker's alone (CPU path), so it runs before
      * the backend check: a host without a GPU backend still checks it. */
-    if (hdrsw) {
+    if (hdrsw || surfhdr) {
         /* Read once, when the backend starts. */
         recomp_env_set(RENV_HDR, "1");
         recomp_env_set(RENV_HDR_AB, "2");
         guard = noalias = 1;            /* none of the walker's own cases */
     }
+#ifdef SMOKE_WINSLOT
+    if (winslot) {
+        guard = noalias = 1;
+        winslot_on();
+    }
+    if (winslot_hdr)
+        recomp_env_set(RENV_HDR, "1");
+#endif
     if (!guard && !noalias && overflow_case()) {
         fprintf(stderr, "[backend-smoke] FAIL: index limit\n");
         failures++;
@@ -4570,6 +5328,20 @@ int main(int argc, char **argv)
         G.wb_key = RENV_VK_WRITEBACK;
     }
 #endif
+    if (fmt16) {
+        /* 16-bit back buffers through RECOMP_FB_DUMP (fmt16_case): the CPU
+         * path, then the backend and the native renderer when there is one. */
+        failures += fmt16_case(nv2a_pb_cpu_backend(), "cpu");
+#ifdef HAVE_GPU
+        if (gpu)
+            failures += fmt16_case(gpu, which);
+#endif
+#ifdef XBOXRECOMP_HAVE_VULKAN
+        if (gpu && nvr_backend())
+            failures += fmt16_case(nvr_backend(), "nvr");
+#endif
+        return failures ? 1 : 0;
+    }
     if (!gpu) {
         fprintf(stderr, "[backend-smoke] no backend '%s' on this host: GPU scenes"
                 " skipped\n", which);
@@ -4583,6 +5355,40 @@ int main(int argc, char **argv)
 #ifdef HAVE_GPU
     if (hdrsw) {
         failures = hdr_switch_case(gpu);
+        return failures ? 1 : 0;
+    }
+#ifdef SMOKE_WINSLOT
+    if (winslot) {
+        /* The window's back slot, taken and given back (winslot.c). */
+        failures = winslot_case(gpu, which, winslot_hdr, winslot_frame);
+        if (!winslot_hdr && nvr_backend())
+            failures += winslot_case(nvr_backend(), "nvr", 0, winslot_frame);
+        if (winslot_hdr) {
+            nv2a_host_hdr_display(10.0f, 10.0f);
+            failures += check(nv2a_host_hdr_active() && nv2a_host_hdr_potential() > 1.0f,
+                              "HDR offered with the standard renderer");
+            nv2a_host_hdr_unavailable();
+            failures += check(!nv2a_host_hdr_active() && nv2a_host_hdr_potential() <= 1.0f,
+                              "HDR neither on nor offered with the native one");
+        }
+        return failures ? 1 : 0;
+    }
+#endif
+    if (surfhdr) {
+#ifdef XBOXRECOMP_HAVE_VULKAN
+        if (!strcasecmp(which, "vulkan"))
+            failures = surfhdr_cases(gpu, which);
+#endif
+        return failures ? 1 : 0;
+    }
+    if (surfmem) {
+        /* Surfaces and the guest memory under them: the Vulkan renderers. */
+#ifdef XBOXRECOMP_HAVE_VULKAN
+        if (!strcasecmp(which, "vulkan"))
+            failures = surfmem_cases(gpu, which, 1);
+        if (nvr_backend())
+            failures += surfmem_cases(nvr_backend(), "nvr", 0);
+#endif
         return failures ? 1 : 0;
     }
     if (vol) {
@@ -4693,6 +5499,25 @@ int main(int argc, char **argv)
 #ifdef XBOXRECOMP_HAVE_VULKAN
         if (nvr_backend())
             failures += zseed_case(nvr_backend(), "nvr");
+#endif
+        return failures ? 1 : 0;
+    }
+    if (wborder) {
+        /* The order of write-backs over shared bytes (wborder_case). Metal
+         * writes no depth back. */
+        failures = strcmp(which, "metal") ? wborder_case(gpu, which) + rewrite_case(gpu, which)
+                                          : 0;
+#ifdef XBOXRECOMP_HAVE_VULKAN
+        if (nvr_backend())
+            failures += wborder_case(nvr_backend(), "nvr") + rewrite_case(nvr_backend(), "nvr");
+#endif
+        return failures ? 1 : 0;
+    }
+    if (rbatch) {
+        failures = rbatch_cases(nv2a_pb_cpu_backend(), "cpu");
+        failures += rbatch_cases(gpu, which);
+#ifdef XBOXRECOMP_HAVE_VULKAN
+        failures += rbatch_cases(nvr_backend(), "nvr");
 #endif
         return failures ? 1 : 0;
     }

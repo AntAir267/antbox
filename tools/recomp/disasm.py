@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from typing import Optional
 from capstone import Cs, CS_ARCH_X86, CS_MODE_32, CS_OP_IMM, CS_OP_MEM
 
+from .pentium3 import mmx_without_opsize
+
 
 # LOOP family: ECX is the counter, not a flag. They branch, so they end a
 # block like any other conditional jump, but they need their own lifting.
@@ -183,6 +185,40 @@ _WINDOW = 512
 _MAX_INSN = 15
 
 
+class _Rejoined:
+    """An instruction Capstone rejects whole that the Pentium III runs (the
+    guest's address, length and bytes; the rest from `alt`, the decode of
+    the bytes without their 66 prefixes)."""
+
+    def __init__(self, alt, address, raw):
+        self._alt, self.address, self.size, self.bytes = alt, address, len(raw), raw
+
+    def __getattr__(self, name):
+        return getattr(self._alt, name)
+
+
+def disasm_p3(cs, code, address):
+    """cs.disasm(code, address), going on past an encoding Capstone rejects
+    but the Pentium III reads as MMX with its 66 ignored (66 0F 77, emms:
+    pentium3.py). Anything else Capstone rejects still ends the stream."""
+    offset = 0
+    while offset < len(code):
+        stop = offset
+        for cs_insn in cs.disasm(code[offset:], address + offset):
+            yield cs_insn
+            stop = cs_insn.address - address + cs_insn.size
+        if stop >= len(code):
+            return
+        raw = bytes(code[stop:stop + _MAX_INSN])
+        plain = mmx_without_opsize(raw)
+        alt = next(cs.disasm(plain, address + stop, 1), None) if plain else None
+        if alt is None:
+            return
+        size = alt.size + len(raw) - len(plain)
+        yield _Rejoined(alt, address + stop, raw[:size])
+        offset = stop + size
+
+
 def disasm_windowed(cs, code, address):
     """What cs.disasm(code, address) yields, decoded a window at a time."""
     offset = 0
@@ -191,7 +227,7 @@ def disasm_windowed(cs, code, address):
         window_end = offset + len(window)
         whole = window_end == len(code)
         stop = offset
-        for cs_insn in cs.disasm(window, address + offset):
+        for cs_insn in disasm_p3(cs, window, address + offset):
             rel = cs_insn.address - address
             if not whole and rel + _MAX_INSN > window_end:
                 break
@@ -221,15 +257,29 @@ class Disassembler:
         # largest single cost of a run. Nothing downstream changes an
         # Instruction, so the objects are shared and only the list is copied.
         self._decoded = {}
+        # Addresses of 66-prefixed MMX opcodes decoded as the Pentium III's
+        # MMX (pentium3.py): the regen's census line, so a title with them
+        # is visible.
+        self.pentium3_mmx = set()
 
     def _decode_instruction(self, cs_insn):
         """Convert one Capstone instruction into the translator model."""
+        address, size, raw = cs_insn.address, cs_insn.size, bytes(cs_insn.bytes)
+        # A 66-prefixed MMX opcode is the Pentium III's MMX instruction, not
+        # Capstone's SSE2 one (pentium3.py, L133): the operands come from the
+        # bytes without the 66; address, length and bytes stay the guest's.
+        plain = mmx_without_opsize(raw)
+        if plain is not None:
+            alt = next(self._cs.disasm(plain, address, 1), None)
+            if alt is not None and alt.size == len(plain):
+                cs_insn = alt
+                self.pentium3_mmx.add(address)
         insn = Instruction(
-            address=cs_insn.address,
-            size=cs_insn.size,
+            address=address,
+            size=size,
             mnemonic=cs_insn.mnemonic,
             op_str=cs_insn.op_str,
-            bytes_hex=cs_insn.bytes.hex(),
+            bytes_hex=raw.hex(),
         )
 
         try:
@@ -318,7 +368,7 @@ class Disassembler:
             return list(cached)
 
         decoded = {}
-        for cs_insn in self._cs.disasm(raw_bytes[:size], start_va):
+        for cs_insn in disasm_p3(self._cs, raw_bytes[:size], start_va):
             decoded[cs_insn.address] = self._decode_instruction(cs_insn)
 
         for point in sorted(resync or ()):

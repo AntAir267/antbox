@@ -124,6 +124,9 @@ BOOL xbox_InputIsConnected(DWORD dwPort);
 /* A controller was just plugged in: the next read asks at once, so its first
  * press isn't lost to the wait between probes of an empty port. */
 void xbox_InputProbeSoon(void);
+/* 1: ask an empty port at every read, not once a second (a joystick nobody has
+ * used yet is there, and only a look tells when it is). */
+void xbox_InputProbeAlways(int on);
 
 /**
  * Get controller capabilities.

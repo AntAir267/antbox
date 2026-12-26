@@ -275,12 +275,88 @@ static void test_native(void)
     same_both_ways("mixing matrix", matrix, sizeof matrix / 4, 0);
 }
 
+#define COV_FLOOR_WORDS 2115226ul      /* 12.61%, 2026-12-21 */
+#define COV_FLOOR_ALU 184u
+
+/* D9 phase 1: instruction coverage, measured (ANTBOX.md, "Sweep 2 decisions:
+ * APU"). Every first word of the 24-bit opcode space is run once, alone,
+ * with a zero extension word, from clean registers: a word the interpreter
+ * decodes runs (or leaves pc 0 by a branch), one it does not stops the run at
+ * pc 0. This needs no encoding table of ours, so it cannot be wrong about
+ * the manual; it counts what the decoder takes, nothing about whether its
+ * result is right (that is the oracle's part, phase 2). The floors below are
+ * this commit's counts: a change that decodes less fails here, one that
+ * decodes more raises them. Also printed: the ALU opcode bytes taken with a
+ * plain parallel move (0x2000xx), and a few non-ALU forms by name. */
+static dsp56k cov;
+static uint32_t cov_p[4];
+
+static int cov_decodes(uint32_t w, uint32_t ext)
+{
+    int r;
+    cov_p[0] = w; cov_p[1] = ext; cov_p[2] = NOP; cov_p[3] = NOP;
+    cov.p = cov_p; cov.pn = 4; cov.mem_read = mrd; cov.mem_write = mwr;
+    cov.no_accel = 1;
+    cov.a = cov.b = 0;
+    cov.x0 = cov.x1 = cov.y0 = cov.y1 = 0;
+    for (int i = 0; i < 8; i++) { cov.r[i] = 0x100; cov.n[i] = 1; cov.m[i] = 0xFFFFFF; }
+    r = dsp56k_run(&cov, 0, 3, 8);
+    return !r || cov.fault_pc != 0;
+}
+
+static void test_coverage(void)
+{
+    unsigned long total = 0, by_top[16] = { 0 };
+    unsigned alu_n = 0;
+    char alu_map[257];
+    static const struct { const char *name; uint32_t w, ext; } forms[] = {
+        /* [guess: encodings from the DSP56300 Family Manual's instruction
+         * tables as remembered, not checked against the PDF here] */
+        { "JMP xxx (short)",   0x0C0010, 0 },
+        { "JSR xxx (short)",   0x0D0010, 0 },
+        { "DO #n,expr",        0x060180, 0x000002 },
+        { "REP #n",            0x0601A0, 0 },
+        { "ENDDO",             0x00008C, 0 },
+        { "RTI",               0x000004, 0 },
+        { "ILLEGAL",           0x000005, 0 },
+        { "DOR #n (have)",     0x060190, 0x000001 },
+        { "BRA xxxx (have)",   0x0D10C0, 0x000002 },
+        { "MOVEC #,M0 (have)", 0x05F420, 0xFFFFFF },
+    };
+
+    for (uint32_t w = 0; w < 0x1000000u; w++)
+        if (cov_decodes(w, 0)) {
+            total++;
+            by_top[w >> 20]++;
+        }
+    for (unsigned op = 0; op < 256; op++) {
+        int ok = cov_decodes(0x200000u | op, 0);
+        alu_map[op] = ok ? '+' : '.';
+        alu_n += ok;
+    }
+    alu_map[256] = 0;
+    printf("apu_dsp56k coverage: %lu of 16777216 first words decode (%.2f%%); by top nibble:",
+           total, 100.0 * (double)total / 16777216.0);
+    for (int t = 0; t < 16; t++)
+        printf(" %X=%lu", t, by_top[t]);
+    printf("\napu_dsp56k coverage: ALU bytes with a plain move: %u of 256\n", alu_n);
+    for (int row = 0; row < 256; row += 64)
+        printf("  %02X: %.64s\n", row, alu_map + row);
+    for (unsigned i = 0; i < sizeof forms / sizeof forms[0]; i++)
+        printf("  %-20s %s\n", forms[i].name,
+               cov_decodes(forms[i].w, forms[i].ext) ? "decodes" : "NOT decoded");
+    CHECK(total >= COV_FLOOR_WORDS, "coverage fell: %lu first words decode, floor %lu",
+          total, (unsigned long)COV_FLOOR_WORDS);
+    CHECK(alu_n >= COV_FLOOR_ALU, "coverage fell: %u ALU bytes, floor %u", alu_n, COV_FLOOR_ALU);
+}
+
 int main(void)
 {
     test_arith();
     test_flow();
     test_dma();
     test_native();
+    test_coverage();
     if (failures) {
         printf("apu_dsp56k: %d of %d checks FAILED\n", failures, checks);
         return 1;

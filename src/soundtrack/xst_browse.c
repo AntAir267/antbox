@@ -164,12 +164,13 @@ static int same_path(const char *a, const char *b)
 
 /* ── counting ──────────────────────────────────────────────────────── */
 
-/* What a count may look at: entries, a time, and whether it ran out or
- * left a folder unwalked (`more` either way). */
+/* What a count may look at: entries, a time, whether it ran out, and whether
+ * it left a folder unwalked (`more` either way; only running out ends it). */
 typedef struct {
     int      entries;
     uint64_t deadline;                    /* ms */
     int      out;
+    int      unwalked;
 #if !defined(_WIN32)
     dev_t    dev;                         /* the folder above: a new device is asked about */
 #endif
@@ -257,7 +258,7 @@ static int count_dir(const char *dir, int depth, xsb_budget *budget)
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
             /* As a scan reads: no link to a folder is followed. */
             if (depth > XST_MAX_DEPTH) {
-                budget->out = 1;          /* not walked: more than counted */
+                budget->unwalked = 1;     /* not walked: more than counted */
             } else if (depth < XST_MAX_DEPTH && !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
                 join(path, sizeof path, dir, name);
                 n += count_tree(path, depth + 1, budget);
@@ -306,7 +307,7 @@ static int count_dir(const char *dir, int depth, xsb_budget *budget)
                 continue;
         }
         if (depth > XST_MAX_DEPTH)
-            budget->out = 1;              /* not walked: more than counted */
+            budget->unwalked = 1;         /* not walked: more than counted */
         else if (depth < XST_MAX_DEPTH)
             n += count_tree(path, depth + 1, budget);
     }
@@ -363,6 +364,7 @@ static void *count_thread(void *arg)
         budget.entries = XSB_COUNT_BUDGET;
         budget.deadline = now_ms() + XSB_COUNT_MS;
         budget.out = 0;
+        budget.unwalked = 0;
         if (mark) {
             int m = mark(path);
             n = m > 0 ? m : 0;          /* the mark's own kind (1, 2, ...) */
@@ -372,7 +374,7 @@ static void *count_thread(void *arg)
             budget.dev = 0;
 #endif
             n = count_tree(path, 0, &budget);
-            more = budget.out;
+            more = budget.out || budget.unwalked;
         }
         LOCK();
         if (!xsb_stopping() && found < s_n) {

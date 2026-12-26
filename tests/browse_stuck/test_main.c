@@ -181,6 +181,17 @@ int main(int argc, char **argv)
     mkdir(in_work("media/share/album"), 0755);
     touch(in_work("media/share/4.mp3"));
     touch(in_work("media/share/album/5.mp3"));
+    {   /* more of both, so that whatever order the folder is read in, a song
+         * comes after a folder that is not walked */
+        char p[1400];
+        int k;
+        for (k = 0; k < 12; k++) {
+            snprintf(p, sizeof p, "%s/media/share/s%02d.mp3", g_work, k);
+            touch(p);
+            snprintf(p, sizeof p, "%s/media/share/d%02d", g_work, k);
+            mkdir(p, 0755);
+        }
+    }
     mkdir(in_work("media/deep"), 0755);
     {
         char p[1400];
@@ -250,7 +261,8 @@ int main(int argc, char **argv)
     xsb_set_test_hooks(dir_hook, "share");
     xsb_open("");
     CHECK("share: counted", counted(3000));
-    CHECK("share: its own file, more not walked", row_named("Drive: share", &r) && r.songs == 1 && r.more);
+    CHECK("share: its own 13 files, more not walked",
+          row_named("Drive: share", &r) && r.songs == 13 && r.more);
     CHECK("share: a local folder walked", row_named("Music", &r) && r.songs == 3 && !r.more);
     CHECK("share: still selectable", row_named("Drive: share", &r)
                                      && xsb_activate(find_row_index("Drive: share"), NULL, 0, NULL) == XSB_MOVED);

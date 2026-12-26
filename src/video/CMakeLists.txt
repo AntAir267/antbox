@@ -68,3 +68,9 @@ endif()
 if(WIN32 AND NOT XBOXRECOMP_WIN_VULKAN)
     target_link_libraries(xbox_video PUBLIC mfplat mfreadwrite mfuuid mf ole32)
 endif()
+# The Vulkan presenter's frame in HDR10 and SDR windows (post_run,
+# fbv_upload), headless.
+if(XBOXRECOMP_HAVE_VULKAN AND UNIX AND NOT APPLE AND NOT ANDROID)
+    add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/hdr_present
+                     ${CMAKE_CURRENT_BINARY_DIR}/hdr_present)
+endif()

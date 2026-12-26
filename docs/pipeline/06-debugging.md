@@ -202,11 +202,21 @@ An early approach used a Vectored Exception Handler to catch `EXCEPTION_INT_DIVI
 1. VEH runs *before* SEH. If the game has its own SEH handler (it does -- Xbox games use `__SEH_prolog`), VEH intercepts the exception before the game's handler sees it.
 2. Deciding what to do in VEH is hard -- you'd need to know the game's intended recovery address, which is in the SEH handler's scope table.
 
-### The Fix
+### What happens
 
-Let the exception propagate naturally. The translated code's SEH prolog/epilog emulation sets up exception handlers that the C runtime's SEH mechanism can use. If the division by zero is in a `__try` block, the C runtime will find the handler.
+Not what this section used to say: the host's C runtime never sees the guest's
+SEH frames (they are records in guest memory, linked at guest fs:[0]), so a
+guest divide by zero is a host SIGFPE and the title's crash report, whether or
+not it is inside a `__try`. No title we port is known to divide by zero on
+purpose [guess: the claim above is one project's note about one title].
 
-If the exception is NOT in a `__try` block, it's a real bug (the original code didn't expect a zero divisor), and the crash is legitimate.
+`RECOMP_SEH=2` (opt-in, Linux x86-64; src/kernel/xbox_seh.c) dispatches a host
+fault of lifted code through the guest's own chain, as the console does: an
+access violation on a guest address (through `xbox_PosixMmioFault`, which every
+title's SIGSEGV handler already calls) and, when the title's handler also calls
+`xbox_SehPosixFault(sig, si, uc)` for SIGFPE, an integer divide. A filter that
+handles it resumes in the `__except` block; one that continues re-runs the
+faulting instruction; anything else ends in the crash report as before.
 
 ## State Machine Tracing
 

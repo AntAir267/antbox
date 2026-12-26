@@ -27,13 +27,14 @@ def _scan(mnemonic, dst="eax", src="ecx", size=4):
 
 
 def test_bsf_scans_from_the_low_bit():
+    # One builtin, not a 32-step loop (sweep 2026-12-13 L249).
     body = "".join(Lifter().lift_instruction(_scan("bsf")))
-    assert "_bs_i = 0" in body and "_bs_i++" in body
+    assert "eax = RECOMP_BSF32(_bs_v);" in body and "for (" not in body
 
 
 def test_bsr_scans_from_the_high_bit():
     body = "".join(Lifter().lift_instruction(_scan("bsr")))
-    assert "_bs_i = 31" in body and "_bs_i--" in body
+    assert "eax = RECOMP_BSR32(_bs_v);" in body and "for (" not in body
 
 
 def test_zero_source_leaves_the_destination_untouched():

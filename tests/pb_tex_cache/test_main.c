@@ -166,9 +166,9 @@ static void stage0(uint32_t tex, uint32_t color, uint32_t filter)
 {
     M(0x1B00, tex);                        /* TEXTURE_OFFSET(0) */
     M(0x1B04, (LOG2 << 24) | (LOG2 << 20) | (LEVELS << 16) | (color << 8)
-              | (2u << 4) | 2u);           /* 2D */
+              | (2u << 4) | 8u | 2u);      /* 2D, border colour (no border texels) */
     M(0x1B08, 0x00000303u);                /* clamp u, clamp v */
-    M(0x1B0C, (1u << 30) | (7u << 6));     /* CONTROL0: enable, LOD max 7 */
+    M(0x1B0C, (1u << 30) | (0x700u << 6)); /* CONTROL0: enable, LOD max 7 (4.8 fixed) */
     M(0x1B14, filter);
 }
 

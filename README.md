@@ -19,10 +19,14 @@ played through to the end. Use it to experiment, not to play.
 How it's tested:
 - **Before each release,** every port that uses AntBox is built against it and its scripted smoke
   route is run automatically: Linux, Vulkan, NVIDIA and AMD GPUs.
-- **Renderers:** about 1,600 checks compare the renderers against frames captured on a real Xbox
+- **Renderers:** about 1,800 checks compare the renderers against frames captured on a real Xbox
   (`tests/hw_goldens`), plus unit tests for the kernel, audio, USB, the translator and the tools.
-- **Not tested:** Windows, macOS and Android builds. The xboxrecomp code for them is still here,
-  but nobody builds or tests it.
+- **Windows:** a small test program with no game code, built with `tools/ci/win.sh`, runs on
+  Windows 11 with an NVIDIA card: software drawing gives the same pictures as on Linux, Vulkan
+  draws, and its window opens. Sound, controllers and the settings menu haven't been tried there,
+  and no game has been built or run on Windows.
+- **Not tested:** macOS and Android builds. The xboxrecomp code for them is still here, but
+  nobody builds or tests it.
 
 ## Games
 
@@ -32,12 +36,12 @@ AntBox contains no game. Each port lives in its own repository and needs your ow
 |---|---|---|---|
 | [Wreckless: The Yakuza Missions](https://github.com/AntAir267/wreckless-recomp) | Playable through the first missions | Missions A-1, A-2 and B-1 played by hand (NVIDIA and AMD); scripted title, demo and mission drive on every AntBox update | Not played to the end; one cutscene ends at once; rarely, sound stops |
 | [Double-S.T.E.A.L 2: Second Clash](https://github.com/AntAir267/double-steal-2-recompiled) | Menus, demo and mission 1 play | Mission 1 by hand on an AMD handheld PC and a Steam Deck; scripted mission 1 drive | Most missions untested; never finished |
-| MechAssault 2: Lone Wolf | Mission 1 plays | Scripted 4-minute run into Mission 1, NVIDIA and AMD | Later missions unseen; split-screen join broken |
-| [Test Drive: Eve of Destruction](https://github.com/AntAir267/eve-of-destruction-recomp) | Menus into a race; the car drives | Scripted drive into a race on NVIDIA and AMD | Laps never finished; not played by hand |
-| Test Drive (2002) | Menus into a Quick Race, to the results screen | Scripted race; front-end soak test | A second race can crash; not played by hand |
-| Mercenaries: Playground of Destruction | Menus into the first level; the player walks | Scripted run on AMD | NVIDIA run pending; not played by hand |
+| MechAssault 2: Lone Wolf | Mission 1 plays | Scripted 4-minute run into Mission 1, NVIDIA and AMD; nine loads in one session (AMD) | Later missions unseen; split screen not tried with two real controllers |
+| [Test Drive: Eve of Destruction](https://github.com/AntAir267/eve-of-destruction-recomp) | Menus into a race; a career event, saved and loaded | Scripted drive into a race on NVIDIA and AMD; a career event driven by the game's own AI, then save, restart and load (NVIDIA) | Later events unseen; not played by hand |
+| Test Drive (2002) | Menus into a Quick Race, to the results screen | Scripted races, four in a row; front-end soak test | Underground mode mostly unseen; not played by hand |
+| Mercenaries: Playground of Destruction | Menus into the first level; the player walks | Scripted run on NVIDIA, AMD and a Steam Deck | Later levels unseen; not played by hand |
 | BLACK | Mission 1 loads and draws | Scripted 8-minute run | Moving and shooting not tried |
-| Maximum Chase | Reaches stage 1 gameplay | Scripted logos and title; gameplay by hand on one PC | Stage 1 graphics are wrong; sound unchecked |
+| Maximum Chase | Reaches stage 1 gameplay | Scripted logos and title; gameplay by hand on one PC | Later stages unseen; sound unchecked |
 | [Midtown Madness 3](https://github.com/AntAir267/mm3-antbox) | Title screen | Early test runs only | Nearly everything |
 
 Each port's own README has the details. A game without a link has no public repository yet.
@@ -60,7 +64,8 @@ There are no game files, executables or generated code from a game here.
 | Platform | Status here |
 |---|---|
 | Linux, Vulkan | What these ports run on: current NVIDIA and AMD (RADV) GPUs |
-| Windows, macOS, Android, other backends | Code from xboxrecomp, which we don't build or test |
+| Windows | A test program runs, with Vulkan; no game built yet |
+| macOS, Android, other backends | Code from xboxrecomp, which we don't build or test |
 
 ## Building
 

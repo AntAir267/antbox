@@ -42,17 +42,34 @@ int xbox_enhance_init(const char *root, const char *title)
     long long scale;
     int rc, pacing, wide, w1610, hdtv, pa, half, crop;
     double lead;
-    int lead_auto, pacing_unset;
+    int lead_auto, pacing_unset, sized;
     ULONG xc_video;
 
+    /* The host's defaults set since the first lookup (xbox_SettingsInit makes
+     * one) count too. */
+    recomp_env_reload();
     rc = enhance_cfg_init(root, title) < 0 ? -1 : 0;
     memset(&o, 0, sizeof o);
 
     /* 1.5 is the one fraction: 960x720 for a 640x480 title, on a backend
      * that sizes in halves (Vulkan); the others draw at 1 then. */
     {
-        double f = enhance_cfg_float("render.scale", 1.0);
-        if (f > 1.49 && f < 1.51) {
+        /* A size ("1080p", "1920x1080", "screen"), looked at without the
+         * typed lookups, which would say it should be a number. */
+        const char *rs = recomp_env(RENV_RENDER_SCALE);
+        double f;
+        if (!rs) {
+            const recomp_cfg *c = enhance_cfg_lookup("render.scale");
+            rs = c && recomp_cfg_type_of(c, "render.scale") == RCFG_STRING
+               ? recomp_cfg_string(c, "render.scale", NULL) : NULL;
+        }
+        sized = nv2a_host_parse_size(rs, &o);
+        f = sized ? 1.0 : enhance_cfg_float("render.scale", 1.0);
+        if (sized) {
+            /* The whole step at or under it, for a backend without sizes. */
+            scale = o.render_h ? o.render_h / 480 : 1;
+            scale = scale < 1 ? 1 : scale > SCALE_MAX ? SCALE_MAX : scale;
+        } else if (f > 1.49 && f < 1.51) {
             o.render_scale_half = 1;
             scale = 1;
         } else {

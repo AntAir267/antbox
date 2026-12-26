@@ -421,6 +421,56 @@ static void case_wake(void)
     }
 }
 
+/* A waiter that is back from its host wait before the signalling call
+ * looks (sweep L384, rtaranu 47ff7176): counted from xbox_CpuSignalBegin,
+ * taken before the host signal, so the set still waits for it. Before,
+ * the look came after the signal and found nobody waiting. */
+#ifndef _WIN32
+/* So the case builds against a runtime without it (to see it fail there). */
+__attribute__((weak)) void xbox_CpuSignalBegin(HANDLE h) { (void)h; }
+#endif
+
+static void case_wake_early(void)
+{
+    Start s;
+    HANDLE th;
+    XboxCpuStats st;
+    int prev, held;
+    long sleeps = 0;
+
+    g_stage = 0;
+    g_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    xbox_CpuStatsGet(&st, 1);
+    th = spawn(&s, g_body, 0);
+    /* Below the owner, so the clock does not hand it the CPU while the
+     * owner sleeps on the host inside the call (that would end the call's
+     * order-keeping before Signalled looks). */
+    xbox_CpuSetPriority(th, -1, &prev);
+    do {
+        call_sleep(ORD_DELAY, 1);
+        sleeps++;
+        xbox_CpuStatsGet(&st, 0);
+    } while (st.blocks <= sleeps);
+    xbox_CpuStatsGet(&st, 1);
+    held = xbox_CpuRelease(XBOX_GUEST_CPU_KERNEL, ORD_PLAIN);
+    /* At DISPATCH, so the clock does not take the CPU from a call that
+     * sits this long (CPU_TAKE_MS). */
+    xbox_CpuIrql(2);
+    xbox_CpuSignalBegin(g_ev);
+    SetEvent(g_ev);
+    Sleep(50);                      /* its host wait has returned by now */
+    xbox_CpuSignalled(g_ev, 0, 0);
+    xbox_CpuIrql(0);
+    if (held)
+        xbox_CpuAcquire();
+    xbox_CpuStatsGet(&st, 0);
+    check(st.settles == 1 && st.settle_misses == 0,
+          "a waiter back before the set looked is still waited for");
+    call_wait(159, th);
+    CloseHandle(th);
+    CloseHandle(g_ev);
+}
+
 /* ── A lower thread suspended while it spins ─────────────── */
 
 static volatile LONG h_count, h_stop;
@@ -691,6 +741,7 @@ int main(void)
     case_taken();
     case_callback();
     case_wake();
+    case_wake_early();
     case_suspend_spinner();
     case_early_handle();
     case_stale_handle();

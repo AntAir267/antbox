@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #if defined(_WIN32)
+#include <windows.h>
 #include <direct.h>
 #define pc_mkdir(p) _mkdir(p)
 #else
@@ -30,7 +31,7 @@ struct rec {
 };
 
 struct nv2a_pcache {
-    FILE *f;                        /* open for append */
+    FILE *f;                        /* open for append; NULL: read only */
     unsigned char *buf;             /* the file as loaded */
     struct rec *recs;
     size_t nrecs;
@@ -124,7 +125,17 @@ static unsigned char *slurp(const char *path, size_t *size)
     return b;
 }
 
-/* Writes `len` bytes as the whole file (through a temporary and a rename). */
+int nv2a_replace_file(const char *from, const char *to)
+{
+#if defined(_WIN32)
+    return MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+    return rename(from, to) == 0;
+#endif
+}
+
+/* Writes `len` bytes as the whole file (through a temporary and a rename);
+ * 0 leaves what was there as it was. */
 static int rewrite(const char *path, const unsigned char *b, size_t len)
 {
     char tmp[1024];
@@ -136,10 +147,7 @@ static int rewrite(const char *path, const unsigned char *b, size_t len)
         return 0;
     ok = fwrite(b, 1, len, f) == len;
     ok = (fclose(f) == 0) && ok;
-#if defined(_WIN32)
-    remove(path);
-#endif
-    if (!ok || rename(tmp, path) != 0) {
+    if (!ok || !nv2a_replace_file(tmp, path)) {
         remove(tmp);
         return 0;
     }
@@ -175,6 +183,7 @@ nv2a_pcache *nv2a_pcache_open(const char *path, const char *version,
     unsigned char *b;
     const char *what = "new";
     char cut[96] = "";
+    int torn = 0;                       /* a bad tail that could not be cut off */
 
     if (!pc)
         return NULL;
@@ -224,17 +233,20 @@ nv2a_pcache *nv2a_pcache_open(const char *path, const char *version,
         }
         if (off < size) {
             /* A torn or damaged record: keep what came before it. */
-            snprintf(cut, sizeof cut, ", %zu bytes cut at offset %zu", size - off, off);
-            rewrite(path, b, off);
+            torn = !rewrite(path, b, off);
+            snprintf(cut, sizeof cut, torn ? ", %zu bytes damaged at offset %zu, not repaired:"
+                     " nothing is added" : ", %zu bytes cut at offset %zu", size - off, off);
         }
         what = "loaded";
         pc->buf = b;
     }
-    pc->f = fopen(path, "ab");
+    /* Behind a bad tail no later open would find what is appended. */
+    if (!torn)
+        pc->f = fopen(path, "ab");
     /* A buffer larger than any record, so a record leaves in one write. */
     if (pc->f)
         setvbuf(pc->f, NULL, _IOFBF, 16 + NV2A_PCACHE_MAX_LEN);
-    if (!pc->f) {
+    if (!pc->f && !torn) {
         if (msg && msg_len)
             snprintf(msg, msg_len, "cannot append to %s (%s)", path, strerror(errno));
         nv2a_pcache_close(pc);
@@ -283,6 +295,12 @@ int nv2a_pcache_put(nv2a_pcache *pc, uint32_t type, const void *data, uint32_t l
     ok = fwrite(r, 1, 16 + (size_t)len, pc->f) == 16 + (size_t)len && fflush(pc->f) == 0;
     if (r != stack)
         free(r);
+    if (!ok) {
+        /* Part of the record may be in the file (a full disk): one written
+         * after it would be behind a bad tail. The next open cuts it. */
+        fclose(pc->f);
+        pc->f = NULL;
+    }
     return ok ? 1 : -1;
 }
 

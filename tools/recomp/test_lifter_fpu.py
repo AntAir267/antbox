@@ -152,7 +152,9 @@ class FpuLifterTest(unittest.TestCase):
         self.assertIn("(g_fp_top & 7u) << 11", lifted[0])
         self.assertNotIn("/* fnstsw ax - store FPU status word */", lifted[0])
 
-    def test_compare_writes_the_shared_result(self):
+    def test_compare_writes_only_the_status_word_bits(self):
+        # FCOM/FUCOM/FICOM/FTST set C3/C2/C0 and leave EFLAGS alone (SDM), so
+        # g_fp_cmp -- the fcomi family's EFLAGS -- is not theirs to write.
         instruction = Instruction(0, 4, "fcomp", "qword ptr [ebp + 8]", "dc5d08")
         instruction.operands = [
             Operand(type="mem", mem_base="ebp", mem_disp=8, mem_size=8)
@@ -161,7 +163,8 @@ class FpuLifterTest(unittest.TestCase):
         lifted = Lifter().lift_instruction(instruction)
 
         self.assertEqual(len(lifted), 1)
-        self.assertTrue(lifted[0].startswith("g_fp_cmp ="))
+        self.assertIn("g_fp_cc = RECOMP_FCMP_CC(", lifted[0])
+        self.assertNotIn("g_fp_cmp", lifted[0])
         self.assertNotIn("_fpu_cmp", lifted[0])
 
     def test_fxch_swaps_with_the_explicit_register(self):

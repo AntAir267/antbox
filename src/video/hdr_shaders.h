@@ -84,17 +84,96 @@ float3 hdr_ovl(float4 s, float hud) {                                           
 /* The Vulkan flip pass (nv2a_pb_vulkan.c): the view's target (the title's
  * encoding, the scene's light past 1.0, the HUD at or below it, x the HUD's
  * white over paper white in the combiners) to the slot in PQ, BT.2020.
- * Push constants as hdr_tone's a and b. */
-#define HDR_FLIP_GLSL                                                                   \
+ * Push constants as hdr_tone's a and b. `decl` and `map`: what is done to the
+ * title's encoded colour c first (HDR_FLIP_RAMP_GLSL; nothing). */
+#define HDR_FLIP_GLSL HDR_FLIP_GLSL_WITH("", "")
+#define HDR_FLIP_GLSL_WITH(decl, map)                                                   \
     "#version 450\n"                                                                    \
     HDR_GLSL_HEAD                                                                       \
     "layout(set = 0, binding = 0) uniform sampler2D src;\n"                             \
     "layout(push_constant) uniform PC { vec4 a; vec4 b; } pc;\n"                        \
     "layout(location = 0) out vec4 o;\n"                                                \
     HDR_TONE_FNS(HDR_STR) "\n"                                                          \
+    decl                                                                                \
     "void main() {\n"                                                                   \
     "    vec3 c = max(texelFetch(src, ivec2(gl_FragCoord.xy), 0).rgb, vec3(0.0));\n"   \
+    map                                                                                 \
     "    o = vec4(hdr_pq(hdr_tone(c, pc.a, pc.b) * pc.a.y, pc.a.x * pc.a.y, pc.b), 1.0);\n" \
+    "}\n"
+
+/* The same through the title's gamma ramp (kernel/xbox_gamma.h), which the
+ * console's DAC applied to the encoded value: entry i of the 256 is a uint,
+ * red | green << 8 | blue << 16. Between two codes it is interpolated; light
+ * past 1.0, which the ramp has no entry for, is scaled by its last one, so a
+ * fade takes the highlights with it and nothing is clipped. */
+#define HDR_FLIP_RAMP_GLSL HDR_FLIP_GLSL_WITH(                                          \
+    "layout(set = 0, binding = 1, std140) uniform Ramp { uvec4 r[64]; } ramp;\n"        \
+    "float ramp_at(int i, int sh) { return float((ramp.r[i >> 2][i & 3] >> sh) & 255u); }\n" \
+    "float ramped(float c, int sh) {\n"                                                 \
+    "    float x = min(c, 1.0) * 255.0;\n"                                              \
+    "    int i = int(min(x, 254.0));\n"                                                 \
+    "    return mix(ramp_at(i, sh), ramp_at(i + 1, sh), x - float(i)) / 255.0 * max(c, 1.0);\n" \
+    "}\n",                                                                              \
+    "    c = vec3(ramped(c.r, 0), ramped(c.g, 8), ramped(c.b, 16));\n")
+
+/* The console's video overlay over a frame already in PQ (fb_present_vulkan.c's
+ * s_post_pvideo, for the 10-bit slot): the film as the title's own bytes are
+ * shown (decoded, at the HUD's white). The colour key is looked for as each
+ * path that fills the slot encodes it: the flip map at the paper white and
+ * at the HUD's, and guest bytes or a converted frame (no tone curve). a and b
+ * as hdr_tone's, b.w the HUD's white / 10,000. */
+#define HDR_PVIDEO_GLSL                                                                 \
+    "#version 450\n"                                                                    \
+    HDR_GLSL_HEAD                                                                       \
+    "layout(set = 0, binding = 0) uniform sampler2D tex0;\n"                            \
+    "layout(set = 0, binding = 1) uniform sampler2D tex1;\n"                            \
+    "layout(push_constant) uniform PC { vec4 rect; vec4 key; vec4 a; vec4 b; } pc;\n"   \
+    "layout(location = 0) in vec2 vUv;\n"                                               \
+    "layout(location = 0) out vec4 outColor;\n"                                         \
+    HDR_TONE_FNS(HDR_STR) "\n"                                                          \
+    "bool near(vec3 c, vec3 k) { return all(lessThan(abs(c - k), vec3(1.1 / 1023.0))); }\n" \
+    "bool keyed(vec3 c, vec3 k) {\n"                                                    \
+    "    float pw = pc.a.y, hud = pc.b.w;\n"                                            \
+    "    vec3 d = hdr_dec(k, pc.a.w), u = k * pow(hud / pw, 1.0 / 2.2);\n"              \
+    "    return near(c, hdr_pq(d * pw, 1.0, vec4(0.0))) || near(c, hdr_pq(d * hud, 1.0, vec4(0.0)))\n" \
+    "        || near(c, hdr_pq(hdr_tone(k, pc.a, pc.b) * pw, pc.a.x * pw, pc.b))\n"     \
+    "        || near(c, hdr_pq(hdr_tone(u, pc.a, pc.b) * pw, pc.a.x * pw, pc.b));\n"    \
+    "}\n"                                                                               \
+    "void main() {\n"                                                                   \
+    "    vec4 c = texture(tex0, vUv);\n"                                                \
+    "    vec2 q = (vUv - pc.rect.xy) / (pc.rect.zw - pc.rect.xy);\n"                    \
+    "    if (all(greaterThanEqual(q, vec2(0.0))) && all(lessThan(q, vec2(1.0)))\n"      \
+    "            && (pc.key.a < 0.5 || keyed(c.rgb, pc.key.rgb)))\n"                    \
+    "        c = vec4(hdr_pq(hdr_dec(texture(tex1, q).rgb, pc.a.w) * pc.b.w, 1.0, vec4(0.0)), 1.0);\n" \
+    "    outColor = c;\n"                                                               \
+    "}\n"
+
+/* A frame of the other kind, shown while no new one comes (HDR switched in
+ * the settings with the title paused): SDR to PQ with its white at the paper
+ * white, or PQ to SDR with the paper white as its white. p.x the paper white
+ * / 10,000, p.y 1 = the sRGB curve. */
+#define HDR_CONV_GLSL_HEAD                                                              \
+    "#version 450\n"                                                                    \
+    HDR_GLSL_HEAD                                                                       \
+    "layout(set = 0, binding = 0) uniform sampler2D tex0;\n"                            \
+    "layout(push_constant) uniform PC { vec4 p; } pc;\n"                                \
+    "layout(location = 0) in vec2 vUv;\n"                                               \
+    "layout(location = 0) out vec4 outColor;\n"                                         \
+    HDR_TONE_FNS(HDR_STR) "\n"
+#define HDR_FROM_SDR_GLSL HDR_CONV_GLSL_HEAD                                            \
+    "void main() {\n"                                                                   \
+    "    outColor = vec4(hdr_pq(hdr_dec(texture(tex0, vUv).rgb, pc.p.y) * pc.p.x, 1.0, vec4(0.0)), 1.0);\n" \
+    "}\n"
+#define HDR_TO_SDR_GLSL HDR_CONV_GLSL_HEAD                                              \
+    "void main() {\n"                                                                   \
+    "    vec3 q = pow(texture(tex0, vUv).rgb, vec3(1.0 / 78.84375));\n"                 \
+    "    vec3 l = pow(max(q - 0.8359375, 0.0) / (18.8515625 - 18.6875 * q), vec3(1.0 / 0.1593017578125));\n" \
+    "    l = vec3(1.6605, -0.1246, -0.0182) * l.r + vec3(-0.5876, 1.1329, -0.1006) * l.g\n" \
+    "      + vec3(-0.0728, -0.0083, 1.1187) * l.b;\n"                                   \
+    "    l = clamp(l / pc.p.x, 0.0, 1.0);\n"                                            \
+    "    l = pc.p.y < 0.5 ? pow(l, vec3(1.0 / 2.2))\n"                                  \
+    "      : mix(l * 12.92, 1.055 * pow(l, vec3(1.0 / 2.4)) - 0.055, greaterThan(l, vec3(0.0031308)));\n" \
+    "    outColor = vec4(l, 1.0);\n"                                                    \
     "}\n"
 
 /* The Vulkan overlay encode (fb_present_vulkan.c): p.x the HUD's white / 10,000. */

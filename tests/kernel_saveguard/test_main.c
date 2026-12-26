@@ -21,6 +21,16 @@
  *   a process that ended with one pending: the next start puts it in place,
  *   or, when it cannot, keeps it in the save history and pending; an older
  *   one is moved to the history, never just removed
+ *   the disk refuses a part of the new file: the old one stays and the
+ *   overlay is told; the part written again, in any order, or a smaller size
+ *   taken instead of a refused one: the new one is in place
+ *   a hook that takes 7 s: a second save, and a delete, wait for the first
+ *   a file deleted by its handle, then its folder: the folder waits for it
+ *   a file kept open and flushed: the way out, or the next start after a
+ *   kill, puts in place what was flushed, not what was written after it
+ *   a file flushed, then refused a later write and closed: what was flushed is
+ *   kept, as if it had stayed open
+ *   a delete or a rename while a newer save waits is of both
  */
 #include "kernel.h"
 #include "kernel_saveguard.h"
@@ -31,6 +41,8 @@
 #if !defined(_WIN32)
 #include <unistd.h>
 #include <dirent.h>
+#include <signal.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #endif
@@ -50,9 +62,11 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va) { (void)xbox_va; return NUL
 #define TITLE "4541005b"
 #define SAVE  "\\Device\\Harddisk0\\Partition1\\UDATA\\" TITLE "\\0123456789AB\\Profile 1"
 #define SAVE2 "\\Device\\Harddisk0\\Partition1\\UDATA\\" TITLE "\\0123456789AB\\Profile 2"
+#define SAVE3 "\\Device\\Harddisk0\\Partition1\\UDATA\\" TITLE "\\0123456789AB\\Profile 3"
 #define SIZE  59904
 
 static int failures, hooks;
+static ULONG kept_share = 1;    /* the share mode of a save that stays open */
 static char g_root[400], g_real[600], g_shadow[600], g_pend[600];
 
 static void check(int ok, const char *what)
@@ -61,7 +75,9 @@ static void check(int ok, const char *what)
     if (!ok) failures++;
 }
 
-static void on_replace(void) { hooks++; }
+static void pause_ms(unsigned ms);
+static unsigned hook_ms;
+static void on_replace(void) { hooks++; if (hook_ms) pause_ms(hook_ms); }
 
 /* share: the title's share mode. A handle kept open while this test looks
  * at the file from outside shares reading (FILE_SHARE_READ), or Windows
@@ -96,7 +112,7 @@ static int save(const char *path, unsigned char fill, int close_it, HANDLE *left
     LARGE_INTEGER at;
     HANDLE h;
 
-    if (open_share(path, 0xC0110000u, XBOX_FILE_OPEN_IF, close_it ? 0 : 1, &h) != 0 || !h)
+    if (open_share(path, 0xC0110000u, XBOX_FILE_OPEN_IF, close_it ? 0 : kept_share, &h) != 0 || !h)
         return 0;
     eof.EndOfFile.QuadPart = SIZE;
     xbox_NtSetInformationFile(h, &ios, &eof, sizeof eof, XboxFileEndOfFileInformation);
@@ -348,6 +364,326 @@ static void pause_ms(unsigned ms)
 #endif
 }
 
+static NTSTATUS write_at(HANDLE h, unsigned char fill, unsigned at0, unsigned len)
+{
+    static unsigned char buf[SIZE];
+    XBOX_IO_STATUS_BLOCK ios;
+    LARGE_INTEGER at;
+    memset(buf, fill, len);
+    at.QuadPart = at0;
+    return xbox_NtWriteFile(h, NULL, NULL, NULL, &ios, buf, len, &at);
+}
+
+static NTSTATUS delete_name(const char *path)
+{
+    XBOX_ANSI_STRING name;
+    XBOX_OBJECT_ATTRIBUTES oa;
+    name.Length = (USHORT)strlen(path);
+    name.MaximumLength = (USHORT)(name.Length + 1);
+    name.Buffer = (PCHAR)path;
+    oa.RootDirectory = NULL;
+    oa.ObjectName = &name;
+    oa.Attributes = 0x40;
+    return xbox_NtDeleteFile(&oa);
+}
+
+/* Another save's close, which tries the waiting ones again. */
+static void other_save(void)
+{
+    static unsigned char v = '0';
+    save(SAVE2, v ^= 1, 1, NULL);
+    xbox_SaveGuardWait(5000);
+    pause_ms(300);
+}
+
+#if !defined(_WIN32)
+/* Every file stops at `bytes` (0: no limit): the disk is full there. */
+static void disk_limit(unsigned bytes)
+{
+    struct rlimit r;
+    signal(SIGXFSZ, SIG_IGN);
+    getrlimit(RLIMIT_FSIZE, &r);
+    r.rlim_cur = bytes ? bytes : r.rlim_max;
+    setrlimit(RLIMIT_FSIZE, &r);
+}
+
+/* A write the full disk refuses. */
+static void refused_at(HANDLE h, unsigned char fill, unsigned at, unsigned len)
+{
+    disk_limit(at);
+    if (write_at(h, fill, at, len) == 0)
+        check(0, "  a write past the limit is refused");
+    disk_limit(0);
+}
+
+static void disk_full(void)
+{
+    char text[400];
+    HANDLE h;
+    int i;
+    XBOX_FILE_END_OF_FILE_INFORMATION eof;
+    XBOX_IO_STATUS_BLOCK ios;
+
+    save(SAVE, 'a', 1, NULL);
+    xbox_SaveGuardWait(5000);
+    check(open_file(SAVE, 0xC0110000u, XBOX_FILE_OVERWRITE_IF, &h) == 0, "the disk fills up during a save");
+    disk_limit(20000);
+    check(write_at(h, 'b', 0, SIZE) == (NTSTATUS)0xC000007F, "  the title is told");
+    disk_limit(0);
+    xbox_NtClose(h);
+    xbox_SaveGuardWait(5000);
+    check(content(g_real) == 'a' && !exists(g_shadow) && !exists(g_pend), "  the previous save stands");
+    check(xbox_SaveGuardProblem(text, sizeof text) > 0 && strstr(text, "previous save is kept") != NULL,
+          "  the overlay is told");
+    printf("    (%s)\n", text);
+
+    check(open_file(SAVE, 0xC0110000u, XBOX_FILE_OPEN_IF, &h) == 0, "the size it asks for is refused");
+    eof.EndOfFile.QuadPart = 2 * SIZE;
+    disk_limit(SIZE);
+    check(xbox_NtSetInformationFile(h, &ios, &eof, sizeof eof, XboxFileEndOfFileInformation) == (NTSTATUS)0xC000007F,
+          "  the title is told");
+    disk_limit(0);
+    write_at(h, 'b', 0, SIZE / 2);
+    xbox_NtClose(h);
+    xbox_SaveGuardWait(5000);
+    check(content(g_real) == 'a', "  the previous save stands");
+
+    check(open_file(SAVE, 0xC0110000u, XBOX_FILE_OPEN_IF, &h) == 0, "refused, then written again in two parts");
+    disk_limit(20000);
+    write_at(h, 'c', 0, SIZE);
+    disk_limit(0);
+    write_at(h, 'c', 0, SIZE / 2);
+    write_at(h, 'c', SIZE / 2, SIZE / 2);
+    xbox_NtClose(h);
+    xbox_SaveGuardWait(5000);
+    check(content(g_real) == 'c' && xbox_SaveGuardProblem(text, sizeof text) == 0,
+          "  the new save is in place, the line gone");
+
+    check(open_file(SAVE, 0xC0110000u, XBOX_FILE_OPEN_IF, &h) == 0, "a size refused, then a smaller one that is not");
+    eof.EndOfFile.QuadPart = SIZE / 2;
+    xbox_NtSetInformationFile(h, &ios, &eof, sizeof eof, XboxFileEndOfFileInformation);
+    eof.EndOfFile.QuadPart = 2 * SIZE;
+    disk_limit(SIZE / 2);
+    check(xbox_NtSetInformationFile(h, &ios, &eof, sizeof eof, XboxFileEndOfFileInformation) == (NTSTATUS)0xC000007F,
+          "  the title is told");
+    disk_limit(0);
+    eof.EndOfFile.QuadPart = SIZE;
+    xbox_NtSetInformationFile(h, &ios, &eof, sizeof eof, XboxFileEndOfFileInformation);
+    write_at(h, 0, 0, SIZE / 2);      /* the rest is zero from the size set */
+    xbox_NtClose(h);
+    xbox_SaveGuardWait(5000);
+    check(content(g_real) == 0 && xbox_SaveGuardProblem(text, sizeof text) == 0, "  the new save is in place");
+
+    check(save(SAVE, 'q', 0, &h), "two parts refused, a good one between them");
+    refused_at(h, 'q', 10000, 10000);
+    write_at(h, 'q', 20000, 20000);
+    refused_at(h, 'q', 40000, 10000);
+    write_at(h, 'q', 10000, 10000);
+    write_at(h, 'q', 40000, 10000);
+    xbox_NtClose(h);
+    xbox_SaveGuardWait(5000);
+    check(content(g_real) == 'q' && xbox_SaveGuardProblem(text, sizeof text) == 0,
+          "  both written again: the new save is in place");
+
+    check(save(SAVE, 'r', 0, &h), "one part refused, written again from its middle");
+    refused_at(h, 'r', 10000, 30000);
+    write_at(h, 'r', 20000, 10000);
+    write_at(h, 'r', 10000, 10000);
+    write_at(h, 'r', 30000, 10000);
+    xbox_NtClose(h);
+    xbox_SaveGuardWait(5000);
+    check(content(g_real) == 'r' && xbox_SaveGuardProblem(text, sizeof text) == 0, "  the new save is in place");
+
+    check(save(SAVE, 's', 0, &h), "the same with its last piece left out");
+    refused_at(h, 's', 10000, 30000);
+    write_at(h, 's', 20000, 10000);
+    write_at(h, 's', 10000, 10000);
+    write_at(h, 's', 30000, 9999);
+    xbox_NtClose(h);
+    xbox_SaveGuardWait(5000);
+    check(content(g_real) == 'r' && xbox_SaveGuardProblem(text, sizeof text) > 0, "  the previous save stands");
+
+    check(save(SAVE, 't', 0, &h), "more refused parts than are kept apart");
+    for (i = 0; i < 12; i++)
+        refused_at(h, 't', 1000 + i * 4000, 1000);
+    for (i = 0; i < 11; i++)
+        write_at(h, 't', 1000 + i * 4000, 1000);
+    xbox_NtClose(h);
+    xbox_SaveGuardWait(5000);
+    check(content(g_real) == 'r', "  one of them left out: the previous save stands");
+    check(save(SAVE, 't', 0, &h), "  the same");
+    for (i = 0; i < 12; i++)
+        refused_at(h, 't', 1000 + i * 4000, 1000);
+    write_at(h, 't', 0, SIZE);
+    xbox_NtClose(h);
+    xbox_SaveGuardWait(5000);
+    check(content(g_real) == 't', "  all of it written again: the new save is in place");
+}
+#endif
+
+#if !defined(_WIN32)
+/* `was` whole and flushed, then a later save of the same open refused. */
+static void flush_then_refused(unsigned char was)
+{
+    XBOX_IO_STATUS_BLOCK ios;
+    HANDLE h;
+    if (!save(SAVE, was, 0, &h))
+        return;
+    xbox_NtFlushBuffersFile(h, &ios);
+    refused_at(h, '?', 20000, SIZE - 20000);
+    xbox_NtClose(h);
+    xbox_SaveGuardWait(5000);
+}
+
+static void flushed_refused(const char *self, const char *root)
+{
+    char text[400];
+    int before;
+
+    save(SAVE, 'u', 1, NULL);
+    xbox_SaveGuardWait(5000);
+    flush_then_refused('v');
+    check(content(g_real) == 'u' && content(g_pend) == 'v' && read_back() == 'v',
+          "a save flushed, a later one refused: the flushed one waits and is read");
+    check(xbox_SaveGuardProblem(text, sizeof text) > 0 && strstr(text, "last stored it") != NULL,
+          "  the overlay says which one is kept");
+    printf("    (%s)\n", text);
+    save(SAVE, 'w', 1, NULL);
+    xbox_SaveGuardWait(5000);
+    check(content(g_real) == 'w' && !exists(g_pend) && xbox_SaveGuardProblem(text, sizeof text) == 0,
+          "  the next save overtakes it");
+
+    check(run_self(self, "fullexit", root) == 0, "the same, then the way out: the child ran");
+    check(content(g_real) == 'x' && !exists(g_pend) && !exists(g_shadow), "  the flushed one is in place");
+
+    delete_name(SAVE);
+    before = hooks;
+    flush_then_refused('y');
+    check(content(g_real) == 'y' && !exists(g_pend) && hooks == before,
+          "the same with no save before: the flushed one is in place at once");
+}
+#endif
+
+static void slow_hook(void)
+{
+    save(SAVE, 'd', 1, NULL);
+    xbox_SaveGuardWait(5000);
+    hook_ms = 7000;
+    save(SAVE, 'e', 1, NULL);
+    save(SAVE, 'f', 1, NULL);
+    hook_ms = 0;
+    xbox_SaveGuardWait(20000);
+    check(content(g_real) == 'f', "two saves in a row, the first held up 7 s: the second one stands");
+    hook_ms = 7000;
+    save(SAVE, 'g', 1, NULL);
+    check(delete_name(SAVE) == 0, "a delete by name right after such a save");
+    hook_ms = 0;
+    xbox_SaveGuardWait(20000);
+    check(!exists(g_real), "  it is gone");
+}
+
+/* A save's file deleted by its handle and at once its folder by name, while
+ * the guard's thread is held up by another save. */
+static void folder_deleted(void)
+{
+    static const char folder[] = "\\Device\\Harddisk0\\Partition1\\UDATA\\" TITLE "\\0123456789AC";
+    XBOX_FILE_DISPOSITION_INFORMATION del;
+    XBOX_IO_STATUS_BLOCK ios;
+    char path[200], host[600];
+    HANDLE h;
+
+    snprintf(path, sizeof path, "%s\\Profile", folder);
+    snprintf(host, sizeof host, "%s" SEP "UDATA" SEP TITLE SEP "0123456789AC", g_root);
+#if defined(_WIN32)
+    CreateDirectoryA(host, NULL);
+#else
+    mkdir(host, 0755);
+#endif
+    save(path, 'a', 1, NULL);
+    save(SAVE, 'a', 1, NULL);
+    xbox_SaveGuardWait(5000);
+    hook_ms = 2000;
+    save(SAVE, 'b', 1, NULL);
+    check(open_file(path, 0xC0110000u, XBOX_FILE_OPEN, &h) == 0, "a save opened to write, deleted by its handle");
+    del.DeleteFile = TRUE;
+    xbox_NtSetInformationFile(h, &ios, &del, sizeof del, XboxFileDispositionInformation);
+    xbox_NtClose(h);
+    check(delete_name(folder) == 0 && !exists(host), "  its folder deleted right after: both are gone");
+    hook_ms = 0;
+    xbox_SaveGuardWait(20000);
+}
+
+static void flushed(const char *self, const char *root)
+{
+    save(SAVE, 'h', 1, NULL);
+    xbox_SaveGuardWait(5000);
+    check(run_self(self, "flushexit", root) == 0, "a save flushed, written on, never closed: the child ran");
+    check(content(g_real) == 'i' && !exists(g_pend), "  the way out puts in place what was flushed");
+    run_self(self, "flushkill", root);
+    check(content(g_real) == 'i' && content(g_pend) == 'j', "killed after the flush: the old one and the flushed one");
+    xbox_SaveGuardEnable(TITLE);
+    check(content(g_real) == 'j' && !exists(g_pend) && !exists(g_shadow), "  the next start puts it in place");
+    check(history_with(g_root, 'i') == 1, "  the one before is in the history");
+}
+
+/* SAVE is `was`, `now` waits beside it. */
+static void make_pending(unsigned char was, unsigned char now)
+{
+    xbox_SaveGuardFailReplace(0);
+    save(SAVE, was, 1, NULL);
+    xbox_SaveGuardWait(5000);
+    xbox_SaveGuardFailReplace(1000);
+    save(SAVE, now, 1, NULL);
+    xbox_SaveGuardWait(5000);
+}
+
+static void pending_deleted(void)
+{
+    XBOX_FILE_DISPOSITION_INFORMATION del;
+    XBOX_IO_STATUS_BLOCK ios;
+    XBOX_ANSI_STRING name;
+    XBOX_OBJECT_ATTRIBUTES oa;
+    HANDLE h;
+    char three[600];
+
+    make_pending('k', 'l');
+    check(content(g_real) == 'k' && content(g_pend) == 'l', "a newer save waits");
+    check(open_file(SAVE, 0x00110000u, XBOX_FILE_OPEN, &h) == 0, "opened to delete, and not deleted");
+    xbox_NtClose(h);
+    check(content(g_real) == 'k' && content(g_pend) == 'l', "  both are there still");
+    check(open_file(SAVE, 0x00110000u, XBOX_FILE_OPEN, &h) == 0, "deleted by its handle");
+    del.DeleteFile = TRUE;
+    xbox_NtSetInformationFile(h, &ios, &del, sizeof del, XboxFileDispositionInformation);
+    xbox_NtClose(h);
+    check(!exists(g_real) && !exists(g_pend), "  both are gone");
+    xbox_SaveGuardFailReplace(0);
+    other_save();
+    check(!exists(g_real), "  and stay so after another save");
+
+    make_pending('m', 'n');
+    check(delete_name(SAVE) == 0 && !exists(g_real) && !exists(g_pend), "deleted by name: both are gone");
+    xbox_SaveGuardFailReplace(0);
+    other_save();
+    check(!exists(g_real) && delete_name(SAVE) != 0, "  and stay so after another save");
+
+    make_pending('o', 'p');
+    snprintf(three, sizeof three, "%s", g_real);
+    three[strlen(three) - 1] = '3';
+    check(open_file(SAVE, 0x00110000u, XBOX_FILE_OPEN, &h) == 0, "renamed");
+    name.Buffer = (PCHAR)SAVE3;
+    name.Length = (USHORT)strlen(SAVE3);
+    name.MaximumLength = (USHORT)(name.Length + 1);
+    oa.RootDirectory = NULL;
+    oa.ObjectName = &name;
+    oa.Attributes = 0x40;
+    check(xbox_RenameFileByHandle(h, &oa, TRUE) == 0, "  by its handle");
+    xbox_NtClose(h);
+    xbox_SaveGuardFailReplace(0);
+    other_save();
+    check(!exists(g_real) && !exists(g_pend) && content(three) == 'p',
+          "  the newer one is in place under the new name, none under the old");
+}
+
 int main(int argc, char **argv)
 {
     char root[400], cmd[1200], what[120], text[400];
@@ -374,6 +710,29 @@ int main(int argc, char **argv)
         fflush(NULL);
         _exit(0);
     }
+    if (argc == 3 && !strncmp(argv[1], "flush", 5)) {
+        /* Written and flushed, a part written after it, never closed. */
+        int kill = !strcmp(argv[1] + 5, "kill");
+        XBOX_IO_STATUS_BLOCK ios;
+        setup(argv[2]);
+        kept_share = 0;               /* as a title opens it: the guard's copy is to work all the same */
+        if (!save(SAVE, kill ? 'j' : 'i', 0, &h))
+            return 1;
+        xbox_NtFlushBuffersFile(h, &ios);
+        write_at(h, '?', 0, SIZE / 2);
+        fflush(NULL);
+        if (kill)
+            _exit(0);
+        exit(0);
+    }
+#if !defined(_WIN32)
+    if (argc == 3 && !strcmp(argv[1], "fullexit")) {
+        setup(argv[2]);
+        flush_then_refused('x');
+        fflush(NULL);
+        exit(0);
+    }
+#endif
     if (argc == 3 && !strcmp(argv[1], "quit")) {
         /* A save, then the process ends at once, the ordinary way. */
         setup(argv[2]);
@@ -553,6 +912,15 @@ int main(int argc, char **argv)
             check(0, "a save deleted on close opens");
         }
     }
+
+#if !defined(_WIN32)
+    disk_full();
+    flushed_refused(argv[0], root);
+#endif
+    slow_hook();
+    folder_deleted();
+    flushed(argv[0], root);
+    pending_deleted();
 
     printf("%s (%d failed)\n", failures ? "FAIL" : "PASS", failures);
     return failures ? 1 : 0;

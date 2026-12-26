@@ -15,6 +15,18 @@ from typing import Dict, Optional
 from . import config
 
 
+def _tool_hash() -> str:
+    """A hash of the disassembler's own source, so a cached result is not
+    reused after the disassembler changes (a game regenerating against a new
+    toolkit would otherwise keep the old functions.json silently)."""
+    h = hashlib.sha256()
+    here = Path(__file__).resolve().parent
+    for f in sorted(here.glob("*.py")):
+        h.update(f.name.encode())
+        h.update(f.read_bytes())
+    return h.hexdigest()
+
+
 class AnalysisCache:
     """
     SHA-256 based cache for disassembly results.
@@ -120,6 +132,9 @@ class AnalysisCache:
         if cache is None:
             return False
 
+        if cache.get("tool_hash") != _tool_hash():
+            return False
+
         # Check XBE hash
         current_hash = self._hash_file(xbe_path)
         if cache.get("xbe_hash") != current_hash:
@@ -164,6 +179,7 @@ class AnalysisCache:
 
         cache_data = {
             "version": config.CACHE_VERSION,
+            "tool_hash": _tool_hash(),
             "xbe_hash": self._hash_file(xbe_path),
             "json_hash": self._hash_file(analysis_json_path),
             "text_only": text_only,

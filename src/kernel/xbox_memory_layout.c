@@ -22,7 +22,9 @@
 #include "memscan.h"          /* RECOMP_DEBUG=memscan */
 #include "apu/apu_wav.h"  /* the watchdog finalises the WAV dump */
 #include "xbox_crash.h"
+#include "xbox_seh.h"
 #include "nvr/nvr_capture.h"
+#include "nv2a_backend_common.h"   /* nv2a_mem_alias_map */
 #include "platform/host_time.h"
 #include "platform/lockstep.h"
 #include "platform/timeline_trace.h"   /* RECOMP_TRACE=timeline */
@@ -38,26 +40,20 @@
 #include <unistd.h>   /* _exit */
 #endif
 
-/* XBE header field offsets (per xboxdevwiki.net/Xbe) */
-#define XBE_MAGIC_OFFSET        0x0000
-#define XBE_BASE_ADDR_OFFSET    0x0104
-#define XBE_HEADER_SIZE_OFFSET  0x0108
-#define XBE_SECTION_COUNT_OFFSET 0x011C
-#define XBE_SECTION_HEADERS_OFFSET 0x0120
-#define XBE_TLS_ADDR_OFFSET     0x012C
-
-/* XBE section header layout (56 bytes each) */
-#define SECTHDR_FLAGS       0x00
-#define SECTHDR_VA          0x04
-#define SECTHDR_VSIZE       0x08
-#define SECTHDR_RAW_OFFSET  0x0C
-#define SECTHDR_RAW_SIZE    0x10
-#define SECTHDR_NAME_ADDR   0x14
-#define SECTHDR_SIZE        56
+#include "xbe_image.h"
 
 static void *g_memory_base = NULL;
 static size_t g_memory_size = 0;
 static ptrdiff_t g_memory_offset = 0;  /* actual_base - XBOX_BASE_ADDRESS */
+
+/* The lockstep trace's default state: the title's globals (lockstep.h).
+ * Nothing without RECOMP_DEBUG=lockstep. */
+static void layout_section_loaded(void *ctx, const char *name, uint32_t va, uint32_t vsize)
+{
+    (void)ctx;
+    if (!strcmp(name, ".data") || !strcmp(name, ".bss"))
+        xbox_LockstepDefaultRange(va, vsize, name);
+}
 
 /* Actual mapped RAM for this run; see the header. Default retail 64 MB. */
 size_t g_xbox_total_ram = XBOX_TOTAL_RAM;
@@ -92,6 +88,7 @@ static void *g_mirror_views[XBOX_NUM_MIRRORS] = {0};
  * whole range first, then carving views out of ground we hold, removes the
  * question. */
 static void *g_span_base = NULL;
+static void rsv_reset(void);
 static size_t g_span_size = 0;
 static void *g_tiled_view = NULL;
 
@@ -139,6 +136,138 @@ static void *g_flash_memory = NULL;
  * twice. See the tiled aperture below for why that matters.
  */
 static HANDLE g_contig_mapping = NULL;
+
+/* RECOMP_DEBUG=mem_alias=1: the contiguous window and the tiled aperture show
+ * RAM's own pages, as on the console, wherever this runtime does not keep
+ * something of its own at that RAM address.
+ *
+ * On the console physical page P is one page whichever way it is reached:
+ * 0x80000000 + P (MmAllocateContiguousMemory's window), 0xF0000000 + P (the
+ * tiled aperture) and the NV2A's DMA offset P [verified: xemu nv_dma_map
+ * masks a DMA address to 27 bits and reads guest RAM there; the kernel's
+ * window is a mapping of that same RAM]. This runtime keeps the window as
+ * separate storage (below: the XBE image is loaded at its VAs in RAM, which
+ * are physical numbers here, so a window over all of RAM would put pinned
+ * pools on the image). The renderers meanwhile read a zeta, and compare
+ * render targets, through the low 27 bits of the resolved address, in RAM:
+ * a colour target drawn in the window and bound as zeta at the same offset
+ * (Wreckless's mission, draw 751 then 752 at 0x009B8000) tested against RAM's
+ * bytes, zeros, where the console tests against the colour's pixels.
+ *
+ * So the window is laid out in 64 KB pieces (Windows maps views at that
+ * granularity), each either a view of RAM at the same offset (aliased) or of
+ * the window's own section (kept apart):
+ *   kept apart  [0, image end)         page 0, the TIB, the XBE image: the
+ *                                       kernel's own low pages on the console
+ *   aliased     [image end, region)     RAM nothing here uses (ALIAS_GAP)
+ *   kept apart  [region, heap base)     the toolkit region and main stack
+ *   aliased     [heap base, 64 MB)      shared with the heap (ALIAS_SHARED)
+ * The contiguous arena places blocks in aliased pages first (from the top,
+ * as the console's kernel does, so the heap below and the arena above meet
+ * in the middle: g_alias_floor), and only then in pages kept apart. A heap
+ * page is then its own physical number (MmGetPhysicalAddress identity), the
+ * window shows the same bytes, and a GPU offset reaches them through RAM or
+ * the window alike. Off by default (ANTBOX.md, "Memory aliasing"). */
+#define ALIAS_UNIT   0x10000u
+#define ALIAS_UNITS  (XBOX_CONTIG_SIZE / ALIAS_UNIT)
+enum { ALIAS_APART = 0, ALIAS_GAP = 1, ALIAS_SHARED = 2 };
+static int      g_mem_alias;                /* the layout is aliased */
+static uint8_t  g_alias_cls[ALIAS_UNITS];   /* per 64 KB of the window */
+static void    *g_alias_views[16];          /* the pieces, for teardown */
+static int      g_alias_nviews;
+/* The shared area's split: the heap's bump pointer stays below this, the
+ * arena's aliased blocks at or above it (bytes; set under both locks). */
+static volatile uint32_t g_alias_floor;
+
+int xbox_MemAliasOn(void)
+{
+    return g_mem_alias;
+}
+
+/* 1 when physical page pa (below 64 MB) is the same bytes through RAM and the
+ * window; 0 when the window keeps its own there, or aliasing is off. */
+int xbox_MemAliasPage(uint32_t pa)
+{
+    return g_mem_alias && pa < XBOX_CONTIG_SIZE
+        && g_alias_cls[pa / ALIAS_UNIT] != ALIAS_APART;
+}
+
+/* Decide the pieces (see above). Called once RAM's own layout is known: the
+ * image end, the toolkit region and the heap base. 0 when aliasing is off or
+ * cannot be laid out (RAM smaller than the window, or no heap below 64 MB). */
+static int alias_plan(void)
+{
+    const char *e = recomp_env(RENV_MEM_ALIAS);
+    uint32_t img, region, heap, u;
+
+    if (!e || e[0] != '1' || e[1])
+        return 0;
+    img = (g_xbox_image_hi + ALIAS_UNIT - 1) & ~(ALIAS_UNIT - 1);
+    if (img < ALIAS_UNIT)
+        img = ALIAS_UNIT;
+    region = g_xbox_region_base & ~(ALIAS_UNIT - 1);
+    heap = (XBOX_HEAP_BASE + ALIAS_UNIT - 1) & ~(ALIAS_UNIT - 1);
+    if (g_memory_size < XBOX_CONTIG_SIZE
+            || heap >= XBOX_CONTIG_SIZE - XBOX_GPU_INSTANCE_DEFAULT) {
+        fprintf(stderr, "  mem_alias: not laid out (RAM %zu MB, heap base"
+                " 0x%08X); the window stays separate\n",
+                g_memory_size >> 20, heap);
+        return 0;
+    }
+    for (u = 0; u < ALIAS_UNITS; u++) {
+        uint32_t p = u * ALIAS_UNIT;
+        g_alias_cls[u] = p < img ? ALIAS_APART
+                       : p < region ? ALIAS_GAP
+                       : p < heap ? ALIAS_APART : ALIAS_SHARED;
+    }
+    /* The GPU instance memory at the top of the window (MmClaimGpuInstance-
+     * Memory) is the arena's from the start: the heap stays below it. */
+    g_alias_floor = XBOX_CONTIG_SIZE - XBOX_GPU_INSTANCE_DEFAULT;
+    fprintf(stderr, "  mem_alias: window aliases RAM at 0x%08X-0x%08X and"
+            " 0x%08X-0x%08X; kept apart below 0x%08X and at 0x%08X-0x%08X\n",
+            img, region, heap, XBOX_CONTIG_SIZE, img, region, heap);
+    return 1;
+}
+
+static void *layout_map_view_at(HANDLE mapping, uint64_t offset, size_t size,
+                                void *addr);
+
+/* Map [native, native + size) as the window's pieces: RAM where aliased, the
+ * window's own section where not. The host address, or NULL with nothing
+ * left mapped. */
+static void *alias_map_pieces(uintptr_t native, size_t size)
+{
+    int first = g_alias_nviews;
+    uint32_t u0 = 0, units = (uint32_t)(size / ALIAS_UNIT);
+
+    while (u0 < units) {
+        int ali = g_alias_cls[u0] != ALIAS_APART;
+        uint32_t u1 = u0 + 1;
+        void *v;
+        while (u1 < units && (g_alias_cls[u1] != ALIAS_APART) == ali)
+            u1++;
+        v = g_alias_nviews < (int)(sizeof g_alias_views / sizeof g_alias_views[0])
+          ? layout_map_view_at(ali ? g_mapping_handle : g_contig_mapping,
+                               (uint64_t)u0 * ALIAS_UNIT,
+                               (size_t)(u1 - u0) * ALIAS_UNIT,
+                               (void *)(native + (uintptr_t)u0 * ALIAS_UNIT))
+          : NULL;
+        if (v != (void *)(native + (uintptr_t)u0 * ALIAS_UNIT)) {
+            fprintf(stderr, "  mem_alias: piece 0x%08X+0x%X at %p failed"
+                    " (error %lu)\n", u0 * ALIAS_UNIT, (u1 - u0) * ALIAS_UNIT,
+                    (void *)(native + (uintptr_t)u0 * ALIAS_UNIT),
+                    (unsigned long)GetLastError());
+            if (v)
+                UnmapViewOfFile(v);
+            while (g_alias_nviews > first)
+                UnmapViewOfFile(g_alias_views[--g_alias_nviews]);
+            return NULL;
+        }
+        g_alias_views[g_alias_nviews++] = v;
+        u0 = u1;
+    }
+    return (void *)native;
+}
 
 /* Windows: one reservation for the whole guest address space.
  *
@@ -254,17 +383,24 @@ static void win_settle_placeholders(void)
 /* Map a view of `mapping` at a fixed host address. On Windows, inside the
  * reserved window, the view replaces the placeholder there. Elsewhere this is
  * the MapViewOfFileEx call it always was. */
-static void *layout_map_view(HANDLE mapping, size_t size, void *addr)
+static void *layout_map_view_at(HANDLE mapping, uint64_t offset, size_t size,
+                                void *addr)
 {
 #if defined(_WIN32)
     if (win_in_window((uintptr_t)addr, size)) {
         win_split_placeholder((uintptr_t)addr, size);
-        return s_MapViewOfFile3(mapping, GetCurrentProcess(), addr, 0, size,
+        return s_MapViewOfFile3(mapping, GetCurrentProcess(), addr, offset, size,
                                 MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE,
                                 NULL, 0);
     }
 #endif
-    return MapViewOfFileEx(mapping, FILE_MAP_ALL_ACCESS, 0, 0, size, addr);
+    return MapViewOfFileEx(mapping, FILE_MAP_ALL_ACCESS, (DWORD)(offset >> 32),
+                           (DWORD)offset, size, addr);
+}
+
+static void *layout_map_view(HANDLE mapping, size_t size, void *addr)
+{
+    return layout_map_view_at(mapping, 0, size, addr);
 }
 
 /* Commit zeroed read-write memory at a fixed host address. Same split as
@@ -1015,6 +1151,11 @@ static int posix_mmio_fault(void *ucv, uintptr_t fault)
 int xbox_PosixMmioFault(void *ucv, uintptr_t fault)
 {
     int r = posix_mmio_fault(ucv, fault);
+    /* RECOMP_SEH=2: a fault of lifted code on a guest address no device
+     * claimed becomes a guest exception (xbox_seh.c). Every title's handler
+     * already calls this first, so none needs changing; off by default. */
+    if (!r)
+        r = xbox_SehPosixFaultAt(ucv, fault);
     if (!r)
         recomp_icall_trace_publish();
     return r;
@@ -2058,7 +2199,7 @@ int xbox_Nv2aWakeStats(char *buf, size_t n)
  * mission. Napping 1 ms between methods and 20 us (some 70 on Linux) while
  * in one made every such kick wait out a nap: 75% of the executor's time,
  * the mission at 20 fps and slower the more there was to draw [verified:
- * gdb samples of the executor, work/runs/prof3 in wreckless-recomp]. So it
+ * gdb samples of the executor]. So it
  * polls without sleeping while a method runs, keeps polling a little while
  * after one ends (they come in runs), and otherwise sleeps on an event that
  * the next method's start sets. */
@@ -2217,14 +2358,47 @@ int xbox_PvideoFrame(struct xbox_pvideo_frame *f)
  * same way. */
 static HANDLE g_ke_tick_thread;
 
+/* A KSYSTEM_TIME as the console's clock interrupt writes it: High2Time,
+ * LowPart, then High1Time, so a reader that loops "High1, Low, until High1 ==
+ * High2" never takes a torn value [NT KeQueryInterruptTime / KiUpdateSystemTime
+ * order; ReactOS, idea only]. */
+extern ptrdiff_t g_xbox_mem_offset;   /* defined below */
+
+static void ksystem_time_store(uint32_t va, uint64_t t)
+{
+    volatile uint32_t *p = (volatile uint32_t *)((uintptr_t)va + g_xbox_mem_offset);
+    p[2] = (uint32_t)(t >> 32);
+#if defined(_MSC_VER) && !defined(__clang__)
+    _ReadWriteBarrier();
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+    p[0] = (uint32_t)t;
+#if defined(_MSC_VER) && !defined(__clang__)
+    _ReadWriteBarrier();
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+    p[1] = (uint32_t)(t >> 32);
+}
+
+void xbox_KeTimeDataUpdate(void)
+{
+    /* One reading for the tick and the interrupt time (kernel_hal.c: the
+     * count already carries the guest clock's skew, or lockstep's clock). */
+    uint64_t ms = xbox_GuestClockMs();
+    LARGE_INTEGER st;
+
+    ksystem_time_store(XBOX_KERNEL_DATA_BASE + KDATA_INTERRUPT_TIME, ms * 10000u);
+    xbox_KeQuerySystemTime(&st);
+    ksystem_time_store(XBOX_KERNEL_DATA_BASE + KDATA_SYSTEM_TIME, (uint64_t)st.QuadPart);
+    *(volatile uint32_t *)((uintptr_t)(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT)
+                           + g_xbox_mem_offset) = (uint32_t)ms;
+}
+
 static void ke_tick_store(void)
 {
-    /* GetTickCount() shares the millisecond unit, so the rate matches. */
-    /* Under lockstep the count is its clock already (kernel_hal.c). */
-    *(volatile uint32_t *)((uintptr_t)(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT)
-                           + g_memory_offset) =
-        xbox_GuestTickCount()
-        + (xbox_LockstepMode() > 0 ? 0u : (uint32_t)(xbox_GuestSkewNs() / 1000000u));
+    xbox_KeTimeDataUpdate();
 }
 
 static DWORD WINAPI ke_tick_thread(LPVOID param)
@@ -2237,9 +2411,10 @@ static DWORD WINAPI ke_tick_thread(LPVOID param)
         /* PTIMER's TIME, on the clock the alarm is checked on: D3D reads it
          * to place its alarms (nv2a_ptimer.h). Here for KeTickCount's
          * reason: every millisecond, whatever the GPU is doing. */
-        if (g_nv2a_memory && xbox_PtimerOn())
-            xbox_PtimerPublish((volatile uint8_t *)g_nv2a_memory,
-                               xbox_GuestNowNs());
+        if (g_nv2a_memory && xbox_PtimerOn()) {
+            xbox_PtimerPublishNow();
+            xbox_PtimerWatch();
+        }
         tl0 = xbox_TlNow();
         xbox_GuestSleepNs(1000000u);
         /* RECOMP_TRACE=timeline: each wake, arg how late past its
@@ -2777,6 +2952,122 @@ jmp_buf *recomp_setjmp_slot(uint32_t buf_va)
     return &s_jmp[s_jmp_used++].native;
 }
 
+/* The SEH half of the CRT's longjmp, which the native jump skips (the
+ * guest's own longjmp body never runs when a native slot answers). Without
+ * it a longjmp out of a __try left fs:[0] on a dead frame and never ran the
+ * __finally blocks between. As MSVC's longjmp does [guess: the x86 CRT's
+ * longjmp, as Xrecomp reads it; not checked against an Xbox title]:
+ *   - global: if the buffer's registration (+0x18) is not the chain head,
+ *     RtlUnwind to it -- every frame above runs its unwind handler;
+ *   - local: in the setjmp caller's own frame, the try levels entered after
+ *     the setjmp: a _setjmp3 buffer ('VC20' cookie at +0x20) names an
+ *     unwind function (+0x24) called with the buffer; otherwise EH3's
+ *     _local_unwind2 down to the saved try level (+0x1C).
+ * A registration that is not on the chain is a buffer whose frame is gone:
+ * nothing is unwound. Ported from MisterAlex95/Xrecomp 2127f534
+ * src/kernel/xbox_seh.c xbox_SehLongjmpUnwind (MIT, sweep L208, 176bb805). */
+#define JB_EBP          0x00u
+#define JB_EIP          0x14u
+#define JB_REGISTRATION 0x18u
+#define JB_TRYLEVEL     0x1Cu
+#define JB_COOKIE       0x20u
+#define JB_UNWINDFUNC   0x24u
+#define JB_VC20         0x56433230u
+#define JB_MAX_FRAMES   256
+
+typedef void (*jb_guest_fn)(void);
+jb_guest_fn recomp_lookup(uint32_t xbox_va);
+jb_guest_fn recomp_lookup_manual(uint32_t xbox_va);
+
+#define JB32(va) (*(uint32_t *)((uintptr_t)(uint32_t)(va) + g_memory_offset))
+
+static int jb_on_chain(uint32_t reg)
+{
+    uint32_t r = JB32(g_fs_base);
+    int n;
+    for (n = 0; n < JB_MAX_FRAMES && r && r != XBOX_SEH_END_OF_CHAIN; n++) {
+        if (r == reg)
+            return 1;
+        r = JB32(r);
+    }
+    return 0;
+}
+
+/* Guest code at va, cdecl, nargs dwords, with the frame's ebp. */
+static int jb_call_guest(uint32_t va, const uint32_t *args, int nargs, uint32_t ebp)
+{
+    jb_guest_fn fn = va ? recomp_lookup_manual(va) : NULL;
+    uint32_t esp0 = g_esp, ebp0 = g_ebp, seh_ebp0 = g_seh_ebp;
+    int i;
+
+    if (!fn && va)
+        fn = recomp_lookup(va);
+    if (!fn)
+        return 0;
+    for (i = nargs - 1; i >= 0; i--) {
+        g_esp -= 4;
+        JB32(g_esp) = args[i];
+    }
+    g_esp -= 4;
+    JB32(g_esp) = 0;                        /* return address */
+    g_ebp = g_seh_ebp = ebp;
+    fn();
+    g_esp = esp0;
+    g_ebp = ebp0;
+    g_seh_ebp = seh_ebp0;
+    return 1;
+}
+
+static void jb_local_unwind2(uint32_t reg, uint32_t stop)
+{
+    uint32_t scope = JB32(reg + 8);
+    int guard;
+
+    for (guard = 0; guard < JB_MAX_FRAMES; guard++) {
+        uint32_t tl = JB32(reg + 0xC), ent;
+
+        if (tl == 0xFFFFFFFFu || tl == stop || tl > 0xFFFFu)
+            break;
+        ent = scope + tl * 12u;
+        JB32(reg + 0xC) = JB32(ent);        /* the enclosing level first */
+        if (JB32(ent + 4))
+            continue;                       /* an __except: nothing to run */
+        if (!jb_call_guest(JB32(ent + 8), NULL, 0, reg + 0x10)) {
+            fprintf(stderr, "  [SEH] longjmp: __finally 0x%08X of frame 0x%08X"
+                            " is not lifted; skipped\n", JB32(ent + 8), reg);
+            fflush(stderr);
+        }
+    }
+}
+
+void recomp_longjmp_unwind(uint32_t buf)
+{
+    uint32_t reg, head;
+
+    if (!g_fs_base)
+        return;
+    reg  = JB32(buf + JB_REGISTRATION);
+    head = JB32(g_fs_base);
+    if (reg != head) {
+        if (reg != XBOX_SEH_END_OF_CHAIN && !jb_on_chain(reg))
+            return;
+        xbox_SehUnwind(reg == XBOX_SEH_END_OF_CHAIN ? 0 : reg, 0, JB32(buf + JB_EIP));
+        JB32(g_fs_base) = reg;
+    }
+    if (reg == 0 || reg == XBOX_SEH_END_OF_CHAIN)
+        return;
+    if (JB32(buf + JB_COOKIE) == JB_VC20) {
+        uint32_t fn = JB32(buf + JB_UNWINDFUNC);
+        if (fn && !jb_call_guest(fn, &buf, 1, JB32(buf + JB_EBP))) {
+            fprintf(stderr, "  [SEH] longjmp: unwind function 0x%08X is not lifted;"
+                            " the setjmp caller's try levels are not unwound\n", fn);
+            fflush(stderr);
+        }
+        return;
+    }
+    jb_local_unwind2(reg, JB32(buf + JB_TRYLEVEL));
+}
+
 int recomp_guest_longjmp(uint32_t buf_va, uint32_t value)
 {
     const uint8_t *mem = (const uint8_t *)g_memory_offset;
@@ -2785,6 +3076,9 @@ int recomp_guest_longjmp(uint32_t buf_va, uint32_t value)
     for (i = s_jmp_used - 1; i >= 0; i--) {
         if (s_jmp[i].buf_va != buf_va)
             continue;
+
+        /* The SEH frames the jump abandons, before the registers move. */
+        recomp_longjmp_unwind(buf_va);
 
         /* The callee-saved registers and the stack, exactly as the CRT's
          * longjmp restores them: esp is the setjmp-time esp plus the return
@@ -2826,15 +3120,21 @@ int recomp_guest_longjmp(uint32_t buf_va, uint32_t value)
 #define RECOMP_EH_ANCHORS 64
 
 typedef struct {
-    uint32_t frame_va;
-    jmp_buf  native;
+    uint32_t        frame_va;
+    const uint32_t *targets;   /* __except blocks (EH3), 0-terminated; NULL: C++ */
+    int             fault_depth;
+    jmp_buf         native;
 } recomp_eh_anchor_slot;
 
 static RECOMP_TLS recomp_eh_anchor_slot s_eh[RECOMP_EH_ANCHORS];
 static RECOMP_TLS int                   s_eh_used;
 RECOMP_TLS uint32_t g_eh_target;
+/* Host-fault trampolines this thread is inside (xbox_seh.c, RECOMP_SEH=2).
+ * A resume out of one leaves its saved context behind, so each anchor
+ * records the depth it was taken at and a resume puts it back. */
+RECOMP_TLS int g_seh_fault_depth;
 
-jmp_buf *recomp_eh_anchor(uint32_t frame_va)
+jmp_buf *recomp_seh_anchor(uint32_t frame_va, const uint32_t *targets)
 {
     while (s_eh_used > 0 && s_eh[s_eh_used - 1].frame_va <= frame_va)
         s_eh_used--;                      /* dead frames, or this one re-armed */
@@ -2843,8 +3143,32 @@ jmp_buf *recomp_eh_anchor(uint32_t frame_va)
         memmove(&s_eh[0], &s_eh[1], sizeof(s_eh[0]) * (RECOMP_EH_ANCHORS - 1));
         s_eh_used = RECOMP_EH_ANCHORS - 1;
     }
-    s_eh[s_eh_used].frame_va = frame_va;
+    s_eh[s_eh_used].frame_va    = frame_va;
+    s_eh[s_eh_used].targets     = targets;
+    s_eh[s_eh_used].fault_depth = g_seh_fault_depth;
     return &s_eh[s_eh_used++].native;
+}
+
+jmp_buf *recomp_eh_anchor(uint32_t frame_va)
+{
+    return recomp_seh_anchor(frame_va, NULL);
+}
+
+/* An EH3 anchor resumes only at one of its own __except blocks. Anchors are
+ * never disarmed when their function returns -- the next one at or above the
+ * same address replaces them -- so a jump that names a frame whose function
+ * took no anchor (or another function's frame at the same address) must not
+ * reach a dead jmp_buf. */
+static int eh_anchor_takes(const recomp_eh_anchor_slot *a, uint32_t target)
+{
+    const uint32_t *t;
+
+    if (!a->targets)
+        return 1;
+    for (t = a->targets; *t; t++)
+        if (*t == target)
+            return 1;
+    return 0;
 }
 
 int (recomp_eh_continue)(uint32_t target, uint32_t frame_va)
@@ -2854,12 +3178,15 @@ int (recomp_eh_continue)(uint32_t target, uint32_t frame_va)
     for (i = s_eh_used - 1; i >= 0; i--) {
         if (s_eh[i].frame_va != frame_va)
             continue;
+        if (!eh_anchor_takes(&s_eh[i], target))
+            break;
         /* g_esp was already reloaded from the frame by the lifted
          * _JumpToContinuation (and written back); ebp is a C local, so hand
          * it over too. */
         g_seh_ebp   = g_ebp;
         g_eh_target = target;
         s_eh_used   = i + 1;
+        g_seh_fault_depth = s_eh[i].fault_depth;
         longjmp(s_eh[i].native, 1);
     }
     fprintf(stderr, "  [EH] no anchor for frame 0x%08X (continuation 0x%08X)\n",
@@ -3853,7 +4180,16 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
              * base + 0xFD000000, where the NV2A aperture goes (BO-236). */
             extern void xbox_compat_guest_window(void *lo, size_t size);
             const size_t win = (size_t)1 << 32;
-            g_span_base = VirtualAlloc(NULL, win, MEM_RESERVE, PAGE_NOACCESS);
+            /* Twice that: the 4 GB past the window stay reserved and
+             * inaccessible for good. Lifted code forms base + a 32-bit
+             * address + a displacement in 64 bits, so an access near the
+             * top of the guest space (a dword at 0xFFFFFFFE, a negative
+             * index the guest's wrap would have caught) lands past the
+             * window -- on whatever the host mapped there, silently. Now
+             * it faults (CaiusCodes 393ebe20, Unlicense/MIT; sweep L394).
+             * Address space only: nothing is committed. Windows reserves
+             * through win_reserve_guest_window and has no guard yet. */
+            g_span_base = VirtualAlloc(NULL, 2 * win, MEM_RESERVE, PAGE_NOACCESS);
             if (g_span_base)
                 xbox_compat_guest_window(g_span_base, win);
         }
@@ -3994,22 +4330,13 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
      * section info from this region.
      */
     {
-        /* XBE header size is at file offset 0x0108 (SizeOfImageHeader) */
-        DWORD header_size = 0;
-        if (xbe_size >= 0x10C) {
-            header_size = *(const DWORD *)(xbe + 0x0108);
-        }
-        if (header_size == 0 || header_size > 0x10000)
-            header_size = 0x1000;  /* fallback: 4KB */
-        if (header_size > xbe_size)
-            header_size = (DWORD)xbe_size;
-        memcpy(XBOX_VA(XBOX_BASE_ADDRESS), xbe, header_size);
-        fprintf(stderr, "  XBE header: %u bytes at %p (Xbox VA 0x%08X)\n",
-                header_size, XBOX_VA(XBOX_BASE_ADDRESS), XBOX_BASE_ADDRESS);
+        xbe_load_info hi = { 0 };
+        hi.verbose = 1;
+        xbe_load_header(xbe, xbe_size, (uintptr_t)g_memory_offset, &hi);
         /* The utility drive's cluster size lives in the init flags; the
          * file layer reports it for the cache partitions. */
-        if (xbe_size >= 0x128)
-            xbox_file_set_init_flags(*(const DWORD *)(xbe + 0x0124));
+        if (hi.have_init_flags)
+            xbox_file_set_init_flags(hi.init_flags);
     }
 
     /*
@@ -4027,116 +4354,28 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
      * - DOLBY, BINK, XTIMAGE, etc.
      */
     {
-        DWORD base_addr = *(const DWORD *)(xbe + XBE_BASE_ADDR_OFFSET);
-        DWORD num_sections = *(const DWORD *)(xbe + XBE_SECTION_COUNT_OFFSET);
-        DWORD sect_headers_va = *(const DWORD *)(xbe + XBE_SECTION_HEADERS_OFFSET);
-        DWORD sect_headers_off = sect_headers_va - base_addr;
-        int sections_loaded = 0;
-        /* The certificate's title name (UTF-16, 40 chars at +0x0C), for
-         * the framebuffer window's title bar. */
-        DWORD cert_off = *(const DWORD *)(xbe + 0x118) - base_addr;
-        if (cert_off + 0x0C + 80 <= xbe_size) {
+        xbe_load_info li = { 0 };
+        li.verbose = 1;
+        li.image_lo = g_xbox_image_lo;
+        li.image_hi = g_xbox_image_hi;
+        li.code_lo = g_xbox_code_lo;
+        li.code_hi = g_xbox_code_hi;
+        xbe_load_sections(xbe, xbe_size, (uintptr_t)g_memory_offset, XBOX_TOTAL_RAM, &li,
+                          layout_section_loaded, NULL);
+        g_xbox_image_lo = li.image_lo;
+        g_xbox_image_hi = li.image_hi;
+        g_xbox_code_lo = li.code_lo;
+        g_xbox_code_hi = li.code_hi;
+        if (li.title) {
             extern void xbox_FramebufferWindowSetTitle(const uint16_t *, int);
-            xbox_FramebufferWindowSetTitle(
-                (const uint16_t *)(xbe + cert_off + 0x0C), 40);
+            xbox_FramebufferWindowSetTitle(li.title, 40);
         }
-        int sections_short = 0;
-        size_t total_bytes = 0;
-
-        fprintf(stderr, "  XBE sections: %u (headers at file offset 0x%08X)\n",
-                num_sections, sect_headers_off);
-
-        for (DWORD si = 0; si < num_sections; si++) {
-            if (sect_headers_off + (si + 1) * SECTHDR_SIZE > xbe_size) break;
-
-            const uint8_t *sh = xbe + sect_headers_off + si * SECTHDR_SIZE;
-            DWORD sec_va       = *(const DWORD *)(sh + SECTHDR_VA);
-            DWORD sec_vsize    = *(const DWORD *)(sh + SECTHDR_VSIZE);
-            DWORD sec_raw_off  = *(const DWORD *)(sh + SECTHDR_RAW_OFFSET);
-            DWORD sec_raw_size = *(const DWORD *)(sh + SECTHDR_RAW_SIZE);
-            DWORD sec_name_va  = *(const DWORD *)(sh + SECTHDR_NAME_ADDR);
-
-            /* Read section name from XBE header */
-            const char *sec_name = "?";
-            DWORD name_off = sec_name_va - base_addr;
-            if (name_off < xbe_size && name_off + 8 <= xbe_size)
-                sec_name = (const char *)(xbe + name_off);
-
-            /* Validate: section must fit within our 64MB mapped region */
-            if (sec_va < XBOX_BASE_ADDRESS || sec_va + sec_vsize > XBOX_TOTAL_RAM)
-                continue;
-
-            /* Determine copy size (raw_size may exceed vsize due to alignment) */
-            DWORD copy_size = (sec_raw_size < sec_vsize) ? sec_raw_size : sec_vsize;
-
-            /* Zero the full virtual size first (handles BSS) */
-            memset(XBOX_VA(sec_va), 0, sec_vsize);
-
-            /*
-             * Copy initialized data from XBE.
-             *
-             * A section whose raw data runs past the end of the buffer is a
-             * truncated or corrupt image, not a BSS section, and it must not
-             * be counted among the sections loaded. Reporting it as loaded is
-             * how a 4MB title read through a 1MB buffer produced "Loaded
-             * 17/17 sections" with every byte of every section still zero --
-             * including the kernel thunk table, which then resolved 0 imports
-             * and looked like a title that calls no kernel functions.
-             */
-            int have_data = (copy_size == 0) ||
-                            (sec_raw_off + copy_size <= xbe_size);
-            if (copy_size > 0 && have_data) {
-                memcpy(XBOX_VA(sec_va), xbe + sec_raw_off, copy_size);
-            } else if (!have_data) {
-                fprintf(stderr,
-                        "  WARNING: section %u (%s) raw data 0x%08X+%u runs past "
-                        "the %zu-byte image -- left zeroed\n",
-                        si, sec_name, sec_raw_off, copy_size, xbe_size);
-                sections_short++;
-            }
-
-            /* Every loaded section, executable or not. Anything that writes
-             * guest memory from outside the title -- the pushbuffer executor
-             * clearing a surface, say -- needs to know where the title itself
-             * lives, because scribbling on it is not a rendering artefact, it
-             * is the title's code and globals gone. */
-            if (!g_xbox_image_lo || sec_va < g_xbox_image_lo)
-                g_xbox_image_lo = sec_va;
-            if (sec_va + sec_vsize > g_xbox_image_hi)
-                g_xbox_image_hi = sec_va + sec_vsize;
-
-            /* Executable sections define the range indirect calls may target.
-             * XBE section flag 0x04 is EXECUTABLE. */
-            if (*(const DWORD *)(sh + SECTHDR_FLAGS) & 0x00000004u) {
-                if (!g_xbox_code_lo || sec_va < g_xbox_code_lo)
-                    g_xbox_code_lo = sec_va;
-                if (sec_va + sec_vsize > g_xbox_code_hi)
-                    g_xbox_code_hi = sec_va + sec_vsize;
-            }
-
-            if (have_data) {
-                sections_loaded++;
-                total_bytes += copy_size;
-            }
-
-            /* The lockstep trace's default state: the title's globals
-             * (lockstep.h). Nothing without RECOMP_DEBUG=lockstep. */
-            if (!strcmp(sec_name, ".data") || !strcmp(sec_name, ".bss"))
-                xbox_LockstepDefaultRange(sec_va, sec_vsize, sec_name);
-
-            fprintf(stderr, "  [%2u] %-12s VA=0x%08X vsize=%-8u raw=0x%08X rsize=%-8u%s\n",
-                    si, sec_name, sec_va, sec_vsize, sec_raw_off, sec_raw_size,
-                    (sec_raw_size < sec_vsize) ? " (BSS)" : "");
-        }
-
-        fprintf(stderr, "  Loaded %d/%u sections (%zu bytes total)\n",
-                sections_loaded, num_sections, total_bytes);
         xbox_LockstepSetMemory((uintptr_t)g_memory_offset);
-        if (sections_short) {
+        if (li.sections_short) {
             fprintf(stderr,
                     "  ERROR: %d section(s) had no data in the image -- the XBE "
                     "is truncated or was read short; the title will not run\n",
-                    sections_short);
+                    li.sections_short);
         }
     }
 
@@ -4194,34 +4433,19 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
      * table to 0xB4F98174 instead of 0x00253090, which silently fell back to
      * the compile-time default and resolved 0 of 378 kernel imports.
      */
-    if (xbe_size >= 0x015C) {
-        uint32_t thunk_raw = *(const uint32_t *)(xbe + 0x0158);
-        uint32_t thunk_retail = thunk_raw ^ 0x5B6D40B6;  /* retail XOR key */
-        uint32_t thunk_debug  = thunk_raw ^ 0xEFB1F152;  /* debug XOR key  */
-        uint32_t thunk_va;
-
-        if (thunk_retail >= XBOX_BASE_ADDRESS && thunk_retail < XBOX_TOTAL_RAM) {
-            thunk_va = thunk_retail;
-        } else {
-            thunk_va = thunk_debug;
-        }
-
-        /* Validate: thunk VA should be within our mapped region */
-        if (thunk_va >= XBOX_BASE_ADDRESS && thunk_va < XBOX_TOTAL_RAM) {
-            /* Count thunk entries by scanning until we hit 0 */
-            uint32_t thunk_count = 0;
-            /* XBOX_KERNEL_THUNK_TABLE_SIZE, not 366: the kernel exports 378
-             * slots, and kernel.h notes 366 is short by 12. A title importing
-             * a high ordinal would have had its table truncated here. */
-            for (uint32_t t = 0; t < XBOX_KERNEL_THUNK_TABLE_SIZE; t++) {
-                uint32_t entry = *(volatile uint32_t *)((uintptr_t)(thunk_va + t * 4) + g_memory_offset);
-                if (entry == 0) break;
-                thunk_count++;
-            }
+    {
+        uint32_t thunk_va = 0, thunk_count = 0, thunk_raw = 0;
+        int r = xbe_kernel_thunks(xbe, xbe_size, (uintptr_t)g_memory_offset, XBOX_TOTAL_RAM,
+                                  XBOX_KERNEL_THUNK_TABLE_SIZE, &thunk_va, &thunk_count,
+                                  &thunk_raw);
+        /* XBOX_KERNEL_THUNK_TABLE_SIZE, not 366: the kernel exports 378
+         * slots, and kernel.h notes 366 is short by 12. A title importing
+         * a high ordinal would have had its table truncated here. */
+        if (r > 0) {
             xbox_kernel_set_thunk_address(thunk_va, thunk_count);
             fprintf(stderr, "  Kernel thunks: %u entries at Xbox VA 0x%08X\n",
                     thunk_count, thunk_va);
-        } else {
+        } else if (r == 0) {
             fprintf(stderr, "  WARNING: kernel thunk VA 0x%08X out of range (raw=0x%08X)\n",
                     thunk_va, thunk_raw);
         }
@@ -4274,6 +4498,9 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
 
         /* Fake TIB at address 0x0 */
         MEM32_INIT(XBOX_FS_BASE + 0x00, 0xFFFFFFFF);       /* SEH: end of chain */
+        /* RECOMP_SEH is read here, not for the first time inside the
+         * SIGSEGV handler (xbox_PosixMmioFault asks it). */
+        (void)xbox_SehMode();
         MEM32_INIT(XBOX_FS_BASE + 0x04, XBOX_STACK_TOP);   /* Stack base (high address) */
         MEM32_INIT(XBOX_FS_BASE + 0x08, XBOX_STACK_BASE);  /* Stack limit (low address) */
         MEM32_INIT(XBOX_FS_BASE + 0x18, XBOX_FS_BASE);     /* Self pointer */
@@ -4340,16 +4567,10 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
         #define FAKE_TLS_BLOCK_VA  (g_xbox_region_base + XBOX_REGION_TLSBLK_OFF)  /* image TLS data          */
         #define FAKE_TLS_THREAD_VA (g_xbox_region_base + XBOX_REGION_TLSBLK_OFF + 0x200)  /* what slot 0 points at   */
         {
-            DWORD tls_dir_va = *(const DWORD *)(xbe + XBE_TLS_ADDR_OFFSET);
+            uint32_t data_start, init_size, total;
 
-            if (tls_dir_va) {
-                const uint32_t *tls = (const uint32_t *)XBOX_VA(tls_dir_va);
-                uint32_t data_start = tls[0];
-                uint32_t data_end   = tls[1];
-                uint32_t zero_fill  = tls[4];
-                uint32_t init_size  = (data_end > data_start)
-                                    ? data_end - data_start : 0;
-                uint32_t total      = ((init_size + zero_fill + 0xF) & ~0xFu) + 4;
+            if (xbe_tls_plan(xbe, xbe_size, (uintptr_t)g_memory_offset, XBOX_TOTAL_RAM,
+                             &data_start, &init_size, &total)) {
 
                 memset(XBOX_VA(FAKE_TLS_BLOCK_VA), 0, total);
                 memset(XBOX_VA(FAKE_TLS_THREAD_VA), 0, 64);
@@ -4391,11 +4612,12 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
      * with only the fake kernel page mapped here a write walked off the end of
      * it a few pages in.
      *
-     * Deliberately NOT a view of the 64 MB RAM mapping. On hardware this window
-     * aliases physical RAM, but we load the XBE image into the low addresses of
-     * that same region, so aliasing would put a title's pinned pools on top of
-     * its own code. Separate storage costs an extra mapping and behaves
-     * correctly; nothing here depends on the aliasing.
+     * Deliberately NOT a view of the 64 MB RAM mapping by default. On hardware
+     * this window aliases physical RAM, but we load the XBE image into the low
+     * addresses of that same region, so aliasing it whole would put a title's
+     * pinned pools on top of its own code. Separate storage costs an extra
+     * mapping. RECOMP_DEBUG=mem_alias=1 aliases the parts of RAM this runtime
+     * does not use itself (alias_plan, above).
      *
      * Reserved before the kernel page below, which lives inside it.
      */
@@ -4404,16 +4626,44 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
         g_contig_mapping = CreateFileMappingW(
             INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
             0, (DWORD)XBOX_CONTIG_SIZE, NULL);
-        g_contig_memory = g_contig_mapping
-            ? layout_map_view(g_contig_mapping, XBOX_CONTIG_SIZE,
-                              (LPVOID)contig_native)
-            : NULL;
+        g_contig_memory = NULL;
+        if (g_contig_mapping && alias_plan()) {
+            g_contig_memory = alias_map_pieces(contig_native, XBOX_CONTIG_SIZE);
+            g_mem_alias = g_contig_memory != NULL;
+            if (!g_mem_alias)
+                fprintf(stderr, "  mem_alias: the window could not be laid out;"
+                        " it stays separate\n");
+        }
+        if (!g_contig_memory)
+            g_contig_memory = g_contig_mapping
+                ? layout_map_view(g_contig_mapping, XBOX_CONTIG_SIZE,
+                                  (LPVOID)contig_native)
+                : NULL;
         if (!g_contig_memory)
             g_contig_memory = layout_commit_at((LPVOID)contig_native,
                                                XBOX_CONTIG_SIZE);
+        if (g_contig_memory && g_mem_alias) {
+            /* Prove it: a word written through RAM reads back through the
+             * window, at the heap's first aliased page. */
+            uint32_t pa = (uint32_t)((XBOX_HEAP_BASE + ALIAS_UNIT - 1)
+                                     & ~(ALIAS_UNIT - 1));
+            volatile uint32_t *ram = (volatile uint32_t *)
+                ((uintptr_t)pa + g_memory_offset);
+            volatile uint32_t *win = (volatile uint32_t *)
+                ((uintptr_t)(XBOX_CONTIG_BASE + pa) + g_memory_offset);
+            uint32_t saved = *ram;
+            *ram = 0x5EA1A5EDu;
+            if (*win != 0x5EA1A5EDu) {
+                XR_ERROR("  WARNING: mem_alias: RAM 0x%08X does NOT show in"
+                         " the window (read %08X)\n", pa, *win);
+            }
+            *ram = saved;
+            nv2a_mem_alias_map = g_alias_cls;
+        }
         if (g_contig_memory) {
-            fprintf(stderr, "  Contiguous window: %u MB at Xbox VA 0x%08X\n",
-                    XBOX_CONTIG_SIZE / (1024 * 1024), XBOX_CONTIG_BASE);
+            fprintf(stderr, "  Contiguous window: %u MB at Xbox VA 0x%08X%s\n",
+                    XBOX_CONTIG_SIZE / (1024 * 1024), XBOX_CONTIG_BASE,
+                    g_mem_alias ? " (aliases RAM in part: mem_alias)" : "");
         } else {
             /* Say what is in the way. Under Wine the base view lands wherever
              * the loader left room, and 0x80000000 + offset can be taken. */
@@ -4768,6 +5018,12 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
          */
         if (tiled_size > XBOX_CONTIG_SIZE)
             tiled_size = XBOX_CONTIG_SIZE;
+        /* With mem_alias, the same pieces as the window: physical P is one
+         * page through either. */
+        if (g_mem_alias)
+            g_tiled_view = alias_map_pieces(tiled_native,
+                                            tiled_size & ~(size_t)(ALIAS_UNIT - 1));
+        else
         g_tiled_view = g_contig_mapping
             ? layout_map_view(g_contig_mapping, tiled_size,
                               (LPVOID)tiled_native)
@@ -4880,6 +5136,7 @@ void xbox_Nv2aAckStop(void)
 
 void xbox_MemoryLayoutShutdown(void)
 {
+    rsv_reset();
     if (g_kernel_memory) {
         VirtualFree(g_kernel_memory, 0, MEM_RELEASE);
         g_kernel_memory = NULL;
@@ -4922,6 +5179,15 @@ void xbox_MemoryLayoutShutdown(void)
      * tiled alias, and every one of those comes back as "failed" while init
      * still returns TRUE because they are best-effort. The result is a layout
      * that looks initialised and has no device apertures at all. */
+    if (g_alias_nviews) {
+        /* mem_alias: the window and the tiled aperture are these pieces. */
+        while (g_alias_nviews > 0)
+            UnmapViewOfFile(g_alias_views[--g_alias_nviews]);
+        g_tiled_view = NULL;
+        g_contig_memory = NULL;
+        g_mem_alias = 0;
+        nv2a_mem_alias_map = NULL;
+    }
     if (g_tiled_view) {
         UnmapViewOfFile(g_tiled_view);
         g_tiled_view = NULL;
@@ -5003,6 +5269,10 @@ uint32_t xbox_ReserveAlloc(uint32_t size, uint32_t align)
         return 0;
     if (!align)
         align = 4096;
+    if (xbox_ReservationTableOn()) {
+        base = 0;
+        return align <= 0x10000u && xbox_ReservePlace(&base, &size, 0, 0x04) == 0 ? base : 0;
+    }
     if (!g_reserve_next)
         g_reserve_next = (uint32_t)g_xbox_total_ram;
 
@@ -5011,6 +5281,358 @@ uint32_t xbox_ReserveAlloc(uint32_t size, uint32_t align)
         return 0;
     g_reserve_next = base + size;
     return base;
+}
+
+/* ── The reservation table (xbox_SetReservationTable) ─────────────────────
+ *
+ * Live reservations only, in address order. Free space is whatever lies
+ * between them, so a released range joins its neighbours by being gone and
+ * there is no list of free ranges to keep in step. Placing at an exact
+ * address, reuse by smallest fit and free runs in the query are the ideas of
+ * MisterAlex95/Xrecomp's lazy reservations (4a5e26b9, e52d7d39, MIT); this
+ * is a different structure, written here.
+ *
+ * It shares the map above RAM with the heap, which keeps growing up from
+ * below (XBOX_HEAP_TOP says why the heap serves the whole map): a
+ * reservation is never placed below the heap's end, and the heap stops at
+ * the lowest reservation. Both run under the heap lock. A reservation the
+ * table places itself goes to the top of the run next to the heap, to leave
+ * the heap its room.
+ *
+ * Every page of the map is host memory already. s_rsv_page (a word a page: its
+ * PAGE_ protection, 0 while only reserved) is what the title was told: it is
+ * what a query reports, and a page is zeroed when it goes from reserved to
+ * committed. The protection is not enforced. */
+#define RSV_MAX      1024
+#define RSV_GRANULE  0x10000u
+#define RSV_USER_TOP 0x7FFE0000u      /* the end of the title's address space */
+#define RSV_OK             0u
+#define RSV_INVALID        0xC000000Du   /* STATUS_INVALID_PARAMETER */
+#define RSV_NO_MEMORY      0xC0000017u
+#define RSV_CONFLICT       0xC0000018u   /* STATUS_CONFLICTING_ADDRESSES */
+#define RSV_UNABLE_TO_FREE 0xC000001Au   /* STATUS_UNABLE_TO_FREE_VM */
+#define RSV_NOT_AT_BASE    0xC000009Fu   /* STATUS_FREE_VM_NOT_AT_BASE */
+#define RSV_NOT_ALLOCATED  0xC00000A0u   /* STATUS_MEMORY_NOT_ALLOCATED */
+
+static int g_rsv_asked;
+static struct { uint32_t base, end, protect; } s_rsv[RSV_MAX];
+static int s_rsv_n;
+static uint16_t *s_rsv_page;
+static uint32_t g_heap_next;            /* with the heap, below */
+
+static void heap_lock(void);
+static void heap_unlock(void);
+
+void xbox_SetReservationTable(int on)
+{
+    g_rsv_asked = on;
+}
+
+int xbox_ReservationTableOn(void)
+{
+    return g_rsv_asked && g_memory_size > g_xbox_total_ram;
+}
+
+static void rsv_reset(void)
+{
+    s_rsv_n = 0;
+    free(s_rsv_page);
+    s_rsv_page = NULL;
+}
+
+/* The rest: caller holds the heap lock. */
+
+/* The end of the table's part: the map's, or the title's address space's when
+ * the map runs past it (a 2 GB one). */
+static uint32_t rsv_top(void)
+{
+    return g_memory_size < RSV_USER_TOP ? (uint32_t)g_memory_size : RSV_USER_TOP;
+}
+
+/* Where the heap's part of the map ends (page-rounded), at least RAM's end. */
+static uint32_t rsv_floor(void)
+{
+    uint32_t e = (g_heap_next + 0xFFFu) & ~0xFFFu;
+
+    return e > (uint32_t)g_xbox_total_ram ? e : (uint32_t)g_xbox_total_ram;
+}
+
+static uint16_t *rsv_page(uint32_t va)
+{
+    return &s_rsv_page[(va - (uint32_t)g_xbox_total_ram) >> 12];
+}
+
+/* Heap pages a title took write access from (NtProtectVirtualMemory,
+ * MmSetAddressProtect), a bit each. The protection is the host page's, not the
+ * block's: without this the next owner of a freed block got it too, and the
+ * zeroing of a reused or decommitted page faulted in the runtime. (The
+ * contiguous arena resets its own: xbox_ContiguousAllocEx.) */
+static volatile LONG s_prot_page[(1u << 20) / 32];
+static volatile LONG s_prot_any;        /* 0 for a title that never does this */
+
+static int heap_page_range(uint32_t va, uint32_t size, uint32_t *lo, uint32_t *hi)
+{
+    uint64_t end = (uint64_t)va + size;
+
+    if (va < XBOX_HEAP_BASE)
+        va = XBOX_HEAP_BASE;
+    if (end > g_memory_size)
+        end = g_memory_size;
+    if (!size || va >= end)
+        return 0;
+    *lo = va >> 12;
+    *hi = (uint32_t)((end + 0xFFFu) >> 12);
+    return 1;
+}
+
+void xbox_HeapNoteProtect(uint32_t va, uint32_t size, uint32_t protect)
+{
+    int writable = (protect & 0xCCu) && !(protect & 0x100u);   /* not a guard page */
+    uint32_t p, hi;
+
+    if ((writable && !s_prot_any) || !heap_page_range(va, size, &p, &hi))
+        return;
+    if (!writable)
+        InterlockedExchange(&s_prot_any, 1);
+    for (; p < hi; p++) {
+        LONG bit = (LONG)(1u << (p & 31));
+        if (writable)
+            InterlockedAnd(&s_prot_page[p >> 5], ~bit);
+        else
+            InterlockedOr(&s_prot_page[p >> 5], bit);
+    }
+}
+
+void xbox_HeapReprotect(uint32_t va, uint32_t size, uint32_t protect)
+{
+    uint32_t p, q, hi;
+    DWORD host, old;
+
+    if (!s_prot_any || !heap_page_range(va, size, &p, &hi))
+        return;
+    /* Guest code is not run from these pages, so execute is read. */
+    switch (protect & 0xFFu) {
+    case 0x01:                       host = PAGE_NOACCESS;  break;
+    case 0x02: case 0x10: case 0x20: host = PAGE_READONLY;  break;
+    default:                         host = PAGE_READWRITE; break;
+    }
+    for (; p < hi; p = q) {
+        q = p + 1;
+        if (!((uint32_t)s_prot_page[p >> 5] >> (p & 31) & 1u))
+            continue;
+        while (q < hi && ((uint32_t)s_prot_page[q >> 5] >> (q & 31) & 1u))
+            q++;
+        if (VirtualProtect((void *)((uintptr_t)(p << 12) + g_memory_offset),
+                           (SIZE_T)(q - p) << 12, host, &old))
+            xbox_HeapNoteProtect(p << 12, (q - p) << 12, host);
+    }
+}
+
+/* Commits [lo, hi) with this protection; 0 decommits. */
+static void rsv_commit(uint32_t lo, uint32_t hi, uint32_t protect)
+{
+    xbox_HeapReprotect(lo, hi - lo, 0x04u);
+    for (; lo < hi; lo += 0x1000u) {
+        uint16_t *p = rsv_page(lo);
+
+        if (protect && !*p)
+            memset((void *)((uintptr_t)lo + g_memory_offset), 0, 0x1000);
+        *p = (uint16_t)protect;
+    }
+}
+
+/* The live heap block a page above RAM belongs to, when the block starts on a
+ * page (NtAllocateVirtualMemory's do): its base and page-rounded end. Else
+ * *end comes down to the next live block. */
+static void rsv_heap_block(uint32_t page, uint32_t *base, uint32_t *end);
+
+/* The first reservation that ends above va; s_rsv_n when none does. */
+static int rsv_at(uint32_t va)
+{
+    int i = 0;
+
+    while (i < s_rsv_n && s_rsv[i].end <= va)
+        i++;
+    return i;
+}
+
+/* The smallest free run that holds `size` on a 64 KB granule, 0 for none. */
+static uint32_t rsv_pick(uint32_t size)
+{
+    uint32_t best = 0, best_run = 0, lo = rsv_floor();
+    int i;
+
+    for (i = 0; i <= s_rsv_n; i++) {
+        uint32_t hi = i < s_rsv_n ? s_rsv[i].base : rsv_top();
+        uint32_t at = (lo + RSV_GRANULE - 1) & ~(RSV_GRANULE - 1);
+
+        if (at < hi && hi - at >= size && (!best || hi - at < best_run)) {
+            best_run = hi - at;
+            /* Next to the heap: from the top, the heap grows from below. */
+            best = i ? at : (hi - size) & ~(RSV_GRANULE - 1);
+        }
+        if (i < s_rsv_n)
+            lo = s_rsv[i].end;
+    }
+    return best;
+}
+
+uint32_t xbox_ReservePlace(uint32_t *base, uint32_t *size, int commit,
+                           uint32_t protect)
+{
+    uint64_t end64;
+    uint32_t lo = 0, st = RSV_OK;
+    int i;
+
+    if (!*size)
+        return RSV_INVALID;
+    if (*base)
+        lo = *base & ~(RSV_GRANULE - 1);
+    end64 = ((uint64_t)*base + *size + 0xFFFu) & ~(uint64_t)0xFFFu;
+    heap_lock();
+    protect = protect & 0xFFFFu ? protect & 0xFFFFu : 0x04u;
+    if (!s_rsv_page)
+        s_rsv_page = calloc((rsv_top() - (uint32_t)g_xbox_total_ram) >> 12, sizeof *s_rsv_page);
+    if (!s_rsv_page || s_rsv_n >= RSV_MAX || end64 > 0xFFFFFFFFull) {
+        st = RSV_NO_MEMORY;
+    } else if (!*base) {
+        lo = rsv_pick((uint32_t)end64);
+        end64 += lo;
+        if (!lo)
+            st = RSV_NO_MEMORY;
+    } else if (lo < rsv_floor() || end64 > rsv_top()) {
+        /* The heap's, or past the map: nothing distinct is mapped there. */
+        st = RSV_CONFLICT;
+    }
+    if (st == RSV_OK) {
+        i = rsv_at(lo);
+        if (i < s_rsv_n && s_rsv[i].base < end64) {
+            st = RSV_CONFLICT;
+        } else {
+            memmove(&s_rsv[i + 1], &s_rsv[i], (size_t)(s_rsv_n - i) * sizeof s_rsv[0]);
+            s_rsv[i].base = lo;
+            s_rsv[i].end = (uint32_t)end64;
+            s_rsv[i].protect = protect;
+            s_rsv_n++;
+            if (commit)              /* all of it, from the granule */
+                rsv_commit(lo, (uint32_t)end64, protect);
+            *base = lo;
+            *size = (uint32_t)end64 - lo;
+        }
+    }
+    heap_unlock();
+    return st;
+}
+
+uint32_t xbox_ReserveCommit(uint32_t *base, uint32_t *size, uint32_t protect)
+{
+    uint32_t lo = *base & ~0xFFFu, st = RSV_CONFLICT;
+    uint64_t end = ((uint64_t)*base + *size + 0xFFFu) & ~(uint64_t)0xFFFu;
+    int i;
+
+    if (!*size)
+        return RSV_INVALID;
+    heap_lock();
+    i = rsv_at(lo);
+    if (i < s_rsv_n && s_rsv[i].base <= lo && end <= s_rsv[i].end) {
+        rsv_commit(lo, (uint32_t)end, protect & 0xFFFFu ? protect & 0xFFFFu : 0x04u);
+        *base = lo;
+        *size = (uint32_t)end - lo;
+        st = RSV_OK;
+    }
+    heap_unlock();
+    return st;
+}
+
+uint32_t xbox_ReserveFree(uint32_t *base, uint32_t *size, int release)
+{
+    uint32_t lo = *base & ~0xFFFu, st = RSV_OK;
+    uint64_t end = ((uint64_t)*base + *size + 0xFFFu) & ~(uint64_t)0xFFFu;
+    int i;
+
+    heap_lock();
+    i = rsv_at(lo);
+    if (i >= s_rsv_n || s_rsv[i].base > lo) {
+        st = RSV_NOT_ALLOCATED;
+    } else if ((release || !*size) && lo != s_rsv[i].base) {
+        st = RSV_NOT_AT_BASE;
+    } else {
+        if (release || !*size)
+            end = s_rsv[i].end;
+        if (end > s_rsv[i].end) {
+            st = RSV_UNABLE_TO_FREE;
+        } else {
+            rsv_commit(lo, (uint32_t)end, 0);
+            if (release) {
+                s_rsv_n--;
+                memmove(&s_rsv[i], &s_rsv[i + 1],
+                        (size_t)(s_rsv_n - i) * sizeof s_rsv[0]);
+            }
+            *base = lo;
+            *size = (uint32_t)end - lo;
+        }
+    }
+    heap_unlock();
+    return st;
+}
+
+uint32_t xbox_ReserveQuery(uint32_t va, uint32_t info[7])
+{
+    uint32_t page = va & ~0xFFFu, end;
+    int i;
+
+    if (va >= RSV_USER_TOP)
+        return RSV_INVALID;
+    memset(info, 0, 7 * sizeof info[0]);
+    info[0] = page;
+    heap_lock();
+    i = rsv_at(page);
+    if (page < rsv_floor()) {               /* the heap's: as RAM reads */
+        end = rsv_floor();
+        info[1] = page;
+        rsv_heap_block(page, &info[1], &end);
+        info[2] = info[5] = 0x04;                      /* PAGE_READWRITE */
+        info[3] = end - page;
+        info[4] = 0x1000;                              /* MEM_COMMIT */
+        info[6] = 0x20000;                             /* MEM_PRIVATE */
+    } else if (page >= rsv_top()) {
+        /* Past the map: not free, since no reserve there can be granted. */
+        info[1] = rsv_top();
+        info[2] = 0x01;                                /* PAGE_NOACCESS */
+        info[3] = RSV_USER_TOP - page;
+        info[4] = 0x2000;                              /* MEM_RESERVE */
+        info[6] = 0x20000;
+    } else if (i < s_rsv_n && s_rsv[i].base <= page) {
+        uint32_t c = *rsv_page(page);
+
+        for (end = page + 0x1000u; end < s_rsv[i].end && *rsv_page(end) == c;)
+            end += 0x1000u;
+        info[1] = s_rsv[i].base;
+        info[2] = s_rsv[i].protect;
+        info[3] = end - page;
+        info[4] = c ? 0x1000 : 0x2000;                 /* MEM_COMMIT / RESERVE */
+        info[5] = c;
+        info[6] = 0x20000;
+    } else {
+        end = i < s_rsv_n ? s_rsv[i].base : rsv_top();
+        info[3] = end - page;
+        info[4] = 0x10000;                             /* MEM_FREE */
+        info[5] = 0x01;
+    }
+    heap_unlock();
+    return RSV_OK;
+}
+
+int xbox_ReserveOwns(uint32_t va)
+{
+    int r;
+
+    if (!xbox_ReservationTableOn() || va < g_xbox_total_ram)
+        return 0;
+    heap_lock();
+    r = va >= rsv_floor();
+    heap_unlock();
+    return r;
 }
 
 BOOL xbox_IsXboxAddress(uintptr_t address)
@@ -5067,9 +5689,16 @@ static int g_heap_block_count = 0;
 uint32_t xbox_HeapAlloc(uint32_t size, uint32_t alignment);
 
 #define XBOX_THREAD_STACK_SIZE  (512 * 1024)
-#define XBOX_MAX_THREAD_STACKS  8
+/* The smallest slice a worker gets when the heap has no room for the usual
+ * one (see xbox_AllocThreadStack). */
+#define XBOX_THREAD_STACK_MIN   (64 * 1024)
 
-static int g_thread_stacks_used = 0;
+/* Live worker stacks: the top handed out and the heap block behind it, so
+ * xbox_FreeThreadStack gives back a slice of any size. Slots are claimed by
+ * compare-exchange on top; the creator and the ending worker are different
+ * host threads. */
+#define XBOX_THREAD_STACK_SLOTS 1024
+static struct { volatile LONG top; uint32_t base; } g_thread_stacks[XBOX_THREAD_STACK_SLOTS];
 
 /* A TIB and TLS block for a newly spawned guest thread.
  *
@@ -5095,15 +5724,37 @@ uint32_t xbox_AllocThreadTib(void)
     const uint32_t tib_size = XBOX_TIB_SIZE;
     uint32_t tib, block, thread_data, total, obj;
 
-    if (!g_tls_total)
-        return 0;                    /* image has no TLS; nothing to copy */
-
+    /* An image with no TLS still gets a TIB of its own: the SEH chain head
+     * (fs:[0]), the KTHREAD (fs:[0x28]) and the IRQL byte (fs:[0x24]) are
+     * per thread whether or not there is thread-local data. It returned 0
+     * here, and every thread -- workers, the DPC and device threads --
+     * shared the main thread's TIB: one SEH chain for all of them, one
+     * GetCurrentThreadId, one IRQL (Xrecomp b96d636a, MIT). fs:[4] stays
+     * the main thread's (there is no block to point it at). */
+    if (!g_memory_base)
+        return 0;                    /* no guest memory laid out (a unit test) */
     total = g_tls_total;
-    tib = xbox_HeapAlloc(tib_size + total + g_tls_thread_size, 16);
+    tib = xbox_HeapAlloc(tib_size + total + (total ? g_tls_thread_size : 0), 16);
     if (!tib)
         return 0;
     block       = tib + tib_size;
     thread_data = block + total;
+    if (!total) {
+        memset(TIB_VA(tib), 0, tib_size);
+        memcpy(TIB_VA(tib), TIB_VA(XBOX_TIB_MAIN), 0x40);
+        *(uint32_t *)TIB_VA(tib + 0x00) = 0xFFFFFFFFu;   /* own SEH chain */
+        *(uint32_t *)TIB_VA(tib + 0x18) = tib;           /* NtTib.Self    */
+        *(uint8_t  *)TIB_VA(tib + 0x24) = 0;             /* PASSIVE       */
+        obj = xbox_ThreadObjectForTib();
+        if (obj)
+            *(uint32_t *)TIB_VA(tib + 0x28) = obj;
+        else {
+            fprintf(stderr, "  [KERNEL] no thread object for a new TIB: this"
+                            " thread shares the main thread's identity\n");
+            fflush(stderr);
+        }
+        return tib;
+    }
 
     /* The TIB itself, copied so stack bounds and the fields the title filled
      * in are inherited, then the ones that must not be. Only the first 0x40
@@ -5149,13 +5800,10 @@ uint32_t xbox_AllocThreadTib(void)
     #undef TIB_VA
 }
 
-uint32_t xbox_AllocThreadStack(void)
+uint32_t xbox_AllocThreadStack(uint32_t want)
 {
-    uint32_t base;
-
-    if (g_thread_stacks_used >= XBOX_MAX_THREAD_STACKS) {
-        return 0;
-    }
+    uint32_t base = 0, size, top;
+    int i;
 
     /* From the heap, not from XBOX_STACK_BASE.
      *
@@ -5170,14 +5818,44 @@ uint32_t xbox_AllocThreadStack(void)
      * The heap already starts above the image and knows how big it is, so
      * taking slices from it is correct for any image size instead of only
      * for small ones.
-     */
-    base = xbox_HeapAlloc(XBOX_THREAD_STACK_SIZE, 4096);
+     *
+     * No count limit. There was one, eight live stacks, and past it
+     * PsCreateSystemThreadEx ran the worker inline on its creator, which
+     * deadlocks a creator that then waits on it (MisterAlex95/Xrecomp
+     * 000d640a and 6a043021, Fable's front end; GenryTheFox0/OGlue 3d3d9aec,
+     * Shadow's loader; MIT). On the console a thread's stack is RAM like any
+     * other, so the limit is the heap: 512 KB (more than the console's
+     * kernel stacks, which XAPI sizes from the XBE's stack commit), or the
+     * title's own KernelStackSize when that is larger (512 KB again if
+     * that does not fit: what every worker got before); with no room for
+     * that, twice the request (OGlue's rule) but at least 64 KB; with no
+     * room for even that, 0, and the create fails. */
+    want = (want + 0xFFFFu) & ~0xFFFFu;
+    size = want > XBOX_THREAD_STACK_SIZE ? want : XBOX_THREAD_STACK_SIZE;
+    base = xbox_HeapAlloc(size, 4096);
+    if (!base && size > XBOX_THREAD_STACK_SIZE) {
+        size = XBOX_THREAD_STACK_SIZE;
+        base = xbox_HeapAlloc(size, 4096);
+    }
+    if (!base && want < XBOX_THREAD_STACK_SIZE / 2) {
+        size = want * 2 > XBOX_THREAD_STACK_MIN ? want * 2 : XBOX_THREAD_STACK_MIN;
+        base = xbox_HeapAlloc(size, 4096);
+        if (base)
+            fprintf(stderr, "  [KERNEL] guest heap short: a %u KB worker stack\n",
+                    size / 1024);
+    }
     if (!base)
         return 0;
-    g_thread_stacks_used++;
 
     /* Top of the slice, 16-byte aligned, growing down. */
-    return base + XBOX_THREAD_STACK_SIZE - 16;
+    top = base + size - 16;
+    for (i = 0; i < XBOX_THREAD_STACK_SLOTS; i++)
+        if (InterlockedCompareExchange(&g_thread_stacks[i].top, (LONG)top, 0) == 0) {
+            g_thread_stacks[i].base = base;
+            return top;
+        }
+    xbox_HeapFree(base);                 /* a thousand live threads */
+    return 0;
 }
 
 /* Give a worker's stack back when the worker ends.
@@ -5185,7 +5863,7 @@ uint32_t xbox_AllocThreadStack(void)
  * The counter used to only ever go up, so a title that creates and destroys
  * threads ran the pool dry no matter how few were alive at once. The Xbox
  * Dashboard spawns one worker per ambient WAV and terminates it before loading
- * the next; after XBOX_MAX_THREAD_STACKS files the pool was empty and
+ * the next; after eight files the pool (then eight stacks) was empty and
  * PsCreateSystemThreadEx fell back to running the worker inline. That fallback
  * is a deadlock here rather than a slowdown: the worker ran to completion
  * before the caller reached its wait, so the main thread then waited forever on
@@ -5196,11 +5874,19 @@ uint32_t xbox_AllocThreadStack(void)
  */
 void xbox_FreeThreadStack(uint32_t stack_top)
 {
+    int i;
+
     if (!stack_top)
         return;
-    xbox_HeapFree(stack_top + 16 - XBOX_THREAD_STACK_SIZE);
-    if (g_thread_stacks_used > 0)
-        g_thread_stacks_used--;
+    for (i = 0; i < XBOX_THREAD_STACK_SLOTS; i++)
+        if ((uint32_t)g_thread_stacks[i].top == stack_top) {
+            uint32_t base = g_thread_stacks[i].base;
+            if (InterlockedCompareExchange(&g_thread_stacks[i].top, 0,
+                                           (LONG)stack_top) == (LONG)stack_top) {
+                xbox_HeapFree(base);
+            }
+            return;
+        }
 }
 
 /* Page allocator over the contiguous window mapped at XBOX_CONTIG_BASE.
@@ -5330,6 +6016,78 @@ static void contig_take(uint32_t first, uint32_t n)
         g_contig_first_free++;
 }
 
+static void heap_lock(void);
+static void heap_unlock(void);
+
+/* mem_alias: a free run of n pages of class cls, as high as it fits in
+ * [lo, limit) at the alignment; above shared_lo for the shared class, and
+ * clear of the low reserve when skip_reserve. CONTIG_PAGES when none. */
+static uint32_t alias_find(uint32_t n, uint32_t align_pages, uint32_t lo,
+                           uint32_t limit, int cls, uint32_t shared_lo,
+                           int skip_reserve)
+{
+    uint32_t p, q;
+
+    if (cls == ALIAS_SHARED && lo < shared_lo)
+        lo = shared_lo;
+    if (limit < n || limit - n < lo)
+        return CONTIG_PAGES;
+    p = (limit - n) & ~(align_pages - 1);
+    while (p >= lo) {
+        for (q = p; q < p + n; q++) {
+            if (g_contig_used[q] || g_alias_cls[q / (ALIAS_UNIT / CONTIG_PAGE)] != cls)
+                break;
+            if (skip_reserve && q >= CONTIG_LOW_RESERVE_START
+                    && q < CONTIG_LOW_RESERVE_END)
+                break;
+        }
+        if (q == p + n)
+            return p;
+        /* Unusable at q: the block has to end at or below it. */
+        if (q < n)
+            break;
+        p = (q - n) & ~(align_pages - 1);
+    }
+    return CONTIG_PAGES;
+}
+
+/* mem_alias placement, contig lock held: pages that alias RAM first -- the
+ * part shared with the heap from the top down (the console's kernel fills
+ * contiguous memory from the top), then the gap below the toolkit region --
+ * then pages the window keeps apart. A request free to go above 16 MB stays
+ * off the low reserve until nothing else fits. The heap lock is held while a
+ * shared block is chosen, so the heap cannot grow into it meanwhile. */
+static uint32_t alias_place(uint32_t n, uint32_t align_pages, uint32_t lo,
+                            uint32_t limit)
+{
+    static const int order[3] = { ALIAS_SHARED, ALIAS_GAP, ALIAS_APART };
+    int skip, k;
+
+    for (skip = limit > CONTIG_LOW_RESERVE_END; skip >= 0; skip--) {
+        for (k = 0; k < 3; k++) {
+            uint32_t p, shared_lo = 0;
+            if (order[k] == ALIAS_SHARED) {
+                heap_lock();
+                if (!g_heap_next) xbox_heap_reset_base();
+                shared_lo = (g_heap_next + CONTIG_PAGE - 1) / CONTIG_PAGE;
+            }
+            p = alias_find(n, align_pages, lo, limit, order[k], shared_lo, skip);
+            if (order[k] == ALIAS_SHARED) {
+                if (p < CONTIG_PAGES && p * CONTIG_PAGE < g_alias_floor)
+                    g_alias_floor = p * CONTIG_PAGE;
+                heap_unlock();
+            }
+            if (p < CONTIG_PAGES) {
+                contig_take(p, n);
+                return XBOX_CONTIG_BASE + p * CONTIG_PAGE;
+            }
+        }
+        if (!skip)
+            break;
+    }
+    return 0;
+}
+
 uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
                                 uint32_t phys_lo, uint32_t phys_hi)
 {
@@ -5353,6 +6111,10 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
 
     contig_lock();
     if (lo_page < g_contig_first_free) lo_page = g_contig_first_free;
+    if (g_mem_alias) {
+        result = alias_place(n, align_pages, lo_page, limit);
+        pass = 2;                              /* not the passes below */
+    }
     /* Two passes. The first steps over the low reserve as below; the second,
      * only when the first found nothing, may use it. A block too big to fit
      * on either side of the reserve has nowhere else to go: Test Drive: Eve
@@ -5360,7 +6122,7 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
      * (0x0016FC4E, phys 0..0xFFFFFFFF), which crosses 15-16 MB wherever it
      * goes, and panicked "Can't alloc 51200K" when it was refused. Requests
      * that fit beside the reserve are placed exactly as before. */
-    for (pass = 0; pass < 2 && !result; pass++) {
+    for (pass = g_mem_alias ? 2 : 0; pass < 2 && !result; pass++) {
     p = (lo_page + align_pages - 1) & ~(align_pages - 1);
     while ((uint64_t)p + n <= limit) {
         /* A request free to go above 16 MB steps over the low reserve. */
@@ -5448,28 +6210,67 @@ uint32_t xbox_ContiguousAlloc(uint32_t size, uint32_t alignment)
 
 /* A block the caller placed itself (MmAllocateContiguousMemoryEx with a range
  * exactly one allocation wide). Recorded so nothing else is handed the same
- * pages and so the matching free releases them; pages already in use are
- * left alone, since the caller has been given them regardless. */
-void xbox_ContiguousClaim(uint32_t va, uint32_t size)
+ * pages and so the matching free releases them. Returns 1 when the caller may
+ * have them, 0 when a live block owns one or they run past the window: the
+ * console returns NULL there, and handing them out zeroed the owner's data.
+ * RECOMP_DEBUG=contig_pin_shared=1 hands out owned pages as before (this arena
+ * fills from the bottom, the console's from the top, so a title's fixed low
+ * address may be taken here and free there). */
+int xbox_ContiguousClaim(uint32_t va, uint32_t size)
 {
     uint32_t first, n, q;
 
     if (va < XBOX_CONTIG_BASE || size == 0)
-        return;
+        return 0;
     first = (va - XBOX_CONTIG_BASE) / CONTIG_PAGE;
     n = (uint32_t)(((uint64_t)(va & (CONTIG_PAGE - 1)) + size + CONTIG_PAGE - 1)
                    / CONTIG_PAGE);
     if ((uint64_t)first + n > CONTIG_PAGES)
-        return;
+        return 0;
     contig_lock();
     for (q = first; q < first + n && !g_contig_used[q]; q++)
         ;
+    if (q < first + n && g_contig_used[q] != CONTIG_RESERVED) {
+        static int said;
+        int shared = recomp_env_on(RENV_CONTIG_PIN_SHARED);
+        if (!said++) {
+            fprintf(stderr, "  [CONTIG] pinned 0x%08X+%u: page 0x%08X is a live"
+                    " block's, %s (said once)\n", va, size,
+                    XBOX_CONTIG_BASE + q * CONTIG_PAGE,
+                    shared ? "handed out all the same (contig_pin_shared)"
+                           : "refused (RECOMP_DEBUG=contig_pin_shared=1 shares it)");
+            fflush(stderr);
+        }
+        if (!shared) {
+            contig_unlock();
+            return 0;
+        }
+    }
+    if (g_mem_alias) {
+        /* A pinned block over RAM the heap shares: keep the heap below it,
+         * and say so if the heap is there already (the two would share). */
+        uint32_t u;
+        for (u = first; u < first + n; u++)
+            if (g_alias_cls[u / (ALIAS_UNIT / CONTIG_PAGE)] == ALIAS_SHARED)
+                break;
+        if (u < first + n) {
+            heap_lock();
+            if (u * CONTIG_PAGE < g_alias_floor)
+                g_alias_floor = u * CONTIG_PAGE;
+            if (g_heap_next > u * CONTIG_PAGE)
+                fprintf(stderr, "  [CONTIG] mem_alias: pinned 0x%08X+%u overlaps"
+                        " heap memory (heap at 0x%08X): the two share pages\n",
+                        va, size, g_heap_next);
+            heap_unlock();
+        }
+    }
     if (q == first + n) {
         contig_take(first, n);
         g_contig_allocs++;
         contig_report("claim", XBOX_CONTIG_BASE + first * CONTIG_PAGE, n);
     }
     contig_unlock();
+    return 1;
 }
 
 /* Release a block. Returns 1 if va is the start of one, 0 if this arena never
@@ -5566,7 +6367,8 @@ uint32_t xbox_PhysRamAlias(void)
             fprintf(stderr, "  Physical names: heap pages below 64 MB alias"
                             " into the first RAM mirror\n");
     }
-    return alias && g_mirror_views[0] && g_memory_size >= XBOX_CONTIG_SIZE &&
+    /* mem_alias: a heap page's own number is RAM through the window too. */
+    return alias && !g_mem_alias && g_mirror_views[0] && g_memory_size >= XBOX_CONTIG_SIZE &&
            g_memory_size <= 2u * XBOX_CONTIG_SIZE ? (uint32_t)g_memory_size : 0;
 }
 
@@ -5646,6 +6448,26 @@ static void heap_split_after(int i, uint32_t keep)
     g_heap_blocks[i].size = keep;
 }
 
+static void rsv_heap_block(uint32_t page, uint32_t *base, uint32_t *end)
+{
+    int i;
+
+    for (i = 0; i < g_heap_block_count; i++) {
+        uint32_t a = g_heap_blocks[i].addr, n = g_heap_blocks[i].size;
+
+        if (g_heap_blocks[i].free || !n)
+            continue;
+        if ((a & ~0xFFFu) > page) {
+            if ((a & ~0xFFFu) < *end)
+                *end = a & ~0xFFFu;
+        } else if (!(a & 0xFFFu) && page - a < n) {
+            *base = a;
+            *end = (a + n + 0xFFFu) & ~0xFFFu;
+            return;
+        }
+    }
+}
+
 static uint32_t heap_alloc_unlocked(uint32_t size, uint32_t alignment)
 {
     uint32_t result;
@@ -5715,7 +6537,29 @@ static uint32_t heap_alloc_unlocked(uint32_t size, uint32_t alignment)
     if (!g_heap_next) xbox_heap_reset_base();
     result = (g_heap_next + alignment - 1) & ~(alignment - 1);
 
-    if (result + size > XBOX_HEAP_TOP) {
+    /* mem_alias: the contiguous arena fills the same RAM from the top; the
+     * heap stops where it starts (g_alias_floor), or goes on above the
+     * window's 64 MB in a larger map. */
+    if (g_mem_alias && result < XBOX_CONTIG_SIZE
+            && (uint64_t)result + size > g_alias_floor) {
+        static int said;
+        if (XBOX_HEAP_TOP > XBOX_CONTIG_SIZE) {
+            result = (XBOX_CONTIG_SIZE + alignment - 1) & ~(alignment - 1);
+        } else if (said++ < 4) {
+            XR_ERROR("xbox_HeapAlloc: mem_alias: %u bytes at 0x%08X would"
+                     " reach the contiguous arena at 0x%08X\n",
+                     size, result, g_alias_floor);
+        }
+    }
+    if (g_mem_alias && result < XBOX_CONTIG_SIZE
+            && (uint64_t)result + size > g_alias_floor)
+        result = XBOX_HEAP_TOP;              /* out of memory, below */
+
+    /* The reservation table's lowest range (or its end), when it is on, is the
+     * heap's end. */
+    if (result + size > XBOX_HEAP_TOP
+            || (xbox_ReservationTableOn()
+                && (uint64_t)result + size > (s_rsv_n ? s_rsv[0].base : rsv_top()))) {
         XR_ERROR( "xbox_HeapAlloc: out of memory (requested %u, used %u/%u)\n",
                 size, g_heap_next - XBOX_HEAP_BASE,
                 (unsigned)(XBOX_HEAP_TOP - XBOX_HEAP_BASE));
@@ -5823,6 +6667,7 @@ static void heap_free_unlocked(uint32_t xbox_va)
             continue;
         }
         g_heap_blocks[i].free = 1;
+        xbox_HeapReprotect(xbox_va, g_heap_blocks[i].size, 0x04u);
         if (++matched % 512 == 0) {
             fprintf(stderr, "  [HEAP] frees=%d matched=%d blocks=%d\n",
                     frees, matched, g_heap_block_count);
@@ -5913,6 +6758,11 @@ uint32_t xbox_HeapBlockSize(uint32_t xbox_va)
     r = heap_block_size_unlocked(xbox_va);
     heap_unlock();
     return r;
+}
+
+uint32_t xbox_HeapEnd(void)
+{
+    return *(volatile uint32_t *)&g_heap_next;
 }
 
 /* Heap space no live block holds: a block the heap took back, or above

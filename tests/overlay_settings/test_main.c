@@ -5,14 +5,22 @@
  * settings left out. The runtime it applies to is stubbed.
  */
 #include "xbox_settings.h"
+#include "xbox_settings_rows.h"
 #include "nv2a_backend_common.h"
 #include "recomp_env.h"
 #include "recomp_cfg.h"
 #include "xr_log.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <signal.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 static int s_fail, s_checks;
 
@@ -37,6 +45,8 @@ static int st_scheme = -1;
 void xbox_InputSetControlScheme(int s) { st_scheme = s; }
 static int st_first_pad = -1;
 void xbox_InputSetFirstPadPort(int p) { st_first_pad = p; }
+static int st_bg_neutral;
+void xbox_InputSetBackgroundNeutral(int on) { st_bg_neutral = on; }
 static int st_glyphs = -2, st_glyph_refresh;
 void xbox_InputSetGlyphMode(int mode) { st_glyphs = mode; }
 void xbox_InputGlyphsRefresh(void) { st_glyph_refresh++; }
@@ -64,6 +74,29 @@ static int st_lfe = -1;
 void mcpx_apu_set_lfe_lowpass(int hz) { st_lfe = hz; }
 static int st_aniso = -2, st_aa = -2;
 static float st_sharpen = -2;
+/* nv2a_backend_common.c's, for a 1920x1080 display and a 640x480 title. */
+static unsigned st_base_w = 640, st_base_h = 480;
+static void (*st_base_fn)(int *w, int *h);
+void nv2a_host_base_size(unsigned w, unsigned h) { st_base_w = w && h ? w : 640; st_base_h = w && h ? h : 480; }
+void nv2a_host_base_size_fn(void (*fn)(int *w, int *h)) { st_base_fn = fn; }
+void nv2a_host_shown_size_fn(void (*fn)(int *w, int *h)) { (void)fn; }
+void nv2a_host_base(unsigned *w, unsigned *h)
+{
+    int fw = 0, fh = 0;
+    if (st_base_fn)
+        st_base_fn(&fw, &fh);
+    *w = fw > 0 && fh > 0 ? (unsigned)fw : st_base_w;
+    *h = fw > 0 && fh > 0 ? (unsigned)fh : st_base_h;
+}
+int nv2a_host_size_of(const char *t, int aspect, unsigned *w, unsigned *h)
+{
+    unsigned v = !strcmp(t, "screen") ? 1080u : strchr(t, 'p') ? (unsigned)atoi(t) : 0u;
+    if (!v)
+        return 0;
+    *h = v > st_base_h ? v : st_base_h;
+    *w = aspect == NV2A_ASPECT_16_9 || st_base_h == 720 ? *h * 16 / 9 : *h * 4 / 3;
+    return 1;
+}
 void nv2a_host_set_post_aa(int a) { st_aa = a; }
 void nv2a_host_set_sharpen(float v) { st_sharpen = v; }
 void nv2a_host_set_aniso(int n) { st_aniso = n; }
@@ -181,7 +214,7 @@ static void test_keys_frozen(void)
         { XS_DISPLAY_FILTER, "display.filter", "nearest|linear|integer" },
         { XS_DISPLAY_OVERSCAN, "display.overscan", "off|crop|fill" },
         { XS_DISPLAY_FIT, "display.fit", "letterbox|fill16x10" },
-        { XS_GRAPHICS_RENDER_SCALE, "graphics.render_scale", "" },
+        { XS_GRAPHICS_RENDER_SCALE, "graphics.render_scale", "screen|1|720p|2|1080p|3|1440p|4|2160p" },
         { XS_GRAPHICS_ANISO, "graphics.aniso", "off|2x|4x|8x|16x" },
         { XS_GRAPHICS_AA, "graphics.aa", "off|fxaa|smaa" },
         { XS_GRAPHICS_SHARPEN, "graphics.sharpen", "" },
@@ -246,6 +279,7 @@ static void test_keys_frozen(void)
         { XS_GRAPHICS_SOFTBODY, "graphics.softbody", "" },
         { XS_INPUT_FIRST_PAD, "input.first_pad", "player1|player2" },
         { XS_GRAPHICS_RENDERER, "graphics.renderer", "standard|native" },
+        { XS_INPUT_BACKGROUND, "input.background", "play|neutral" },
     };
     /* The title slots have no key of their own (test_title_settings). */
     CHECK(sizeof k / sizeof k[0] == XS_COUNT - (XS_TITLE_LAST - XS_TITLE_0 + 1)
@@ -297,11 +331,446 @@ static void test_table_whole(void)
     }
 }
 
-int main(void)
+/* What the rows ask the backends and the title. */
+static int st_patch, st_texup_can, st_texup_max = 4, st_hold;
+static float st_hdr_room = 1.0f;
+int  recomp_patch_enabled(const char *key) { return st_patch && !strcmp(key, "graphics.bloom"); }
+int  nv2a_texup_supported(void) { return st_texup_can; }
+unsigned nv2a_texup_max_scale(void) { return (unsigned)st_texup_max; }
+int  nv2a_filmup_supported(void) { return 0; }
+static int st_usable, st_gp, st_scheme_offered;
+int  xbox_OverlayRowUsable(xs_id id) { (void)id; return st_usable; }
+int  apu_gp_wired(void) { return st_gp; }
+int  xbox_InputControlSchemeOffered(void) { return st_scheme_offered; }
+int  nv2a_texscale_held(void) { return st_hold; }
+float nv2a_host_hdr_potential(void) { return st_hdr_room; }
+void nv2a_host_hdr_levels(float *pk, float *pw, float *hw) { *pk = 620; *pw = 200; *hw = 200; }
+
+#define TEXT(id, v, want) do { char t_[96]; xbox_SettingRowValueText((id), (v), t_, sizeof t_); \
+    if (strcmp(t_, (want))) (fprintf)(stderr, "FAIL text \"%s\", want \"%s\"\n", t_, (want)); \
+    CHECK(!strcmp(t_, (want))); } while (0)
+
+static void wide_base(int *w, int *h)
+{
+    *w = xbox_SettingValue(XS_DISPLAY_ASPECT) != 0 ? 720 : 640;
+    *h = 480;
+}
+
+/* xbox_settings_rows.h, with the two title settings of main in their slots. */
+static void test_rows(void)
+{
+    const xs_id video = XS_TITLE_0;
+    xbox_setting_row r;
+    xbox_settings_edit e;
+    double v[40];
+    int i, n;
+
+    /* Every setting has its words, and as many names as choices; the names
+     * are its own (one per key). */
+    for (i = 0; i < XS_COUNT; i++) {
+        const xs_setting *s = xbox_SettingGet((xs_id)i);
+        if (i >= XS_TITLE_0 && i <= XS_TITLE_LAST && !xbox_SettingsTitleOf((xs_id)i)) {
+            CHECK(!xbox_SettingRowOffered((xs_id)i));
+            continue;
+        }
+        xbox_SettingRow((xs_id)i, &r);
+        /* A title's own setting may come without help. */
+        if (!r.label[0] || !r.hint || (!r.hint[0] && !xbox_SettingsTitleOf((xs_id)i)) || r.step <= 0)
+            (fprintf)(stderr, "FAIL no words: %s\n", s->key);
+        CHECK(r.label[0] && r.hint && (r.hint[0] || xbox_SettingsTitleOf((xs_id)i)) && r.step > 0);
+        if (!xbox_SettingsTitleOf((xs_id)i) && (!r.brief[0] || strlen(r.brief) > XS_BRIEF_MAX))
+            (fprintf)(stderr, "FAIL brief: %s\n", s->key);
+        CHECK(r.brief && (xbox_SettingsTitleOf((xs_id)i) || (r.brief[0] && strlen(r.brief) <= XS_BRIEF_MAX)));
+        CHECK(xbox_SettingFind(s->key) == (xs_id)i);
+        if (s->type == XS_CHOICE && r.names) {
+            int a = 0, b = 0;
+            while (s->choices[a]) a++;
+            while (r.names[b]) b++;
+            CHECK(a == b);
+        }
+    }
+    CHECK(xbox_SettingFind("no.such") == XS_COUNT && xbox_SettingFind("") == XS_COUNT);
+    CHECK(!xbox_SettingRowOffered(XS_COUNT) && xbox_SettingRowInactive(XS_COUNT));
+    xbox_SettingRow(video, &r);
+    CHECK(!strcmp(r.label, k_title[0].label) && !strcmp(r.names[1], k_title[0].names[1]));
+    TEXT(video, 1, k_title[0].names[1]);
+
+    TEXT(XS_GRAPHICS_AA, 2, "SMAA");
+    TEXT(XS_GRAPHICS_RENDER_SCALE, 1, "640x480");
+    TEXT(XS_GRAPHICS_RENDER_SCALE, 5, "1920x1440");
+    xbox_SettingsBaseSize(1280, 720);        /* a title in its 720p mode */
+    TEXT(XS_GRAPHICS_RENDER_SCALE, 3, "2560x1440");
+    xbox_SettingsBaseSize(0, 0);
+    TEXT(XS_GRAPHICS_RENDER_SCALE, 3, "1280x960");
+    {   /* The sizes, on the renderer that draws them; elsewhere whole steps. */
+        const char *was = recomp_env(RENV_PB_BACKEND);
+        char keep[32];
+        double sv[16];
+        snprintf(keep, sizeof keep, "%s", was ? was : "");
+        recomp_env_set(RENV_PB_BACKEND, "cpu");
+        xbox_SettingReset(XS_GRAPHICS_RENDER_SCALE);
+        CHECK(xbox_SettingRowValues(XS_GRAPHICS_RENDER_SCALE, sv, 16) == 4 && sv[0] == 1 && sv[3] == 7);
+        TEXT(XS_GRAPHICS_RENDER_SCALE, 4, "1280x960");          /* 1080p there */
+        recomp_env_set(RENV_PB_BACKEND, "vulkan");
+        CHECK(xbox_SettingRowValues(XS_GRAPHICS_RENDER_SCALE, sv, 16) == 6
+              && sv[0] == 0 && sv[1] == 1 && sv[2] == 2 && sv[3] == 4 && sv[4] == 6 && sv[5] == 8);
+        TEXT(XS_GRAPHICS_RENDER_SCALE, 0, "Match screen (1440x1080)");
+        TEXT(XS_GRAPHICS_RENDER_SCALE, 4, "1440x1080");
+        /* An older file's 2x is kept, shown, and stepped away from. */
+        xbox_SettingSet(XS_GRAPHICS_RENDER_SCALE, 3);
+        CHECK(xbox_SettingRowValues(XS_GRAPHICS_RENDER_SCALE, sv, 16) == 7 && sv[3] == 3);
+        CHECK(xbox_SettingRowStep(XS_GRAPHICS_RENDER_SCALE, 1, 0) && xbox_SettingValue(XS_GRAPHICS_RENDER_SCALE) == 4);
+        /* 720p is no larger than a 720p title's own. */
+        xbox_SettingsBaseSize(1280, 720);
+        xbox_SettingReset(XS_GRAPHICS_RENDER_SCALE);
+        CHECK(xbox_SettingRowValues(XS_GRAPHICS_RENDER_SCALE, sv, 16) == 5 && sv[2] == 4);
+        TEXT(XS_GRAPHICS_RENDER_SCALE, 4, "1920x1080");
+        xbox_SettingsBaseSize(0, 0);
+        recomp_env_set(RENV_PB_BACKEND, keep[0] ? keep : NULL);
+    }
+    {   /* a size that follows the aspect ratio */
+        const double was = xbox_SettingValue(XS_DISPLAY_ASPECT);
+        xbox_SettingsBaseSizeFn(wide_base);
+        xbox_SettingSet(XS_DISPLAY_ASPECT, 0);
+        TEXT(XS_GRAPHICS_RENDER_SCALE, 5, "1920x1440");
+        xbox_SettingSet(XS_DISPLAY_ASPECT, 1);
+        TEXT(XS_GRAPHICS_RENDER_SCALE, 5, "2160x1440");
+        xbox_SettingSet(XS_DISPLAY_ASPECT, was);
+        xbox_SettingsBaseSizeFn(NULL);
+        TEXT(XS_GRAPHICS_RENDER_SCALE, 5, "1920x1440");
+    }
+    TEXT(XS_GRAPHICS_SHARPEN, 0.35, "35%");
+    TEXT(XS_INPUT_RUMBLE, 1, "1.00 (original)");
+    TEXT(XS_INPUT_RUMBLE, 0, "Off");
+    TEXT(XS_DISPLAY_FULLSCREEN, 1, "On");
+    TEXT(XS_GRAPHICS_HDR_PEAK, 0, "Display (620 nits)");
+    TEXT(XS_GRAPHICS_HDR_HUD, 0, "Same as paper white");
+    TEXT(XS_GRAPHICS_HDR_PAPER, 200, "200 nits");
+
+    /* Offered. */
+    CHECK(xbox_SettingRowOffered(XS_GRAPHICS_AA) && !xbox_SettingRowOffered(XS_GRAPHICS_BLOOM));
+    st_patch = 1;
+    CHECK(xbox_SettingRowOffered(XS_GRAPHICS_BLOOM) && !xbox_SettingRowOffered(XS_GRAPHICS_SOFTBODY));
+    st_patch = 0;
+    CHECK(!xbox_SettingRowOffered(XS_GRAPHICS_TEXUP) && !xbox_SettingRowOffered(XS_GRAPHICS_HDR));
+    st_texup_can = 1, st_hdr_room = 2;
+    CHECK(xbox_SettingRowOffered(XS_GRAPHICS_TEXUP) && xbox_SettingRowOffered(XS_GRAPHICS_HDR));
+    xbox_SettingSet(XS_GRAPHICS_TEXUP, 1);
+    CHECK(xbox_SettingRowOffered(XS_GRAPHICS_TEXUP_SCALE));
+    st_texup_max = 2;
+    CHECK(!xbox_SettingRowOffered(XS_GRAPHICS_TEXUP_SCALE) && xbox_SettingRowOffered(XS_GRAPHICS_TEXUP_ROADS));
+    xbox_SettingReset(XS_GRAPHICS_TEXUP);
+    CHECK(!xbox_SettingRowOffered(XS_GRAPHICS_TEXUP_ROADS));
+    st_texup_can = 0, st_hdr_room = 1;
+    /* What only the running overlay, the mixer or the pads know (display.fit
+     * is hidden by main). */
+    CHECK(!xbox_SettingRowOffered(XS_AUDIO_MENU_SOUNDS) && !xbox_SettingRowOffered(XS_AUDIO_CUSTOM_LEVEL));
+    CHECK(xbox_SettingRowOffered(XS_AUDIO_FX_LEVEL) && !xbox_SettingRowOffered(XS_INPUT_CONTROL_SCHEME));
+    st_usable = st_gp = st_scheme_offered = 1;
+    CHECK(xbox_SettingRowOffered(XS_AUDIO_MENU_SOUNDS) && xbox_SettingRowOffered(XS_AUDIO_CUSTOM_LEVEL));
+    CHECK(!xbox_SettingRowOffered(XS_AUDIO_FX_LEVEL) && xbox_SettingRowOffered(XS_INPUT_CONTROL_SCHEME));
+    CHECK(!xbox_SettingRowOffered(XS_DISPLAY_FIT));
+    st_usable = st_gp = st_scheme_offered = 0;
+
+    /* Steps: the ends, round, a switch, a number, a locked setting. */
+    xbox_SettingSet(XS_GRAPHICS_AA, 2);
+    CHECK(!xbox_SettingRowStep(XS_GRAPHICS_AA, 1, 0) && xbox_SettingValue(XS_GRAPHICS_AA) == 2);
+    CHECK(xbox_SettingRowStep(XS_GRAPHICS_AA, 1, 1) && xbox_SettingValue(XS_GRAPHICS_AA) == 0);
+    CHECK(!xbox_SettingRowStep(XS_GRAPHICS_AA, -1, 0));
+    CHECK(xbox_SettingRowStep(XS_GRAPHICS_AA, -1, 1) && xbox_SettingValue(XS_GRAPHICS_AA) == 2);
+    xbox_SettingSet(XS_AUDIO_MUTE, 0);
+    CHECK(!xbox_SettingRowStep(XS_AUDIO_MUTE, -1, 0));
+    CHECK(xbox_SettingRowStep(XS_AUDIO_MUTE, 1, 0) && !xbox_SettingRowStep(XS_AUDIO_MUTE, 1, 0));
+    CHECK(xbox_SettingRowStep(XS_AUDIO_MUTE, 1, 1) && xbox_SettingValue(XS_AUDIO_MUTE) == 0);
+    {
+        const xs_setting *s = xbox_SettingGet(XS_INPUT_DEADZONE);   /* a number: its ends */
+        xbox_setting_row dz;
+        xbox_SettingRow(XS_INPUT_DEADZONE, &dz);
+        xbox_SettingSet(XS_INPUT_DEADZONE, s->max);
+        CHECK(!xbox_SettingRowStep(XS_INPUT_DEADZONE, 1, 0));
+        CHECK(xbox_SettingRowStep(XS_INPUT_DEADZONE, 1, 1) && s->value == s->min);
+        CHECK(xbox_SettingRowStep(XS_INPUT_DEADZONE, 1, 0) && s->value == s->min + dz.step);
+        xbox_SettingReset(XS_INPUT_DEADZONE);
+        n = 0;
+    }
+    /* By value: the default follows the default again, moved away and back;
+     * another is the player's. */
+    xbox_SettingReset(XS_GRAPHICS_AA);
+    CHECK(xbox_SettingRowSet(XS_GRAPHICS_AA, 2) && xbox_SettingGet(XS_GRAPHICS_AA)->user);
+    CHECK(!xbox_SettingRowSet(XS_GRAPHICS_AA, 2));
+    CHECK(xbox_SettingRowSet(XS_GRAPHICS_AA, 0) && !xbox_SettingGet(XS_GRAPHICS_AA)->user);
+    CHECK(xbox_SettingRowStep(XS_GRAPHICS_AA, 1, 0) && xbox_SettingRowStep(XS_GRAPHICS_AA, -1, 0));
+    CHECK(xbox_SettingValue(XS_GRAPHICS_AA) == 0 && !xbox_SettingGet(XS_GRAPHICS_AA)->user);
+    /* A menu without FXAA (choice 1): stepped over, not in the list unless it
+     * is the value, and a step from it goes on. */
+    CHECK(xbox_SettingRowValuesSkip(XS_GRAPHICS_AA, 2, v, 40) == 2 && v[0] == 0 && v[1] == 2);
+    CHECK(xbox_SettingRowStepSkip(XS_GRAPHICS_AA, 1, 0, 2) && xbox_SettingValue(XS_GRAPHICS_AA) == 2);
+    xbox_SettingSet(XS_GRAPHICS_AA, 1);
+    CHECK(xbox_SettingRowValuesSkip(XS_GRAPHICS_AA, 2, v, 40) == 3 && v[1] == 1);
+    CHECK(xbox_SettingRowStepSkip(XS_GRAPHICS_AA, -1, 0, 2) && xbox_SettingValue(XS_GRAPHICS_AA) == 0);
+    CHECK(!xbox_SettingRowStepSkip(XS_GRAPHICS_AA, -1, 0, 2));
+    n = 0;
+    for (i = 0; i < XS_COUNT; i++)
+        if (xbox_SettingGet((xs_id)i)->locked) {
+            const double was = xbox_SettingValue((xs_id)i);
+            CHECK(xbox_SettingRowInactive((xs_id)i) && !xbox_SettingRowStep((xs_id)i, 1, 1));
+            CHECK(xbox_SettingValue((xs_id)i) == was);
+            n++;
+        }
+    CHECK(n > 0);
+    /* Maximum, where the host has none, and the languages not on the disc. */
+    xbox_SettingsSetHost(XS_HOST_WINDOWS);
+    CHECK(xbox_SettingRowValues(XS_POWER_MODE, v, 40) == (xbox_PowerStockHidden(XS_HOST_WINDOWS) ? 3 : 4));
+    xbox_SettingsSetLanguages(0);
+    CHECK(!xbox_SettingRowOffered(XS_GAME_LANGUAGE) && !xbox_SettingRowStep(XS_GAME_LANGUAGE, 1, 1));
+    xbox_SettingsSetLanguages(1u | 8u | 16u);
+    CHECK(xbox_SettingRowOffered(XS_GAME_LANGUAGE));
+    CHECK(xbox_SettingRowValues(XS_GAME_LANGUAGE, v, 40) == 3 && v[1] == 3 && v[2] == 4);
+    xbox_SettingSet(XS_GAME_LANGUAGE, 0);
+    CHECK(xbox_SettingRowStep(XS_GAME_LANGUAGE, 1, 0) && xbox_SettingValue(XS_GAME_LANGUAGE) == 3);
+    xbox_SettingReset(XS_GAME_LANGUAGE);
+    xbox_SettingsSetLanguages(0);
+
+    /* When, and Cancel: values and "follows its default" come back. */
+    CHECK(xbox_SettingRowWhen(XS_DISPLAY_ASPECT) == XS_WHEN_RESTART);
+    CHECK(xbox_SettingRowWhen(XS_GRAPHICS_AA) == XS_WHEN_NOW && !xbox_SettingRowPending(XS_GRAPHICS_AA));
+    xbox_SettingReset(XS_GRAPHICS_AA);
+    xbox_SettingSet(XS_GRAPHICS_SHARPEN, 0.5);
+    xbox_SettingReset(video);
+    {
+        const xs_id ids[] = { XS_GRAPHICS_AA, XS_GRAPHICS_SHARPEN, video, XS_COUNT };
+        const double aa = xbox_SettingValue(XS_GRAPHICS_AA), vid = xbox_SettingValue(video);
+        xbox_SettingsEditBegin(&e, ids, 4);
+        CHECK(e.n == 3);
+        CHECK(xbox_SettingRowStep(XS_GRAPHICS_AA, 1, 1) && xbox_SettingRowStep(XS_GRAPHICS_SHARPEN, 1, 0));
+        CHECK(xbox_SettingRowStep(video, -1, 1) && xbox_SettingRowPending(video));
+        CHECK(xbox_SettingGet(XS_GRAPHICS_AA)->user);
+        xbox_SettingsEditCancel(&e);
+        CHECK(xbox_SettingValue(XS_GRAPHICS_AA) == aa && !xbox_SettingGet(XS_GRAPHICS_AA)->user);
+        CHECK(fabs(xbox_SettingValue(XS_GRAPHICS_SHARPEN) - 0.5) < 1e-9 && xbox_SettingGet(XS_GRAPHICS_SHARPEN)->user);
+        CHECK(xbox_SettingValue(video) == vid && !xbox_SettingRowPending(video));
+    }
+    xbox_SettingReset(XS_GRAPHICS_SHARPEN);
+    xbox_SettingReset(XS_GRAPHICS_RENDER_SCALE);
+    xbox_SettingReset(XS_AUDIO_MUTE);
+}
+
+/* A host that names no settings file: the rows show what the environment
+ * holds, a change applies and nothing is written. */
+static int without_file(void)
+{
+    remove("settings.toml");
+    set_env("RECOMP_GFX_AA", "smaa");
+    set_env("RECOMP_SETTINGS", NULL);
+    CHECK(xbox_SettingsKept());
+    xbox_SettingsWithoutFile();
+    CHECK(!xbox_SettingsKept() && !xbox_SettingsPath()[0]);
+    CHECK(xbox_SettingValue(XS_GRAPHICS_AA) == 2 && xbox_SettingValue(XS_GRAPHICS_RENDER_SCALE) >= 1);
+    CHECK(!xbox_SettingsNeedRestart() && !xbox_SettingRowInactive(XS_GRAPHICS_AA));
+    CHECK(xbox_SettingFind("no.such") == XS_COUNT);
+    CHECK(xbox_SettingRowStep(XS_GRAPHICS_AA, -1, 0) && st_aa == 1);
+    xbox_SettingsFlushWait();
+    CHECK(fopen("settings.toml", "rb") == NULL);
+    (fprintf)(stderr, "overlay_settings without a file: %d checks, %d failed\n", s_checks, s_fail);
+    return s_fail ? 1 : 0;
+}
+
+/* A host with its own save folder. */
+static int at_folder(void)
+{
+    char *text;
+    remove("settings.toml");
+    set_env("RECOMP_SETTINGS", NULL);
+    set_env("RECOMP_GFX_AA", NULL);
+    xbox_SettingsInitAt(".");
+    set_env("RECOMP_GFX_AA", "fxaa");        /* the host's env_default */
+    xbox_SettingsGameDefault("RECOMP_GFX_AA", "fxaa");
+    xbox_SettingsFinish();
+    xbox_SettingsWithoutFile();                             /* the overlay's call: nothing now */
+    CHECK(xbox_SettingsKept() && !strcmp(xbox_SettingsPath(), "./settings.toml"));
+    CHECK(xbox_SettingValue(XS_GRAPHICS_AA) == 1);
+    CHECK(xbox_SettingRowSet(XS_GRAPHICS_AA, 2));
+    xbox_SettingsFlushWait();
+    text = read_file("settings.toml");
+    CHECK(text && strstr(text, "aa = \"smaa\""));
+    CHECK(xbox_SettingRowSet(XS_GRAPHICS_AA, 1));           /* back to the title's default */
+    xbox_SettingsFlushWait();
+    text = read_file("settings.toml");
+    CHECK(text && !strstr(text, "aa ="));
+    remove("settings.toml");
+    (fprintf)(stderr, "overlay_settings in a folder: %d checks, %d failed\n", s_checks, s_fail);
+    return s_fail ? 1 : 0;
+}
+
+static recomp_cfg *reload(int flags)
+{
+    char err[512];
+    recomp_cfg *c = recomp_cfg_load_file_flags("settings.toml", flags, err, sizeof err);
+    if (!c)
+        (fprintf)(stderr, "%s\n%s", err, read_file("settings.toml"));
+    return c;
+}
+
+/* Keys this build does not know, in sections it does: they go back under
+ * their section's header, and what is written can be read. `damaged`: the
+ * form an earlier writer left (dotted first, then the header). */
+static int kept_keys(int damaged)
+{
+    int flags;
+    write_file("settings.toml", damaged ?
+        "graphics.old_thing = 1\naudio.gone = \"x\"\n[graphics]\nsharpen = 0.5\n" :
+        "loose = 3\ndisplay = 5\nmystery.key = 7\nmystery.\"a b\" = 1\n"
+        "[graphics]\nold_thing = 1\nsharpen = 0.5\nsub.x = true\naa.deep = 1\n"
+        "[audio]\ngone = \"x\"\ncustom_music_dir = \"/music\"\n");
+    set_env("RECOMP_SETTINGS", NULL);
+    xbox_SettingsInitAt(".");
+    xbox_SettingsFinish();
+    CHECK(xbox_SettingValue(XS_GRAPHICS_SHARPEN) == 0.5);
+    xbox_SettingSet(XS_INPUT_RUMBLE, 0.5);
+    xbox_SettingSet(XS_GRAPHICS_AA, 2);
+    if (damaged)
+        xbox_SettingsSetText("audio.custom_music_dir", "/music");
+    xbox_SettingsFlushWait();
+    for (flags = 0; flags < 2; flags++) {                       /* strict, and the overlay's */
+        recomp_cfg *c = reload(flags ? RCFG_REOPEN_TABLES : 0);
+        CHECK(c != NULL);
+        if (!c)
+            continue;
+        CHECK(recomp_cfg_float(c, "graphics.sharpen", 0) == 0.5);
+        CHECK(!strcmp(recomp_cfg_string(c, "graphics.aa", ""), "smaa"));
+        CHECK(recomp_cfg_float(c, "input.rumble", 0) == 0.5);
+        CHECK(recomp_cfg_int(c, "graphics.old_thing", 0) == 1);
+        CHECK(!strcmp(recomp_cfg_string(c, "audio.gone", ""), "x"));
+        CHECK(!strcmp(recomp_cfg_string(c, "audio.custom_music_dir", ""), "/music"));
+        if (!damaged) {
+            CHECK(recomp_cfg_int(c, "loose", 0) == 3 && recomp_cfg_int(c, "mystery.key", 0) == 7);
+            CHECK(recomp_cfg_bool(c, "graphics.sub.x", 0) == 1);
+        }
+        recomp_cfg_free(c);
+    }
+    remove("settings.toml");
+    (fprintf)(stderr, "overlay_settings kept keys: %d checks, %d failed\n", s_checks, s_fail);
+    return s_fail ? 1 : 0;
+}
+
+/* A file that cannot be read is not thrown away by the next change. */
+static int unread_file(void)
+{
+    const char *broken = "[graphics]\nsharpen = 0.5\noops\n";
+    char *text;
+    recomp_cfg *c;
+    remove("settings.toml.bad");
+    write_file("settings.toml", broken);
+    set_env("RECOMP_SETTINGS", NULL);
+    xbox_SettingsInitAt(".");
+    xbox_SettingsFinish();
+    xbox_SettingSet(XS_GRAPHICS_AA, 2);
+    xbox_SettingsFlushWait();
+    text = read_file("settings.toml.bad");
+    CHECK(text && !strcmp(text, broken));
+    c = reload(0);
+    CHECK(c && !strcmp(recomp_cfg_string(c, "graphics.aa", ""), "smaa"));
+    if (c)
+        recomp_cfg_free(c);
+    remove("settings.toml");
+    remove("settings.toml.bad");
+    (fprintf)(stderr, "overlay_settings unread file: %d checks, %d failed\n", s_checks, s_fail);
+    return s_fail ? 1 : 0;
+}
+
+/* The disk fills while the file is written (a file size limit stands in for
+ * it): the old file stays, nothing is left beside it, and the change is
+ * still there to be written at the next flush. */
+static int full_disk(void)
+{
+#if !defined(_WIN32)
+    const char *old = "[graphics]\nsharpen = 0.5\n";
+    struct rlimit was, small;
+    FILE *f;
+    char *text;
+    write_file("settings.toml", old);
+    set_env("RECOMP_SETTINGS", NULL);
+    xbox_SettingsInitAt(".");
+    xbox_SettingsFinish();
+    xbox_SettingSet(XS_GRAPHICS_AA, 2);
+    signal(SIGXFSZ, SIG_IGN);
+    getrlimit(RLIMIT_FSIZE, &was);
+    small = was;
+    small.rlim_cur = 40;
+    setrlimit(RLIMIT_FSIZE, &small);
+    xbox_SettingsFlushWait();
+    setrlimit(RLIMIT_FSIZE, &was);
+    text = read_file("settings.toml");
+    CHECK(text && !strcmp(text, old));
+    f = fopen("settings.toml.tmp", "rb");
+    CHECK(f == NULL);
+    if (f)
+        fclose(f);
+    xbox_SettingsFlushWait();
+    text = read_file("settings.toml");
+    CHECK(text && strstr(text, "aa = \"smaa\"") && strstr(text, "sharpen = 0.5"));
+    remove("settings.toml");
+    (fprintf)(stderr, "overlay_settings full disk: %d checks, %d failed\n", s_checks, s_fail);
+#endif
+    return s_fail ? 1 : 0;
+}
+
+/* A disk that takes for ever: the .tmp is a pipe, whose open waits for a
+ * reader. The flush comes back all the same, a later one replaces a text not
+ * begun, and the wait is back when the last is written. */
+static int slow_disk(void)
+{
+#if !defined(_WIN32)
+    char got[4096];
+    size_t n;
+    FILE *f;
+    const char *text;
+    remove("settings.toml");
+    remove("settings.toml.tmp");
+    set_env("RECOMP_SETTINGS", NULL);
+    xbox_SettingsInitAt(".");
+    xbox_SettingsFinish();
+    CHECK(mkfifo("settings.toml.tmp", 0600) == 0);
+    alarm(20);                              /* a flush that waits ends here */
+    xbox_SettingSet(XS_GRAPHICS_AA, 2);
+    xbox_SettingsFlush();
+    xbox_SettingSet(XS_GRAPHICS_SHARPEN, 0.5);
+    xbox_SettingsFlush();
+    f = fopen("settings.toml.tmp", "rb");   /* the disk is back */
+    CHECK(f != NULL);
+    n = f ? fread(got, 1, sizeof got - 1, f) : 0;
+    got[n] = 0;
+    if (f)
+        fclose(f);
+    CHECK(strstr(got, "aa = \"smaa\"") != NULL);
+    /* The first text went to the pipe, or the second already in its place;
+     * a change after it goes to a file of its own. */
+    usleep(200000);
+    remove("settings.toml.tmp");
+    remove("settings.toml");
+    xbox_SettingSet(XS_GRAPHICS_SHARPEN, 0.25);
+    xbox_SettingsFlushWait();
+    text = read_file("settings.toml");
+    CHECK(text && strstr(text, "aa = \"smaa\"") && strstr(text, "sharpen = 0.25"));
+    remove("settings.toml");
+    (fprintf)(stderr, "overlay_settings slow disk: %d checks, %d failed\n", s_checks, s_fail);
+#endif
+    return s_fail ? 1 : 0;
+}
+
+int main(int argc, char **argv)
 {
     const char *path = "overlay_settings_test.toml";
     const xs_setting *s;
     char *text;
+
+    if (argc > 1)
+        return !strcmp(argv[1], "without") ? without_file()
+             : !strcmp(argv[1], "kept") ? kept_keys(0)
+             : !strcmp(argv[1], "damaged") ? kept_keys(1)
+             : !strcmp(argv[1], "unread") ? unread_file()
+             : !strcmp(argv[1], "slow") ? slow_disk()
+             : !strcmp(argv[1], "full") ? full_disk() : at_folder();
 
     write_file(path,
         "# a user's file\n"
@@ -318,6 +787,7 @@ int main(void)
         "[input]\n"
         "deadzone = 3277\n"
         "rumble = 1.8\n"               /* an older slider's value, between two steps */
+        "joystick = \"rt=b0,a2~;a=b1\"\n"   /* a text setting: a flight stick's bindings */
         "[power]\n"
         "mode = \"battery\"\n"
         "[display]\n"                 /* an older writer's split section */
@@ -333,6 +803,7 @@ int main(void)
     set_env("RECOMP_AUDIO_VOLUME", "0.25");          /* the user's own */
     set_env("RECOMP_AUDIO_MUTE", NULL);
     set_env("RECOMP_AUDIO_MUSIC_DIR", NULL);
+    set_env("RECOMP_INPUT_JOYSTICK", NULL);
     set_env("RECOMP_PRESENT_OVERSCAN", NULL);
     set_env("RECOMP_PRESENT_PACING", NULL);
     set_env("RECOMP_PRESENT_SPIN_LEAD", NULL);
@@ -378,6 +849,8 @@ int main(void)
     {
         int locked = 1;
         CHECK(!strcmp(xbox_SettingsText("audio.custom_music_dir", &locked), "/music/My \"Best\" \xC5\x90szi \xC5\xB1r"));
+        CHECK(!strcmp(xbox_SettingsText("input.joystick", NULL), "rt=b0,a2~;a=b1"));
+        CHECK(recomp_env(RENV_INPUT_JOYSTICK) && !strcmp(recomp_env(RENV_INPUT_JOYSTICK), "rt=b0,a2~;a=b1"));
         /* BO-230: the soundtrack choice: "" in the file is a value, no key is not */
         CHECK(xbox_SettingsTextIsSet("audio.custom_music_soundtrack") && !xbox_SettingsText("audio.custom_music_soundtrack", NULL)[0]);
         CHECK(xbox_SettingsTextIsSet("audio.custom_music_dir") && !xbox_SettingsTextIsSet("display.present_mode"));
@@ -847,7 +1320,7 @@ int main(void)
 
     xbox_SettingSet(XS_DISPLAY_HUD_FIX, 1);          /* late in the enum, section display */
     xbox_SettingSet(XS_AUDIO_MENU_SOUNDS, 0);        /* later still, section audio */
-    xbox_SettingsFlush();
+    xbox_SettingsFlushWait();
     text = read_file(path);
     CHECK(text != NULL);
     if (text) {
@@ -892,6 +1365,7 @@ int main(void)
         }
         CHECK(strstr(text, "mode = \"performance\""));
         CHECK(strstr(text, "deadzone = 6554"));
+        CHECK(strstr(text, "joystick = \"rt=b0,a2~;a=b1\""));
         CHECK(strstr(text, "overscan = \"off\""));
         CHECK(strstr(text, "fit = \"fill16x10\""));
         CHECK(strstr(text, "filter = \"linear\""));
@@ -918,7 +1392,7 @@ int main(void)
      * (a second [console] would be an error for TOML and the reader). */
     xbox_SettingsSetText("console.hdd_key", "00112233445566778899aabbccddeeff");
     xbox_SettingsSetText("console.eeprom", "/tmp/eeprom.bin");
-    xbox_SettingsFlush();
+    xbox_SettingsFlushWait();
     text = read_file(path);
     {
         const char *cs = text ? strstr(text, "[console]") : NULL;
@@ -936,14 +1410,14 @@ int main(void)
     xbox_SettingReset(XS_GRAPHICS_MOTION_BLUR);
     CHECK(xbox_SettingValue(XS_GRAPHICS_MOTION_BLUR) == 1 && !xbox_SettingGet(XS_GRAPHICS_MOTION_BLUR)->user);
     CHECK(recomp_env(RENV_GFX_MOTION_BLUR) && !strcmp(recomp_env(RENV_GFX_MOTION_BLUR), "1"));
-    xbox_SettingsFlush();
+    xbox_SettingsFlushWait();
     text = read_file(path);
     CHECK(text && !strstr(text, "motion_blur") && strstr(text, "bloom = 0"));
     /* Off again: the default, as shipped, and the file forgets it. */
     xbox_SettingReset(XS_GRAPHICS_CRASH_60FPS);
     CHECK(xbox_SettingValue(XS_GRAPHICS_CRASH_60FPS) == 0 && !xbox_SettingGet(XS_GRAPHICS_CRASH_60FPS)->user);
     CHECK(recomp_env(RENV_GFX_CRASH_60FPS) && !strcmp(recomp_env(RENV_GFX_CRASH_60FPS), "0"));
-    xbox_SettingsFlush();
+    xbox_SettingsFlushWait();
     text = read_file(path);
     CHECK(text && !strstr(text, "crash_60fps"));
 
@@ -951,7 +1425,7 @@ int main(void)
     xbox_SettingReset(XS_DISPLAY_OVERSCAN);
     CHECK(xbox_SettingValue(XS_DISPLAY_OVERSCAN) == 1 && !xbox_SettingGet(XS_DISPLAY_OVERSCAN)->user);
     CHECK(st_overscan == 1);
-    xbox_SettingsFlush();
+    xbox_SettingsFlushWait();
     text = read_file(path);
     CHECK(text && !strstr(text, "overscan"));
 
@@ -1004,7 +1478,7 @@ int main(void)
     CHECK(xbox_SettingValue(XS_INPUT_GLYPHS) == 0);
     xbox_SettingSet(XS_INPUT_GLYPHS, 3);
     CHECK(st_glyphs == 3);
-    xbox_SettingsFlush();
+    xbox_SettingsFlushWait();
     {
         char err[256];
         recomp_cfg *c = recomp_cfg_load_file(path, err, sizeof err);
@@ -1018,7 +1492,7 @@ int main(void)
     CHECK(st_glyphs == 0);
     xbox_SettingSet(XS_INPUT_GLYPHS, 7);                /* positional, the last choice */
     CHECK(st_glyphs == 7);
-    xbox_SettingsFlush();
+    xbox_SettingsFlushWait();
     {
         char err[256];
         recomp_cfg *c = recomp_cfg_load_file(path, err, sizeof err);
@@ -1033,7 +1507,7 @@ int main(void)
     xbox_SettingSet(XS_INPUT_GLYPHS, 8);                /* keyboard, the last choice */
     CHECK(st_glyphs == 8);
     CHECK(xbox_SettingGet(XS_INPUT_GLYPHS)->choices[8] && !xbox_SettingGet(XS_INPUT_GLYPHS)->choices[9]);
-    xbox_SettingsFlush();
+    xbox_SettingsFlushWait();
     {
         char err[256];
         recomp_cfg *c = recomp_cfg_load_file(path, err, sizeof err);
@@ -1049,7 +1523,7 @@ int main(void)
     /* audio.custom_music_level in the file: written by name when changed,
      * forgotten at the default, read back from the file at start. */
     xbox_SettingSet(XS_AUDIO_CUSTOM_LEVEL, 1);
-    xbox_SettingsFlush();
+    xbox_SettingsFlushWait();
     {
         char err[256];
         recomp_cfg *c = recomp_cfg_load_file(path, err, sizeof err);
@@ -1060,13 +1534,13 @@ int main(void)
         }
     }
     xbox_SettingReset(XS_AUDIO_CUSTOM_LEVEL);
-    xbox_SettingsFlush();
+    xbox_SettingsFlushWait();
     text = read_file(path);
     CHECK(text && !strstr(text, "custom_music_level"));
 
     /* graphics.ui_scale in the file: written by name. */
     xbox_SettingSet(XS_GRAPHICS_UI_SCALE, 2);
-    xbox_SettingsFlush();
+    xbox_SettingsFlushWait();
     {
         char err[256];
         recomp_cfg *c = recomp_cfg_load_file(path, err, sizeof err);
@@ -1084,6 +1558,8 @@ int main(void)
     CHECK(st_ui_scale == 4 && xbox_SettingValue(XS_GRAPHICS_UI_SCALE) == 2);
     xbox_SettingReset(XS_GRAPHICS_UI_SCALE);
     CHECK(st_ui_scale == 0);
+
+    test_rows();
 
     remove(path);
     (fprintf)(stderr, "overlay_settings: %d checks, %d failed\n", s_checks, s_fail);

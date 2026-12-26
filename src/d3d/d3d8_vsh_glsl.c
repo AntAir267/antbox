@@ -252,10 +252,10 @@ static int emit_ilu_op(StrBuf *sb, const NV2AVshInstruction *inst)
  *
  * Every vertex runs these, so the rules that cost little are always on
  * (k_alu_fast):
- *  - MAD and the dot products unfused (`precise`): the hardware rounds each
- *    product before it adds, and sums a dot product left to right;
+ *  - MAD and the dot products unfused (`precise`), each product rounded
+ *    before it adds, a dot product summed left to right;
  *  - zero times anything, inf and NaN included, is +0, in MUL, MAD, DST and
- *    the dot products' products (RADV makes one v_mul_dx9_zero of it);
+ *    the dot products' products;
  *  - a zero sum is +0 (-0 + -0 too): an add of +0.0;
  *  - MIN, MAX, SLT and SGE order floats as sign-magnitude integers (-0 < +0,
  *    a positive NaN above +inf), integer ops on the bits;
@@ -269,15 +269,29 @@ static int emit_ilu_op(StrBuf *sb, const NV2AVshInstruction *inst)
  *    lane came out inf or NaN, and only then the fix-up (nv_fixu), in a
  *    branch an ordinary vertex skips. A dot product's products are not
  *    saturated one by one before the sum (k_alu_exact's are).
+ * What it leaves out is the hardware's rounding: its multiplier truncates,
+ * its adder sums in a 29-bit window and truncates (nv2a_vsh_alu.h), where
+ * the GPU rounds: results differ in the last bit or so.
+ * D3D8_GLSL_VSH_RZ (RECOMP_DEBUG=vsh_trunc, k_alu_fast_rz) does that too,
+ * bit for bit the CPU interpreter's: the GPU's product stepped one ulp
+ * toward zero where the mantissas' integer product says it rounded up
+ * (nv_mulz); the adder cuts the smaller addend below the larger's window,
+ * sums, and steps the sum toward zero where its exact error (Fast2Sum) has
+ * the other sign (nv_rz); the dot products sum their truncated products as
+ * integers in the window (nv_wsum). Near the denormals, where the device
+ * flushes, a product's or sum's remainder may be lost and it rounds. About
+ * 4x the instructions (ANTBOX.md "ILU tables and MAC rounding").
  * D3D8_GLSL_VSH_EXACT (RECOMP_DEBUG=vsh_exact, k_alu_exact) runs every MAC
- * op one component at a time, as nv2a_vsh_alu.h, for comparison. Only one
- * of the two sets is in the text: glslang keeps a function that a dead
- * branch calls, and the driver inlines it before it drops it.
+ * op one component at a time, as nv2a_vsh_alu.h, truncating in integers
+ * (nv_mulrz, nv_wsum), for comparison. Only one of the three sets is in the
+ * text: glslang keeps a function that a dead branch calls, and the driver
+ * inlines it before it drops it.
  *
- * The ILU ops (once per instruction, scalar) are always exact, but for the
- * hardware's own approximations of 2^x, log2 and 1/sqrt, as the CPU's.
+ * The ILU ops (once per instruction, scalar) are always exact: EXP, LOG and
+ * LIT through the hardware's own 2^x and log2 tables, as the CPU's; RCP and
+ * RCC truncated; RSQ is inversesqrt.
  *
- * Measured on RADV (Radeon 890M) with nv2a_backend_smoke vshcost, for the
+ * Measured on RADV (an RDNA 3.5 card) with nv2a_backend_smoke vshcost, for the
  * fixed-function transform / with reflection texgen / a skinned, lit
  * title-shaped program: ACO instructions per vertex 179 / 335 / 236 before
  * these rules, 191 / 388 / 235 with them but the NaN and FLT_MAX ones,
@@ -287,7 +301,9 @@ static int emit_ilu_op(StrBuf *sb, const NV2AVshInstruction *inst)
  * (+30% / +47% / +22%: an AND, a compare and the skipped branch an op),
  * 189 / 370 / 241 -> 381 / 1074 / 524 in all; compile (glslang and the
  * driver, MESA_SHADER_CACHE_DISABLE) about 9 / 13 / 10 ms -> 13 / 26 /
- * 16 ms. */
+ * 16 ms. Branch ilu (an RDNA 3.5 card, Mesa 26.2, the same count, all
+ * instructions): 421 / 1114 / 568 -> 475 / 1168 / 568 with the ILU tables
+ * and RCP's truncation; vsh_trunc 1708 / 5759 / 2425. */
 static const char k_alu_head[] =
     "#define NV_FMAX uintBitsToFloat(0x7F7FFFFFu)\n"
     "#define NV_INF uintBitsToFloat(0x7F800000u)\n"
@@ -297,10 +313,150 @@ static const char k_alu_head[] =
     "    uint u = floatBitsToUint(x);\n"
     "    return (u & 0x7F800000u) != 0u ? x : uintBitsToFloat(u & 0x80000000u);\n"
     "}\n"
-    /* -x as the sign bit flipped, a NaN's too (emit_source_n) */
-    "vec4 nv_neg(vec4 x) { return uintBitsToFloat(floatBitsToUint(x) ^ uvec4(0x80000000u)); }\n"
-    "float nv_neg1(float x) { return uintBitsToFloat(floatBitsToUint(x) ^ 0x80000000u); }\n";
+    /* -x as the sign bit flipped, a NaN's too (emit_source_n). Written as
+     * a bitfieldInsert of the inverted sign bit, not an XOR of the bits: on
+     * an RTX 5070 (NVIDIA 595, no SignedZeroInfNanPreserve) the XOR lost
+     * NaN payloads and signs and flushed denormals (the MOV_neg_* goldens
+     * failed on Vulkan and native), the insert keeps them [verified: those
+     * goldens; why the XOR did not survive is a guess: the compiler taking
+     * it for a float negation]. Not yet checked on RADV. */
+    "vec4 nv_neg(vec4 x) {\n"
+    "    uvec4 u = floatBitsToUint(x);\n"
+    "    return uintBitsToFloat(bitfieldInsert(u, (u >> 31) ^ uvec4(1u), 31, 1));\n"
+    "}\n"
+    "float nv_neg1(float x) {\n"
+    "    uint u = floatBitsToUint(x);\n"
+    "    return uintBitsToFloat(bitfieldInsert(u, (u >> 31) ^ 1u, 31, 1));\n"
+    "}\n"
+    /* a * b truncated toward zero, a and b finite and flushed, from the
+     * integer product of the mantissas (nv2a_vsh_mul's truncation): a zero
+     * operand +0, an exponent past 254 +-FLT_MAX, below 1 a zero of the
+     * product's sign */
+    "float nv_mulrz(float a, float b) {\n"
+    "    uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);\n"
+    "    uint ea = (ua >> 23) & 0xFFu, eb = (ub >> 23) & 0xFFu, hi, lo, m;\n"
+    "    if (ea == 0u || eb == 0u) return 0.0;\n"
+    "    umulExtended((ua & 0x7FFFFFu) | 0x800000u, (ub & 0x7FFFFFu) | 0x800000u, hi, lo);\n"
+    "    int e = int(ea + eb) - 127;\n"
+    "    if ((hi & 0x8000u) != 0u) { m = (hi << 8) | (lo >> 24); e += 1; }\n"
+    "    else m = (hi << 9) | (lo >> 23);\n"
+    "    uint s = (ua ^ ub) & 0x80000000u;\n"
+    "    if (e >= 255) return uintBitsToFloat(s | 0x7F7FFFFFu);\n"
+    "    if (e <= 0) return uintBitsToFloat(s);\n"
+    "    return uintBitsToFloat(s | uint(e) << 23 | (m & 0x7FFFFFu));\n"
+    "}\n"
+    /* The adder (nv2a_vsh_sum): finite flushed addends (0 for an unused
+     * lane) aligned to the largest one's leading bit, each cut to 2^-28 of
+     * it, summed exactly as integers (at most 31 bits) and truncated toward
+     * zero; a zero or denormal sum +0, past FLT_MAX +-FLT_MAX */
+    "float nv_wsum(vec4 t) {\n"
+    "    uvec4 u = floatBitsToUint(t), e = (u >> 23) & 0xFFu;\n"
+    "    uint L = max(max(e.x, e.y), max(e.z, e.w));\n"
+    "    uvec4 m = mix((u & 0x7FFFFFu) | 0x800000u, uvec4(0u), equal(e, uvec4(0u)));\n"
+    "    ivec4 sh = ivec4(e) - int(L) + 5;\n"
+    "    m = (m << uvec4(max(sh, 0))) >> uvec4(clamp(-sh, 0, 31));\n"
+    "    ivec4 v = mix(ivec4(m), -ivec4(m), notEqual(u & 0x80000000u, uvec4(0u)));\n"
+    "    int S = v.x + v.y + v.z + v.w;\n"
+    "    if (S == 0) return 0.0;\n"
+    "    uint M = uint(abs(S));\n"
+    "    int k = findMSB(M), be = k + int(L) - 28;\n"
+    "    uint sg = S < 0 ? 0x80000000u : 0u;\n"
+    "    if (be <= 0) return 0.0;\n"
+    "    if (be >= 255) return uintBitsToFloat(sg | 0x7F7FFFFFu);\n"
+    "    uint top = k >= 23 ? M >> uint(k - 23) : M << uint(23 - k);\n"
+    "    return uintBitsToFloat(sg | uint(be) << 23 | (top & 0x7FFFFFu));\n"
+    "}\n"
+    "bool nv_isnan(float x) { return (floatBitsToUint(x) & 0x7FFFFFFFu) > 0x7F800000u; }\n"
+    "bool nv_isinf(float x) { return (floatBitsToUint(x) & 0x7FFFFFFFu) == 0x7F800000u; }\n";
 
+static const char k_alu_fast_rz[] =
+    /* Arithmetic's NaN to 0x7FFFFFFF, and a result infinite from operands
+     * that are not (|a|, |b| below inf) to +-FLT_MAX, on the bits; branch-free,
+     * for the rare path below */
+    "uvec4 nv_fixu(uvec4 u, uvec4 a, uvec4 b) {\n"
+    "    uvec4 m = u & 0x7FFFFFFFu;\n"
+    "    bvec4 fin = lessThan(max(a & 0x7FFFFFFFu, b & 0x7FFFFFFFu), uvec4(0x7F800000u));\n"
+    "    u -= uvec4(equal(m, uvec4(0x7F800000u))) & uvec4(fin);\n"
+    "    return mix(u, uvec4(0x7FFFFFFFu), greaterThan(m, uvec4(0x7F800000u)));\n"
+    "}\n"
+    "vec4 nv_fix(vec4 r, vec4 a, vec4 b) {\n"
+    "    return uintBitsToFloat(nv_fixu(floatBitsToUint(r), floatBitsToUint(a), floatBitsToUint(b)));\n"
+    "}\n"
+    /* Whether a lane of r is inf or NaN: the one test an ordinary vertex
+     * pays an op (an AND and a compare a lane, and a branch no lane takes) */
+    "bool nv_odd(vec4 r) {\n"
+    "    return any(greaterThanEqual(floatBitsToUint(r) & 0x7FFFFFFFu, uvec4(0x7F800000u)));\n"
+    "}\n"
+    /* r (rounded) one ulp toward zero where the exact result is r + e and e
+     * has the other sign: truncation. Only nonzero finite r move (inf is
+     * left to nv_fix, which makes the same FLT_MAX). */
+    "vec4 nv_rz(vec4 r, vec4 e) {\n"
+    "    uvec4 u = floatBitsToUint(r), ue = floatBitsToUint(e);\n"
+    "    uvec4 st = ((ue ^ u) >> 31) & uvec4(notEqual(ue & 0x7FFFFFFFu, uvec4(0u)))\n"
+    "             & uvec4(lessThan((u & 0x7FFFFFFFu) - 1u, uvec4(0x7F7FFFFFu)));\n"
+    "    return uintBitsToFloat(u - st);\n"
+    "}\n"
+    /* zero times anything is +0; the product truncated: the GPU's rounded
+     * product p, stepped one ulp toward zero where it is above the exact
+     * one. The exact product's low 32 bits are the mantissas' plain integer
+     * product; p's mantissa shifted to the same scale (23 or 24 bits, by
+     * p's exponent) minus them is p - |a b| exactly (within 2^23). Only a
+     * normal p moves: inf is nv_fix's (+-FLT_MAX, the same), a denormal the
+     * device's to flush. (fma's remainder would be cheaper, but RADV gave
+     * fma(a, b, -a*b) as 0.) */
+    "vec4 nv_mulz(vec4 a, vec4 b) {\n"
+    "    precise vec4 p = a * b;\n"
+    "    uvec4 ua = floatBitsToUint(a), ub = floatBitsToUint(b), up = floatBitsToUint(p);\n"
+    "    uvec4 lo = ((ua & 0x7FFFFFu) | 0x800000u) * ((ub & 0x7FFFFFu) | 0x800000u);\n"
+    "    uvec4 k = 23u + uvec4(equal((up >> 23) & 0xFFu, ((ua >> 23) & 0xFFu) + ((ub >> 23) & 0xFFu) - 126u));\n"
+    "    ivec4 d = ivec4((((up & 0x7FFFFFu) | 0x800000u) << k) - lo);\n"
+    "    up -= uvec4(greaterThan(d, ivec4(0))) & uvec4(lessThan((up & 0x7FFFFFFFu) - 0x800000u, uvec4(0x7F000000u)));\n"
+    "    bvec4 za = equal(a, vec4(0.0)), zb = equal(b, vec4(0.0));\n"
+    "    return mix(uintBitsToFloat(up), vec4(0.0), bvec4(za.x || zb.x, za.y || zb.y, za.z || zb.z, za.w || zb.w));\n"
+    "}\n"
+    "vec4 nv_mul(vec4 a, vec4 b) {\n"
+    "    vec4 r = nv_mulz(a, b);\n"
+    "    if (nv_odd(r)) r = nv_fix(r, a, b);\n"
+    "    return r;\n"
+    "}\n"
+    /* the adder, two addends: the smaller cut below the larger's 29-bit
+     * window (on the bits), the sum rounded and its exact error taken
+     * (Fast2Sum: |big| >= |small| by exponent), then truncated; a zero sum
+     * +0, on the bits (an add of +0.0 may be folded away) */
+    "vec4 nv_add(vec4 a, vec4 b) {\n"
+    "    uvec4 ua = floatBitsToUint(a), ub = floatBitsToUint(b);\n"
+    "    ivec4 d = ivec4((ua >> 23) & 0xFFu) - ivec4((ub >> 23) & 0xFFu);\n"
+    "    uvec4 ka = uvec4(clamp(-d - 5, 0, 24)), kb = uvec4(clamp(d - 5, 0, 24));\n"
+    "    ua &= mix(uvec4(0xFFFFFFFFu) << min(ka, uvec4(23u)), uvec4(0u), equal(ka, uvec4(24u)));\n"
+    "    ub &= mix(uvec4(0xFFFFFFFFu) << min(kb, uvec4(23u)), uvec4(0u), equal(kb, uvec4(24u)));\n"
+    "    bvec4 ab = greaterThanEqual(d, ivec4(0));\n"
+    "    vec4 big = uintBitsToFloat(mix(ub, ua, ab)), sml = uintBitsToFloat(mix(ua, ub, ab));\n"
+    "    precise vec4 s = big + sml;\n"
+    "    precise vec4 e = sml - (s - big);\n"
+    "    uvec4 ur = floatBitsToUint(nv_rz(s, e));\n"
+    "    vec4 r = uintBitsToFloat(mix(ur, uvec4(0u), equal(ur & 0x7FFFFFFFu, uvec4(0u))));\n"
+    "    if (nv_odd(r)) r = nv_fix(r, a, b);\n"
+    "    return r;\n"
+    "}\n"
+    "vec4 nv_mad(vec4 a, vec4 b, vec4 c) { return nv_add(nv_mul(a, b), c); }\n"
+    /* the dot products: truncated products (n 3: DP3, 4: DP4, 5: DPH with
+     * b.w) summed by the adder; an inf or NaN addend as IEEE, NaN
+     * 0x7FFFFFFF */
+    "float nv_dot(vec4 a, vec4 b, int n) {\n"
+    "    vec4 p = nv_mul(a, b);\n"
+    "    p.w = n == 3 ? 0.0 : n == 4 ? p.w : nv_ftz(b.w);\n"
+    "    if (nv_odd(p)) {\n"
+    "        precise float r = p.x + p.y + p.z + p.w;\n"
+    "        return nv_isnan(r) ? NV_NAN : r;\n"
+    "    }\n"
+    "    return nv_wsum(p);\n"
+    "}\n"
+    "float nv_dp3(vec4 a, vec4 b) { return nv_dot(a, b, 3); }\n"
+    "float nv_dph(vec4 a, vec4 b) { return nv_dot(a, b, 5); }\n"
+    "float nv_dp4(vec4 a, vec4 b) { return nv_dot(a, b, 4); }\n";
+
+/* The MAC with the GPU's rounding: the default (the hardware's truncation,
+ * k_alu_fast_rz, costs ~4x the instructions). */
 static const char k_alu_fast[] =
     /* Arithmetic's NaN to 0x7FFFFFFF, and a result infinite from operands
      * that are not (|a|, |b| below inf) to +-FLT_MAX, on the bits; branch-free,
@@ -372,27 +528,26 @@ static const char k_alu_fast[] =
 
 static const char k_alu_exact[] =
     /* nv2a_vsh_mul: flushed inputs; zero times anything +0; NaN 0x7FFFFFFF;
-     * underflow a zero of the product's sign; finite overflow +-FLT_MAX */
+     * inf times nonzero inf; else truncated (nv_mulrz, in integers) */
     "float nv_mul_x(float a, float b) {\n"
     "    a = nv_ftz(a); b = nv_ftz(b);\n"
-    "    precise float r = a * b;\n"
-    "    uint u = floatBitsToUint(r);\n"
     "    if (a == 0.0 || b == 0.0) return 0.0;\n"
-    "    if (isnan(r)) return NV_NAN;\n"
-    "    if ((u & 0x7F800000u) == 0u) return uintBitsToFloat(u & 0x80000000u);\n"
-    "    if (isinf(r) && !isinf(a) && !isinf(b)) return uintBitsToFloat(u - 1u);\n"
-    "    return r;\n"
+    "    if (nv_isnan(a) || nv_isnan(b)) return NV_NAN;\n"
+    "    if (nv_isinf(a) || nv_isinf(b))\n"
+    "        return uintBitsToFloat(((floatBitsToUint(a) ^ floatBitsToUint(b)) & 0x80000000u) | 0x7F800000u);\n"
+    "    return nv_mulrz(a, b);\n"
     "}\n"
-    /* nv2a_vsh_add: flushed inputs; a zero or denormal sum +0 */
-    "float nv_add_x(float a, float b) {\n"
-    "    a = nv_ftz(a); b = nv_ftz(b);\n"
-    "    precise float r = a + b;\n"
-    "    uint u = floatBitsToUint(r);\n"
-    "    if (isnan(r)) return NV_NAN;\n"
-    "    if ((u & 0x7F800000u) == 0u) return 0.0;\n"
-    "    if (isinf(r) && !isinf(a) && !isinf(b)) return uintBitsToFloat(u - 1u);\n"
-    "    return r;\n"
+    /* nv2a_vsh_sum: flushed addends; inf or NaN as IEEE (NaN 0x7FFFFFFF),
+     * else the adder's window (nv_wsum) */
+    "float nv_sum_x(vec4 t) {\n"
+    "    t = vec4(nv_ftz(t.x), nv_ftz(t.y), nv_ftz(t.z), nv_ftz(t.w));\n"
+    "    if (any(greaterThanEqual(floatBitsToUint(t) & 0x7FFFFFFFu, uvec4(0x7F800000u)))) {\n"
+    "        precise float r = t.x + t.y + t.z + t.w;\n"
+    "        return nv_isnan(r) ? NV_NAN : r;\n"
+    "    }\n"
+    "    return nv_wsum(t);\n"
     "}\n"
+    "float nv_add_x(float a, float b) { return nv_sum_x(vec4(a, b, 0.0, 0.0)); }\n"
     "vec4 nv_mul(vec4 a, vec4 b) {\n"
     "    return vec4(nv_mul_x(a.x, b.x), nv_mul_x(a.y, b.y), nv_mul_x(a.z, b.z), nv_mul_x(a.w, b.w));\n"
     "}\n"
@@ -400,11 +555,9 @@ static const char k_alu_exact[] =
     "    return vec4(nv_add_x(a.x, b.x), nv_add_x(a.y, b.y), nv_add_x(a.z, b.z), nv_add_x(a.w, b.w));\n"
     "}\n"
     "vec4 nv_mad(vec4 a, vec4 b, vec4 c) { return nv_add(nv_mul(a, b), c); }\n"
-    "float nv_dp3(vec4 a, vec4 b) {\n"
-    "    return nv_add_x(nv_add_x(nv_mul_x(a.x, b.x), nv_mul_x(a.y, b.y)), nv_mul_x(a.z, b.z));\n"
-    "}\n"
-    "float nv_dph(vec4 a, vec4 b) { return nv_add_x(nv_dp3(a, b), b.w); }\n"
-    "float nv_dp4(vec4 a, vec4 b) { return nv_add_x(nv_dp3(a, b), nv_mul_x(a.w, b.w)); }\n";
+    "float nv_dp3(vec4 a, vec4 b) { return nv_sum_x(vec4(nv_mul(a, b).xyz, 0.0)); }\n"
+    "float nv_dph(vec4 a, vec4 b) { return nv_sum_x(vec4(nv_mul(a, b).xyz, b.w)); }\n"
+    "float nv_dp4(vec4 a, vec4 b) { return nv_sum_x(nv_mul(a, b)); }\n";
 
 static const char k_alu_tail[] =
     "float nv_mul1(float a, float b) { return nv_mul(vec4(a), vec4(b)).x; }\n"
@@ -424,13 +577,28 @@ static const char k_alu_tail[] =
     "    return f >= -4096.0 && f <= 4096.0 ? int(f) : 0x40000000;\n"
     "}\n"
     "vec4 nv_c(int i) { return uint(i) < %du ? c[i] : vec4(0.0); }\n"
-    /* nv2a_vsh_rcp: NaN 0x7FFFFFFF, +-0 +-inf, 1 exactly 1 */
+    /* nv2a_vsh_rcp: NaN 0x7FFFFFFF, +-0 +-inf, 1 exactly 1; otherwise 1/x
+     * truncated: the mantissa floor(2^47 / m) from the GPU's quotient,
+     * corrected with the exact remainder (umulExtended; 2^47 - m q is below
+     * 2^26 in magnitude, so its low 32 bits are it) */
     "float nv_rcp(float x) {\n"
     "    x = nv_ftz(x);\n"
-    "    if (isnan(x)) return NV_NAN;\n"
+    "    uint u = floatBitsToUint(x), be = (u >> 23) & 0xFFu, s = u & 0x80000000u;\n"
+    "    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return NV_NAN;\n"
     "    if (x == 1.0) return 1.0;\n"
-    "    if (x == 0.0) return uintBitsToFloat(floatBitsToUint(x) | 0x7F800000u);\n"
-    "    return nv_ftz(1.0 / x);\n"
+    "    if (be == 0u) return uintBitsToFloat(s | 0x7F800000u);\n"
+    "    if (be == 0xFFu) return uintBitsToFloat(s);\n"
+    "    uint m = (u & 0x7FFFFFu) | 0x800000u;\n"
+    "    if (m == 0x800000u) return uintBitsToFloat(be < 254u ? s | (254u - be) << 23 : s);\n"
+    "    if (be >= 253u) return uintBitsToFloat(s);\n"
+    "    uint q = uint(140737488355328.0 / float(m)), hi, lo;\n"
+    "    umulExtended(m, q, hi, lo);\n"
+    "    int rem = int(0u - lo);\n"
+    "    for (int i = 0; i < 3; i++) {\n"
+    "        if (rem < 0) { q--; rem += int(m); }\n"
+    "        else if (rem >= int(m)) { q++; rem -= int(m); }\n"
+    "    }\n"
+    "    return uintBitsToFloat(s | (253u - be) << 23 | (q & 0x7FFFFFu));\n"
     "}\n"
     /* 1/x, its magnitude clamped to [2^-64, 2^64]; NaN stays NaN */
     "float nv_rcc(float x) {\n"
@@ -447,7 +615,64 @@ static const char k_alu_tail[] =
     "    if (t == 0.0) return NV_INF;\n"
     "    return nv_ftz(inversesqrt(t));\n"
     "}\n"
-    /* (2^floor(x), x - floor(x), 2^x, 1); a negative x rounded toward -inf
+    /* The ILU's 2^x and log2 tables (nv2a_vsh_alu.h; abaire/nv2a_vsh_cpu
+     * 1ae9f755, Unlicense), in integer arithmetic so every driver gives the
+     * CPU interpreter's bits. NaN and inf tested on the bits: a driver
+     * without SignedZeroInfNanPreserve may fold isnan()/isinf() away. */
+    "const uint NV_EXP2T[33] = uint[33](\n"
+    "    0x00000u, 0x2CE00u, 0x5AA00u, 0x89800u, 0xB9600u, 0xEA400u,\n"
+    "    0x11C400u, 0x14F600u, 0x183800u, 0x1B8E00u, 0x1EF600u, 0x227000u,\n"
+    "    0x25FE00u, 0x29A200u, 0x2D5800u, 0x312400u, 0x350600u, 0x38FC00u,\n"
+    "    0x3D0800u, 0x412C00u, 0x456800u, 0x49BA00u, 0x4E2400u, 0x52A800u,\n"
+    "    0x574600u, 0x5BFC00u, 0x60CE00u, 0x65B800u, 0x6AC200u, 0x6FE400u,\n"
+    "    0x752600u, 0x7A8800u, 0x7FFE00u\n"
+    ");\n"
+    "const uint NV_LOG2T[33] = uint[33](\n"
+    "    0x00000u, 0x02DB6u, 0x059BDu, 0x08493u, 0x0AE2Du, 0x0D6A6u,\n"
+    "    0x0FE20u, 0x12468u, 0x149CEu, 0x16E47u, 0x191DFu, 0x1B4A1u,\n"
+    "    0x1D696u, 0x1F7C9u, 0x2183Fu, 0x23804u, 0x2571Eu, 0x27592u,\n"
+    "    0x2936Bu, 0x2B0ABu, 0x2CD5Au, 0x2E97Cu, 0x3051Au, 0x32035u,\n"
+    "    0x33AD3u, 0x354F7u, 0x36EA9u, 0x387E9u, 0x3A0BDu, 0x3B928u,\n"
+    "    0x3D12Bu, 0x3E8D5u, 0x3FFFFu\n"
+    ");\n"
+    /* nv2a_vsh_exp2_z: 2^floor(p) times the table's 2^f, f to 13 bits */
+    "float nv_exp2z(float p) {\n"
+    "    float fl = floor(p);\n"
+    "    if (fl < -126.0) return 0.0;\n"
+    "    if (fl > 127.0) return NV_INF;\n"
+    "    precise float fr = p - fl;\n"
+    "    uint F = min(uint(fr * 8192.0), 8191u), j = F >> 8, r = F & 255u;\n"
+    "    uint a = NV_EXP2T[j], b = NV_EXP2T[j + 1u];\n"
+    "    return uintBitsToFloat(uint(int(fl) + 127) << 23 | (a + (((b - a) * r) >> 8)));\n"
+    "}\n"
+    /* nv2a_vsh_log2_z: e + log2(mantissa) in units of 2^-26, truncated to a
+     * float; without 64-bit integers an exponent of 64 or more in units of
+     * 2^-18 (the sum then has 32 bits or more, so the 24 kept are the same) */
+    "float nv_log2z(uint u) {\n"
+    "    int e = int(u >> 23) - 127, sh = 0;\n"
+    "    uint F = (u & 0x7FFFFFu) >> 10, j = F >> 8, r = F & 255u;\n"
+    "    uint la = NV_LOG2T[j], lb = NV_LOG2T[j + 1u];\n"
+    "    uint n = la * 256u + (lb - la) * r, ae = uint(abs(e)), mag;\n"
+    "    if (ae < 64u) mag = e < 0 ? (ae << 26) - n : (ae << 26) + n;\n"
+    "    else { sh = 8; mag = e < 0 ? (ae << 18) - ((n + 255u) >> 8) : (ae << 18) + (n >> 8); }\n"
+    "    if (mag == 0u) return 0.0;\n"
+    "    int m = findMSB(mag);\n"
+    "    uint top = m >= 23 ? mag >> uint(m - 23) : mag << uint(23 - m);\n"
+    "    return uintBitsToFloat((e < 0 ? 0x80000000u : 0u) | uint(m - 26 + sh + 127) << 23\n"
+    "                           | (top & 0x7FFFFFu));\n"
+    "}\n"
+    /* nv2a_vsh_lit_z: nh at or above +0 (or NaN), p not NaN; p * log2 nh
+     * through the MAC's truncating multiplier */
+    "float nv_litz(float nh, float p) {\n"
+    "    if (p == 0.0) return 1.0;\n"
+    "    if (nv_isnan(nh)) return NV_NAN;\n"
+    "    if (nh == 0.0) return p < 0.0 ? NV_INF : 0.0;\n"
+    "    if (nv_isinf(nh)) return p < 0.0 ? 0.0 : NV_INF;\n"
+    "    p = clamp(p, -128.0, uintBitsToFloat(0x42FFFFFFu));\n"
+    "    float l = nv_mulrz(nv_log2z(floatBitsToUint(nh)), p);\n"
+    "    return l >= 128.0 ? NV_INF : nv_exp2z(l);\n"
+    "}\n"
+    /* (2^floor(x), x - floor(x), 2^x from the table, 1); a negative x rounded toward -inf
      * to a multiple of 2^-23 first, one above -2^-23 giving (1, 1, 1, 1) */
     "vec4 nv_exp(float x) {\n"
     "    if (isnan(x)) return vec4(NV_INF, x, NV_NAN, 1.0);\n"
@@ -459,22 +684,26 @@ static const char k_alu_tail[] =
     "    }\n"
     "    float f = floor(x);\n"
     "    precise float fr = x - f;\n"
-    "    return vec4(nv_ftz(exp2(f)), fr, nv_ftz(exp2(x)), 1.0);\n"
+    "    return vec4(nv_ftz(exp2(f)), fr, nv_exp2z(x), 1.0);\n"
     "}\n"
-    /* (exponent, mantissa in [1, 2), log2 |x|, 1), from the bits */
+    /* (exponent, mantissa in [1, 2), log2 |x| from the table, 1), from the bits */
     "vec4 nv_log(float x) {\n"
+    /* the NaN, payload and all (sign cleared), from the raw bits: through
+     * abs and nv_ftz an RTX 5070 (NVIDIA 595, no SignedZeroInfNanPreserve)
+     * gave 0x7FC00000 back as another NaN [verified: LOGP_4 golden] */
+    "    uint a = floatBitsToUint(x) & 0x7FFFFFFFu;\n"
     "    float t = abs(nv_ftz(x));\n"
     "    uint u = floatBitsToUint(t);\n"
-    "    if (isnan(t)) return vec4(t, t, t, 1.0);\n"
+    "    if (a > 0x7F800000u) return uintBitsToFloat(uvec4(a, a, a, 0x3F800000u));\n"
     "    if (t == 0.0) return vec4(-NV_INF, 1.0, -NV_INF, 1.0);\n"
     "    if (isinf(t)) return vec4(NV_INF, 1.0, NV_INF, 1.0);\n"
     "    return vec4(float(int(u >> 23) - 127), uintBitsToFloat((u & 0x7FFFFFu) | 0x3F800000u),\n"
-    "                log2(t), 1.0);\n"
+    "                nv_log2z(u), 1.0);\n"
     "}\n"
     /* (1, N.L, N.L > 0 ? N.H^power : 0, 1), c = (N.L, N.H, -, power): N.L
      * at or below +0 in sign-magnitude order gives no light; a denormal
-     * N.L no specular; a negative N.H (-0 too) is 0; power clamped to
-     * +-128; NaN power or result 0x7FFFFFFF. pow as powf: x^0 = 1. */
+     * N.L no specular; a negative N.H (-0 too) is 0; NaN power 0x7FFFFFFF;
+     * N.H^power through the ILU's tables (nv_litz) */
     "vec4 nv_lit(vec4 c) {\n"
     "    vec4 r = vec4(1.0, 0.0, 0.0, 1.0);\n"
     "    uint ux = floatBitsToUint(c.x);\n"
@@ -482,15 +711,9 @@ static const char k_alu_tail[] =
     "    r.y = c.x;\n"
     "    if ((ux & 0x7F800000u) == 0u) return r;\n"
     "    float nh = nv_ftz(c.y), p = nv_ftz(c.w);\n"
-    "    if (!isnan(nh) && (floatBitsToUint(nh) & 0x80000000u) != 0u) nh = 0.0;\n"
-    "    if (isnan(p)) { r.z = NV_NAN; return r; }\n"
-    "    p = clamp(p, -128.0, 128.0);\n"
-    /* x^0 = 1 chosen on the bits: as a float select, a driver that need
-     * not keep NaNs (no SignedZeroInfNanPreserve) folds it into exp2(0 * y)
-     * and 0^0 came out NaN (RADV, vsh_fc=0: LIT 14 of 448 records) */
-    "    uint q = floatBitsToUint(exp2(p * log2(nh)));\n"
-    "    q = p == 0.0 ? 0x3F800000u : (q & 0x7FFFFFFFu) > 0x7F800000u ? 0x7FFFFFFFu : q;\n"
-    "    r.z = nv_ftz(uintBitsToFloat(q));\n"
+    "    if (!nv_isnan(nh) && (floatBitsToUint(nh) & 0x80000000u) != 0u) nh = 0.0;\n"
+    "    if (nv_isnan(p)) { r.z = NV_NAN; return r; }\n"
+    "    r.z = nv_litz(nh, p);\n"
     "    return r;\n"
     "}\n"
     /* for oD0/oD1, at the end */
@@ -527,7 +750,8 @@ int d3d8_vsh_generate_glsl(const NV2AVshProgram *program, unsigned flags,
             ? ((flags & D3D8_GLSL_CULL_RANGE) ? D3D8_GLSL_VS_OUT_CLIP_CULL : D3D8_GLSL_VS_OUT_CLIP)
             : D3D8_GLSL_VS_OUT);
     sb_append(&sb, "%s%s", k_alu_head,
-              (flags & D3D8_GLSL_VSH_EXACT) ? k_alu_exact : k_alu_fast);
+              (flags & D3D8_GLSL_VSH_EXACT) ? k_alu_exact
+              : (flags & D3D8_GLSL_VSH_RZ) ? k_alu_fast_rz : k_alu_fast);
     sb_append(&sb, k_alu_tail, NV2A_VS_MAX_CONSTANTS);
     for (i = 0, k = 0; i < NV2A_VS_MAX_INPUTS; i++)
         if (inputs & (1u << i))
@@ -587,7 +811,10 @@ int d3d8_vsh_generate_glsl(const NV2AVshProgram *program, unsigned flags,
             "    float pz = (oPos.z * vp.vp_scale.z + vp.vp_scale.w) * pw;\n"
             /* W-buffering: the depth is w over the clip range (spec_ctl.w,
              * fog_param.w: nv2a_vp_consts_fill), linear in distance. */
-            "    if (vp.spec_ctl.w != 0u) pz = (pw * vp.fog_param.w + vp.vp_scale.w) * pw;\n"
+            /* pt_ctl.y bit 2: the triangle's slope offset, raw w, in oPts.y
+             * (nv2a_pb_vsh.wbuf_tri_offset). */
+            "    float w_off = vp.vp_scale.w + ((vp.pt_ctl.y & 4u) != 0u ? oPts.y * vp.fog_param.w : 0.0);\n"
+            "    if (vp.spec_ctl.w != 0u) pz = (pw * vp.fog_param.w + w_off) * pw;\n"
             /* z = zmax times 1/zmax can round an ulp past 1: the far plane
              * would clip Burnout 3's movie quad, which sits at zmax (BO-43).
              * Only that rounding is snapped back; farther geometry clips as
@@ -596,7 +823,7 @@ int d3d8_vsh_generate_glsl(const NV2AVshProgram *program, unsigned flags,
             "    if (pz > pw && pz <= pw * 1.000001) pz = pw;\n"
             /* The W-buffer's depth for the fragment shader to write
              * (D3D8_GLSL_VS_OUT); otherwise the depth the divide gives. */
-            "    o_wz = (vp.spec_ctl.w != 0u) ? pw * vp.fog_param.w + vp.vp_scale.w : pz / pw;\n"
+            "    o_wz = (vp.spec_ctl.w != 0u) ? pw * vp.fog_param.w + w_off : pz / pw;\n"
             /* RECOMP_DEBUG=wbuf_earlyz (spec_ctl.w 2, nv2a_wbuf_e): the depth
              * buffer stores E = B / w - B / clip_max; z = B - B w / clip_max
              * with w kept makes the rasteriser's z / w exactly E, so the
@@ -606,7 +833,7 @@ int d3d8_vsh_generate_glsl(const NV2AVshProgram *program, unsigned flags,
              * it per pixel when it has combiners, NV2A_RC_WBUF_E). */
             "    if (vp.spec_ctl.w == 2u) {\n"
             "        float wbb = 0.0009765625 * vp.fog_param.w;\n"
-            "        if (vp.vp_scale.w == 0.0) pz = fma(-wbb, pw, 0.0009765625);\n"
+            "        if (w_off == 0.0) pz = fma(-wbb, pw, 0.0009765625);\n"
             "        else pz = o_wz > 0.0 ? wbb * (1.0 / o_wz - 1.0) * pw : pw;\n"
             "    }\n"
             "    gl_Position = vec4((oPos.xy * vp.vp_scale.xy + vp.vp_off.xy) * pw, pz, pw);\n");

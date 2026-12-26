@@ -1,6 +1,9 @@
 /*
  * recomp_restart.c - see recomp_restart.h.
  */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE                     /* cpu_set_t */
+#endif
 #include "recomp_restart.h"
 
 #include <stdio.h>
@@ -11,10 +14,16 @@
 #include <windows.h>
 #else
 #include <fcntl.h>
+#include <signal.h>
 #include <limits.h>
 #include <unistd.h>
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
+#elif defined(__linux__) && !defined(__ANDROID__)
+#include <sched.h>
+#define RESTART_AFFINITY 1
+static cpu_set_t s_cpus;                /* the process's, before any pin */
+static int       s_have_cpus;
 #endif
 extern char **environ;
 #endif
@@ -68,14 +77,19 @@ static char **dup_vec(char **v, int n)
 }
 
 #if !defined(_WIN32) && !defined(__ANDROID__)
-/* The executable itself: argv[0] may be a bare name found on PATH. */
+/* The executable itself: argv[0] may be a bare name found on PATH. Read once,
+ * at the start (recomp_restart_init): once the file is replaced, the link
+ * names "<path> (deleted)", while the path as it was has the new file. */
 static const char *exe_path(void)
 {
     static char path[PATH_MAX];
+    if (path[0])
+        return path;
 #if defined(__APPLE__)
     uint32_t n = sizeof path;
     if (_NSGetExecutablePath(path, &n) == 0)
         return path;
+    path[0] = 0;
 #else
     ssize_t n = readlink("/proc/self/exe", path, sizeof path - 1);
     if (n > 0) {
@@ -259,8 +273,16 @@ static void build_exec(void)
 /* The last atexit handler to run (the first registered). */
 static void restart_at_exit(void)
 {
+#if defined(_WIN32)
+    static volatile LONG started;
+#endif
     if (!s_requested || !s_ready)
         return;
+#if defined(_WIN32)
+    /* Once: recomp_restart_before_exit_process may have done it already. */
+    if (InterlockedExchange(&started, 1))
+        return;
+#endif
     fflush(NULL);
 #if defined(_WIN32)
     {
@@ -348,7 +370,7 @@ static void restart_at_exit(void)
 #elif !defined(__ANDROID__)
     {
         int fd, max = (int)sysconf(_SC_OPEN_MAX);
-        const char *exe = exe_path();
+        const char *exe;
 
         /* What this run opened (the log, devices, sockets) does not go
          * along: closed by the exec, not here, where other threads still
@@ -367,10 +389,29 @@ static void restart_at_exit(void)
             dup2(s_err_fd, 2);
         if (s_out_fd >= 0)
             dup2(s_out_fd, 1);
-        (void)exe;
         build_exec();                   /* this program, the AppImage, or another */
         exe = s_built_exe;
+        /* The frametime sampler pthread_kill()s guest threads with SIGPROF.
+         * A SIGPROF still pending here would survive the exec and kill the
+         * new program (default action) before it installs its handler.
+         * Ignoring it discards anything pending, and an ignored signal stays
+         * ignored across execve until the new run's sampler sets its own
+         * handler (TD2002 on the Deck, exit 155). */
+        signal(SIGPROF, SIG_IGN);
+#if defined(RESTART_AFFINITY)
+        /* The mask of the thread that calls exit() stays across the exec, and
+         * a title's own launch exits on a guest thread, pinned to one core:
+         * the whole next run would share it. (A nice value stays too, but
+         * only RECOMP_DEBUG=thread_prio sets one.) */
+        if (s_have_cpus)
+            sched_setaffinity(0, sizeof s_cpus, &s_cpus);
+#endif
         execve(exe, s_built_argv, s_built_envp);
+#if defined(__linux__)
+        /* Its file is gone from the path: this still opens the one running. */
+        if (exe == exe_path())
+            execve("/proc/self/exe", s_built_argv, s_built_envp);
+#endif
         fprintf(stderr, "[RESTART] the program could not be started again (%s)\n", exe);
         fflush(stderr);
     }
@@ -455,9 +496,20 @@ void recomp_restart_init(int argc, char **argv)
         return;
 #if !defined(_WIN32) && !defined(__ANDROID__)
     plan_appimage();
+    (void)exe_path();
+#endif
+#if defined(RESTART_AFFINITY)
+    s_have_cpus = sched_getaffinity(0, sizeof s_cpus, &s_cpus) == 0;
 #endif
     s_ready = 1;
     atexit(restart_at_exit);
+}
+
+void recomp_restart_before_exit_process(void)
+{
+#if defined(_WIN32)
+    restart_at_exit();
+#endif
 }
 
 const char *recomp_restart_note(void)

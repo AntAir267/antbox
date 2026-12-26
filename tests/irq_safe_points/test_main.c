@@ -22,7 +22,10 @@
  *    holder once the new level is written, not at the poster's next try;
  *  - a holder that reaches no safe point: logged at irq_safe_ms, never run;
  *    with irq_safe_force=1 delivered beside it after irq_safe_ms;
- *  - 100k rounds of edits and random posts leave the list intact.
+ *  - 100k rounds of edits and random posts leave the list intact;
+ *  - a post while the holder is above DISPATCH (at 16) runs inside its
+ *    lower back to DISPATCH, on the holder, not only at the lower that lets
+ *    the gate go (Xrecomp 2fb0b446).
  *
  * And queued DPCs (xbox_DpcSetHooks, BO-173), with a fake queue: the timer
  * thread is woken where the console would run them -- the lower that lets
@@ -655,6 +658,55 @@ static DWORD WINAPI dq_sleeper(LPVOID p)
     return 0;
 }
 
+/* ── The lower from a device level to DISPATCH ──────────────────── */
+
+static HANDLE s_hi_mid, s_hi_resume;
+static volatile LONG s_hi_runs_at16, s_hi_runs_after2, s_hi_runs_after0;
+static unsigned long s_hi_tid;
+
+static DWORD WINAPI high_holder(LPVOID p)
+{
+    KIRQL old, at2;
+    (void)p;
+    g_fs_base = 0;
+    s_hi_tid = (unsigned long)GetCurrentThreadId();
+    old = xbox_KfRaiseIrql(DISPATCH_LEVEL);     /* takes the gate */
+    at2 = xbox_KfRaiseIrql(16);                 /* a device level */
+    SetEvent(s_hi_mid);
+    WaitForSingleObject(s_hi_resume, 10000);
+    xbox_IrqSafePoint();                        /* at 16: refused */
+    s_hi_runs_at16 = s_runs;
+    xbox_KfLowerIrql(at2);                      /* back to DISPATCH */
+    s_hi_runs_after2 = s_runs;
+    xbox_KfLowerIrql(old);
+    s_hi_runs_after0 = s_runs;
+    return 0;
+}
+
+static void lower_to_dispatch(void)
+{
+    HANDLE t;
+    int how;
+
+    reset_counts();
+    s_hi_mid = CreateEventW(NULL, FALSE, FALSE, NULL);
+    s_hi_resume = CreateEventW(NULL, FALSE, FALSE, NULL);
+    t = CreateThread(NULL, 0, high_holder, NULL, 0, NULL);
+    WaitForSingleObject(s_hi_mid, 10000);
+    how = deliver(XBOX_IRQ_APU);
+    check(how == XBOX_IRQ_POSTED && s_runs == 0,
+          "lower to 2: a post while the holder is at 16 waits");
+    SetEvent(s_hi_resume);
+    WaitForSingleObject(t, 10000);
+    CloseHandle(t);
+    CloseHandle(s_hi_mid);
+    CloseHandle(s_hi_resume);
+    check(s_hi_runs_at16 == 0, "lower to 2: no safe point at 16");
+    check(s_hi_runs_after2 == 1 && s_run_tid == s_hi_tid,
+          "lower to 2: it runs inside the lower to DISPATCH, on the holder");
+    check(s_hi_runs_after0 == 1, "lower to 2: and only once");
+}
+
 static void dpc_points(void)
 {
     static const XboxDpcHooks hooks = { dq_pending, dq_kick };
@@ -719,6 +771,7 @@ int main(void)
     lower_window();
     wait_and_log();
     stress();
+    lower_to_dispatch();
     dpc_points();
     printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;

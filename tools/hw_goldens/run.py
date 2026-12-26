@@ -85,6 +85,10 @@ def main(argv):
     for backend in backends:
         for name in names:
             gold, build, opts = scenes.SCENES[name]
+            opts = dict(opts)
+            gpu = opts.pop('gpu', None)     # compare options of the GPU backends, where they differ
+            if gpu is not None and backend != 'cpu':
+                opts = gpu
             d = os.path.join(work, backend, name)
             os.makedirs(d, exist_ok=True)
             cap = os.path.join(d, 'scene.nvrcap')

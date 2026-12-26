@@ -14,6 +14,7 @@ set(KERNEL_SOURCES
     kernel_missing.c
     kernel_thread.c
     kernel_sync.c
+    kernel_ksync.c
     kernel_wake.c
     kernel_wait_prof.c
     wait_prof.c
@@ -47,6 +48,8 @@ set(KERNEL_SOURCES
     kernel_bridge.c
     xbox_gamma.c
     xbox_memory_layout.c
+    xbe_image.c
+    xbox_seh.c
     xbox_pvideo.c
     xbox_crash.c
     xbox_report.c

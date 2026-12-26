@@ -90,6 +90,43 @@ static void race_ack_vs_trap(MCPXAPUState *d)
     CHECK("race: the line is up for it", line(d));
 }
 
+/* 7. The lists' pause (0x10C) through the register window: a title that
+ * writes SECTL itself has ended the pause; what it wrote stands. */
+static void pause_ended_by_sectl(MCPXAPUState *d)
+{
+    d->pause_requested = false;
+    mcpx_apu_mmio_write(d, NV_PAPU_FECTL,   /* the race above left it trapped */
+                        NV_PAPU_FECTL_FEMETHMODE_FREE_RUNNING, 4);
+    mcpx_apu_mmio_write(d, NV_PAPU_SECTL, 0x0F, 4);
+    mcpx_apu_mmio_write(d, VP(0x10C), 0, 4);
+    CHECK("0x10C pauses", reg(d, NV_PAPU_SECTL) == 0x07 && d->vp.lists_paused);
+    mcpx_apu_mmio_write(d, NV_PAPU_SECTL, 0x0F, 4);
+    CHECK("a SECTL write ends the pause",
+          reg(d, NV_PAPU_SECTL) == 0x0F && !d->vp.lists_paused);
+}
+
+/* 8. The frame thread runs above the title's threads. On Windows the system
+ * acts on it; elsewhere the platform layer records it, which is what this
+ * reads. */
+static void frame_thread_priority(void)
+{
+    static uint8_t ram[4096];
+    MCPXAPUState *d = mcpx_apu_init_standalone(ram);
+    int prio = 0;
+
+    CHECK("the APU came up", d != NULL);
+    if (!d)
+        return;
+    for (int i = 0; i < 500; i++) {
+        prio = GetThreadPriority(d->apu_thread.thread);
+        if (prio == THREAD_PRIORITY_HIGHEST)
+            break;
+        Sleep(1);
+    }
+    CHECK("the frame thread's priority is HIGHEST", prio == THREAD_PRIORITY_HIGHEST);
+    mcpx_apu_shutdown(d);
+}
+
 int main(void)
 {
     MCPXAPUState *d = (MCPXAPUState *)calloc(1, sizeof(*d));
@@ -172,6 +209,8 @@ int main(void)
     CHECK("unarmed: line low", !line(d));
 
     race_ack_vs_trap(d);
+    pause_ended_by_sectl(d);
+    frame_thread_priority();
 
     if (failures) { printf("apu_irq: %d failure(s)\n", failures); return 1; }
     printf("apu_irq: all passed\n");

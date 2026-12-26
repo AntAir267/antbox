@@ -86,12 +86,14 @@ static const char s_cube_st[] =
     "}\n";
 
 /* Stage i's coordinate `c` with its texture's own border (NV2A_RC_TEX_INSET:
- * scaled and offset into the stored image), else `c` as it is: dims 2 a
- * vec2 already times pc.tex_scale[i].xy, 3 a volume's vec3. */
+ * scaled and offset into the stored image). dims 2: a vec2 already times
+ * pc.tex_scale[i].xy, whose offset is always added: it also carries the tent
+ * filter's nudge (nv2a_tent_shift), 0 without either. dims 3: a volume's vec3,
+ * as it is without a border. */
 static const char *inset_coord(const NV2ACombinerState *st, int i, const char *c,
                                int dims, char *o, size_t n)
 {
-    if (!(st->tex_signed[i] & NV2A_RC_TEX_INSET))
+    if (dims == 3 && !(st->tex_signed[i] & NV2A_RC_TEX_INSET))
         return c;
     if (dims == 3)
         snprintf(o, n, "(%s) * vec3(pc.tex_scale[%d].xy, pc.bump_lum[%d].x)"
@@ -283,6 +285,7 @@ static int generate(const NV2ACombinerState *state, char *buf, int bufsize, int 
              ? "samplerCube" : "sampler2D", i);
     }
     EMIT("%s", hdr ? s_rc_helpers_hdr : s_rc_helpers);
+    EMIT("%s", D3D8_GLSL_CSC);
     {
         int cube2d = 0, cube = 0, refl = 0;
         for (i = 0; i < NV2A_MAX_TEXTURES; i++) {
@@ -532,7 +535,7 @@ static int generate(const NV2ACombinerState *state, char *buf, int bufsize, int 
                 EMIT("        vec2 gs = pc.tex_scale[%d].zw;\n", i);
                 EMIT("        vec2 tc = uv * pc.tex_scale[%d].xy * gs%s;\n", i, lin ? " - 0.5" : "");
                 EMIT("        ivec2 i0 = ivec2(floor(tc));\n");
-                EMIT("        vec2 f = %s;\n", lin ? "tc - floor(tc)" : "vec2(0.0)");
+                EMIT("        vec2 f = %s;\n", lin ? "floor((tc - floor(tc)) * 256.0 + 0.015625) / 256.0" : "vec2(0.0)");
                 EMIT("        x%d = vec4(0.0);\n", 8 + i);
                 EMIT("        for (int k = 0; k < %d; k++) {\n", lin ? 4 : 1);
                 EMIT("            ivec2 o = ivec2(k & 1, k >> 1);\n");
@@ -555,7 +558,7 @@ static int generate(const NV2ACombinerState *state, char *buf, int bufsize, int 
                 EMIT("        vec2 ts = vec2(textureSize(tex%d, 0));\n", i);
                 EMIT("        vec2 tc = uv * pc.tex_scale[%d].xy * ts%s;\n", i, lin ? " - 0.5" : "");
                 EMIT("        ivec2 i0 = ivec2(floor(tc));\n");
-                EMIT("        vec2 f = %s;\n", lin ? "tc - floor(tc)" : "vec2(0.0)");
+                EMIT("        vec2 f = %s;\n", lin ? "floor((tc - floor(tc)) * 256.0 + 0.015625) / 256.0" : "vec2(0.0)");
                 EMIT("        x%d = vec4(0.0);\n", 8 + i);
                 EMIT("        for (int k = 0; k < %d; k++) {\n", lin ? 4 : 1);
                 EMIT("            ivec2 o = ivec2(k & 1, k >> 1);\n");
@@ -585,7 +588,7 @@ static int generate(const NV2ACombinerState *state, char *buf, int bufsize, int 
                 else
                     EMIT("        vec2 tc = pt.xy / q * pc.tex_scale[%d].xy * ts - 0.5;\n", i);
                 EMIT("        ivec2 i0 = ivec2(floor(tc));\n");
-                EMIT("        vec2 f = tc - floor(tc);\n");
+                EMIT("        vec2 f = floor((tc - floor(tc)) * 256.0 + 0.015625) / 256.0;\n");
                 /* pc.win_ctl.z bit i: the depth image was drawn with float
                  * Z; bit 4 + i: the texture is a float depth format, its
                  * words read as e8m16 / e4m12 and compared in depth units
@@ -719,11 +722,11 @@ static int generate(const NV2ACombinerState *state, char *buf, int bufsize, int 
         }
         if (state->tex_signed[i]) {
             /* Signed channels (stored + 128, d3d8_combiners_parse.h): the
-             * filtered byte back to two's complement, / 127, as the MSL. */
+             * filtered byte back to two's complement, * 2/255, as the MSL. */
             static const char ch[4] = { 'b', 'g', 'r', 'a' };
             for (k = 0; k < 4; k++)
                 if (state->tex_signed[i] & (1u << k))
-                    EMIT("    x%d.%c = max((x%d.%c * 255.0 - 128.0) / 127.0, -1.0);\n",
+                    EMIT("    x%d.%c = max((x%d.%c * 255.0 - 128.0) / 127.5, -1.0);\n",
                          8 + i, ch[k], 8 + i, ch[k]);
         }
         if (state->alpha_kill & (1u << i))
@@ -825,6 +828,9 @@ static int generate(const NV2ACombinerState *state, char *buf, int bufsize, int 
     else
         EMIT("        res = vec4(clamp(A * B + (1.0 - saturate(A)) * C + D, 0.0, hi), G);\n");
     EMIT("    }\n");
+    /* ---- CONTROL0's colour-space conversion: after the final combiner (fog
+     * included), before the alpha test; alpha untouched (D3D8_GLSL_CSC) ---- */
+    EMIT("    res.rgb = nv_csc(res.rgb);\n");
 
     /* ---- Alpha test: D3DCMP numbering on 8-bit values ---- */
     EMIT("    if (pc.atest.z != 0u) {\n"

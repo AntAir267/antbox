@@ -3,8 +3,16 @@
 # the XBE with tools/xdk/match (the build's tables) and puts a hook at the top of its body:
 #     if (g_recomp_api_fast && <handler>(<data>...)) return;
 # The handler (src/kernel/xbox_api_*.c) is written and checked against these builds' code only.
-# data: XDK globals the handler needs, by the matcher's data names, passed as guest addresses.
+# data: XDK globals the handler needs, by the matcher's data names, passed as guest addresses;
+#       "self" is the function's own address (the handler checks the function's code against the
+#       code it was written from and reads the addresses it needs out of it).
 # Switched at run time: RECOMP_DEBUG=api_fast=<switch> or the game's nv2a_api_fast_set(); off by default.
+# effects, test: the replacement check (tools/replace_check; ANTBOX.md "Sweep 2 decisions (2026-12-21):
+#       hand-written replacements"). effects is the handler's class: regs (registers only), private
+#       (guest memory only it owns), shared (guest memory others read), external (kernel, GPU, MMIO,
+#       sync: here the push buffer, modelled as a record), fix (a deliberate difference). test names
+#       the file whose test runs the handler against its lifted original from the same inputs;
+#       python -m tools.replace_check fails while an entry has none.
 
 [[function]]
 name = "D3DDevice_SetVertexShaderConstant"
@@ -13,3 +21,40 @@ handler = "xbox_api_SetVertexShaderConstant_4361"
 data = ["D3D_pDevice"]
 switch = "vsconst"
 checked = "Test Drive 2002 TDGame.xbe 0x000E8A40, Default.xbe 0x000AF290 (2026-12-07)"
+effects = "external"
+test = "tools/replace_check/test_api_d3d.py"
+
+# The handlers below check the function's code before their first call (a hash of its bytes with
+# the address operands zeroed, src/kernel/xbox_api_d3d.c; tools/xdk/api_sig.py) and take nothing
+# from code they were not written from; "self" passes the function's address for that. XDK 4134:
+# Wreckless's three functions (and the two LoadVertexShader calls) are the same code by those
+# signatures, its operands consistent [verified 2026-12-10, tools/xdk/api_sig.py]; not yet run there.
+[[function]]
+name = "D3DDevice_LoadVertexShader"
+builds = [4134, 4361]
+handler = "xbox_api_LoadVertexShader_4361"
+data = ["self"]
+switch = "vshader"
+checked = "Test Drive 2002 TDGame.xbe 0x000E85D0, Default.xbe 0x000AEE20 (2026-12-10)"
+effects = "external"
+test = "tools/replace_check/test_api_d3d.py"
+
+[[function]]
+name = "D3DDevice_SetPixelShader"
+builds = [4134, 4361]
+handler = "xbox_api_SetPixelShader_4361"
+data = ["self"]
+switch = "pshader"
+checked = "Test Drive 2002 TDGame.xbe 0x000EB560, Default.xbe 0x000B09E0 (2026-12-10)"
+effects = "external"
+test = "tools/replace_check/test_api_d3d.py"
+
+[[function]]
+name = "D3DDevice_SetTexture"
+builds = [4134, 4361]
+handler = "xbox_api_SetTexture_4361"
+data = ["self"]
+switch = "texture"
+checked = "Test Drive 2002 TDGame.xbe 0x000EADC0, Default.xbe 0x000AE000 (2026-12-10)"
+effects = "external"
+test = "tools/replace_check/test_api_d3d.py"

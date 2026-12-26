@@ -1,5 +1,14 @@
 cmake_minimum_required(VERSION 3.20)
 project(xboxrecomp VERSION 0.9.0 LANGUAGES C)
+# PREFIX_MAP (see the xboxrecomp target below): AntBox's own libraries name
+# their sources relative to this directory, not the builder's home folder.
+if(NOT MSVC)
+    add_compile_options("-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=antbox"
+                        "-ffile-prefix-map=${CMAKE_CURRENT_BINARY_DIR}=antbox-build")
+elseif(CMAKE_C_COMPILER_ID STREQUAL "Clang")
+    add_compile_options("/clang:-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=antbox"
+                        "/clang:-ffile-prefix-map=${CMAKE_CURRENT_BINARY_DIR}=antbox-build")
+endif()
 
 # Xbox Static Recompilation Runtime Library
 # Provides link-time libraries for statically recompiled Xbox games.
@@ -202,6 +211,55 @@ target_compile_options(xboxrecomp INTERFACE ${XR_LOG_FORCE_INCLUDE})
 # clang-cl takes it as is.
 if(NOT MSVC OR CMAKE_C_COMPILER_ID STREQUAL "Clang")
     target_compile_options(xboxrecomp INTERFACE -fwrapv)
+endif()
+# BW_FIXUP: clang 20.1.8 (Ubuntu clang-20) miscompiles a byte or word load
+# into the register that addresses it -- the lifted `mov al, [eax]`,
+# SET_LO8(eax, MEM8(eax)) -- at -O1 and up: register allocation leaves the
+# 8-bit load marked as defining all of rax, and the X86 byte/word fixup pass
+# then turns it into movzbl, zeroing bits 8-31 the guest keeps. Found by
+# tools/difftest (the forms "mov al,[eax]", "mov ax,[eax]": 16/16 runs wrong
+# without this; Black sub_001B6B30). gcc is not affected. Turning the fixup
+# pass off costs a few partial-register stalls and nothing else.
+if(CMAKE_C_COMPILER_ID STREQUAL "Clang")
+    if(MSVC)
+        target_compile_options(xboxrecomp INTERFACE "SHELL:/clang:-mllvm /clang:--fixup-byte-word-insts=false")
+    else()
+        target_compile_options(xboxrecomp INTERFACE "SHELL:-mllvm --fixup-byte-word-insts=false")
+    endif()
+endif()
+# FP_CONTRACT: the guest's SSE and x87 round every multiply before the add
+# (the Pentium III has no FMA). gcc's default -ffp-contract=fast fuses the
+# lifted `xmm1.f[0] = xmm1.f[0] * xmm2.f[0];` and the next statement's add
+# into one FMA wherever the target has one (an x86-64-v3 or -march=native
+# build, every arm64 build), and clang's default "on" does the same inside
+# one expression: one ulp off, then whatever a compare makes of it. Found by
+# tools/difftest seq (gcc -O2 on an FMA host: `mulps xmm1,xmm2 ; addps
+# xmm1,xmm2` 1 ulp off, 2026-12-11).
+# PREFIX_MAP: __FILE__, assert() text and debug info carry the absolute
+# source and build paths, which name the builder's home folder. Map them to
+# relative names in AntBox's own libraries (this directory down) and in every
+# game that links xboxrecomp (its top source and build trees), so a shipped
+# binary holds no home path (CaiusCodes ad583ab5, Unlicense).
+if(NOT MSVC OR CMAKE_C_COMPILER_ID STREQUAL "Clang")
+    if(MSVC)
+        set(_xr_pm "/clang:-ffile-prefix-map=")
+    else()
+        set(_xr_pm "-ffile-prefix-map=")
+    endif()
+    target_compile_options(xboxrecomp INTERFACE
+        "${_xr_pm}${CMAKE_SOURCE_DIR}=."
+        "${_xr_pm}${CMAKE_BINARY_DIR}=build")
+endif()
+# MATH_ERRNO: nothing in the generated code reads errno, but with it on, the
+# compiler keeps a libm call on sqrt's NaN path and reloads the guest
+# registers after it, and cannot treat floor/ceil/trunc as errno-free (sweep
+# 2026-12-13 L267, after MisterAlex95/Xrecomp 9fbecab7, MIT). The results are
+# the same; only the call goes. MSVC has no such flag; clang-cl takes it.
+if(NOT MSVC)
+    target_compile_options(xboxrecomp INTERFACE -ffp-contract=off -fno-math-errno)
+elseif(CMAKE_C_COMPILER_ID STREQUAL "Clang")
+    target_compile_options(xboxrecomp INTERFACE "SHELL:/clang:-ffp-contract=off"
+                           "SHELL:/clang:-fno-math-errno")
 endif()
 target_link_libraries(xboxrecomp INTERFACE
     xbox_kernel

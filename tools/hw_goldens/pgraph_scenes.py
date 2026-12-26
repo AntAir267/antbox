@@ -2016,3 +2016,683 @@ def cylinder_wrapping():
 
 
 SCENES['texwrap_CylinderWrapping'] = ('TextureWrapMode/CylinderWrapping.png', cylinder_wrapping, {})
+
+
+# ---- Logic_op (logic_op_tests.cpp: LogicOpTests) ---------------------------------------------------
+# Four destination columns (000000, FFFFFF, 3C0F55, 9933CC) over a 202020 background, then F0CCAA
+# drawn across their bottom halves and the gaps with one SET_LOGIC_OP and only R, G, B written.
+# BlendPrecedence: blending (ONE, ONE, ADD), XOR, and both -- the logic op wins. NoopDepthStencil:
+# a NOOP draw writes no colour but still writes stencil (left) and depth (right). xemu stores the
+# two methods and draws neither (gl/constants.h's map is under FIXME, vk logicOpEnable false).
+LOGIC_OP_ENABLE, LOGIC_OP = 0x17BC, 0x17C0
+STENCIL_FUNC_MASK = 0x036C
+LOGIC_OPS = ('CLEAR', 'AND', 'AND_REVERSE', 'COPY', 'AND_INVERTED', 'NOOP', 'XOR', 'OR', 'NOR', 'EQUIV',
+             'INVERT', 'OR_REVERSE', 'COPY_INVERTED', 'OR_INVERTED', 'NAND', 'SET')   # 0x1500 + index
+LO_BACKGROUND, LO_SOURCE = 0x202020, 0xF0CCAA
+LO_DESTINATIONS = (0x000000, 0xFFFFFF, 0x3C0F55, 0x9933CC)
+LO_LEFT, LO_WIDTH = (60.0, 195.0, 330.0, 465.0), 110.0
+LO_TOP, LO_MIDDLE, LO_BOTTOM = 120.0, 240.0, 360.0
+RGB_WRITE = 0x00010101
+
+
+def _logic_op(host, enable, op=0x1503):
+    host.m(LOGIC_OP_ENABLE, int(enable))
+    host.m(LOGIC_OP, op)
+
+
+def _logic_host(zeta='z16'):
+    """LogicOpTests::Initialize, PrepareDraw(0xFF202020) and SetupCommonState."""
+    host = Host(zeta)
+    host.suite_init()
+    host.set_vertex_shader(None)
+    host.xdk_default_viewport_and_matrices()
+    host.prepare_draw(0xFF000000 | LO_BACKGROUND, 0xFFFFFFFF, 0)
+    _logic_op(host, False)
+    host.set_blend(False)
+    host.m(pgraph.COLOR_MASK, 0x01010101)
+    host.m(pgraph.ALPHA_TEST_ENABLE, 0)
+    host.m(pgraph.ALPHA_FUNC, 0x207)                              # ALWAYS
+    host.final_combiner0_just(pgraph.SRC_DIFFUSE)
+    host.final_combiner1_just(pgraph.SRC_DIFFUSE, True)
+    host.m(pgraph.LIGHTING_ENABLE, 0)
+    host.m(pgraph.FOG_ENABLE, 0)
+    host.m(pgraph.DEPTH_TEST_ENABLE, 0)
+    host.m(pgraph.DEPTH_MASK, 0)
+    host.m(pgraph.STENCIL_TEST_ENABLE, 0)
+    return host, pgraph.mat_invert(host.composite)
+
+
+def _logic_rect(host, inv, rgb, left, top, right, bottom):
+    """FillRect: SetDiffuse(r, g, b, 1) as floats, then DrawScreenQuad at world z 1."""
+    host.set_diffuse_f(((rgb >> 16) & 0xFF) / 255.0, ((rgb >> 8) & 0xFF) / 255.0, (rgb & 0xFF) / 255.0, 1.0)
+    host.begin(pgraph.QUADS)
+    for x, y in ((left, top), (right, top), (right, bottom), (left, bottom)):
+        host.set_vertex(*pgraph.unproject((x, y, 1.0, 1.0), inv, 1.0), 1.0)
+    host.end()
+
+
+def logic_op(index):
+    """LogicOpTests::TestOp."""
+    host, inv = _logic_host()
+    for left, dst in zip(LO_LEFT, LO_DESTINATIONS):
+        _logic_rect(host, inv, dst, left, LO_TOP, left + LO_WIDTH, LO_BOTTOM)
+    host.m(pgraph.COLOR_MASK, RGB_WRITE)
+    _logic_op(host, True, 0x1500 + index)
+    _logic_rect(host, inv, LO_SOURCE, LO_LEFT[0] - 20.0, LO_MIDDLE, LO_LEFT[3] + LO_WIDTH + 20.0, LO_BOTTOM)
+    _logic_op(host, False)
+    host.m(pgraph.COLOR_MASK, 0x01010101)
+    return host.finish()
+
+
+def logic_blend_precedence():
+    """LogicOpTests::TestBlendPrecedence."""
+    host, inv = _logic_host()
+    for left in LO_LEFT[:3]:
+        _logic_rect(host, inv, 0x3C0F55, left, LO_TOP, left + LO_WIDTH, LO_BOTTOM)
+    host.m(pgraph.COLOR_MASK, RGB_WRITE)
+    for left, blend, logic in zip(LO_LEFT, (True, False, True), (False, True, True)):
+        host.set_blend(blend, 0x8006, 0x0001, 0x0001)
+        _logic_op(host, logic, 0x1506)
+        _logic_rect(host, inv, LO_SOURCE, left, LO_MIDDLE, left + LO_WIDTH, LO_BOTTOM)
+    _logic_op(host, False)
+    host.set_blend(False)
+    host.m(pgraph.COLOR_MASK, 0x01010101)
+    return host.finish()
+
+
+def logic_noop_depth_stencil():
+    """LogicOpTests::TestNoopDepthStencil (Z24S8 cleared to the maximum and stencil 0; the
+    PGRAPH 0x880 write that turns off colour/zeta limit errors is not a method and is left out)."""
+    host, inv = _logic_host('z24s8')
+    stencil_left, depth_left, width, margin = 80.0, 360.0, 200.0, 30.0
+    host.m(pgraph.STENCIL_TEST_ENABLE, 1)
+    host.m(pgraph.STENCIL_MASK, 0xFF)
+    host.m(STENCIL_FUNC_MASK, 0xFF)
+    host.m(pgraph.STENCIL_FUNC_REF, 0)
+    host.m(pgraph.STENCIL_FUNC, 0x207)                            # ALWAYS
+    host.m(pgraph.STENCIL_OP_FAIL, 0x1E00)
+    host.m(pgraph.STENCIL_OP_ZFAIL, 0x1E00)
+    host.m(pgraph.STENCIL_OP_ZPASS, 0x1E02)                       # INCR
+    _logic_op(host, True, 0x1505)
+    _logic_rect(host, inv, 0xFF0000, stencil_left, LO_TOP, stencil_left + width, LO_BOTTOM)
+    _logic_op(host, False)
+    host.m(pgraph.STENCIL_OP_ZPASS, 0x1E00)
+    host.m(pgraph.STENCIL_FUNC_REF, 1)
+    host.m(pgraph.STENCIL_FUNC, 0x202)                            # EQUAL
+    _logic_rect(host, inv, 0x00BF00, stencil_left - margin, LO_MIDDLE, stencil_left + width + margin, LO_BOTTOM)
+    host.m(pgraph.STENCIL_TEST_ENABLE, 0)
+    host.m(pgraph.DEPTH_TEST_ENABLE, 1)
+    host.m(pgraph.DEPTH_FUNC, 0x207)                              # ALWAYS
+    host.m(pgraph.DEPTH_MASK, 1)
+    _logic_op(host, True, 0x1505)
+    _logic_rect(host, inv, 0xFF0000, depth_left, LO_TOP, depth_left + width, LO_BOTTOM)
+    _logic_op(host, False)
+    host.m(pgraph.DEPTH_FUNC, 0x201)                              # LESS
+    host.m(pgraph.DEPTH_MASK, 0)
+    _logic_rect(host, inv, 0x0000BF, depth_left - margin, LO_MIDDLE, depth_left + width + margin, LO_BOTTOM)
+    host.m(pgraph.DEPTH_TEST_ENABLE, 0)
+    host.m(pgraph.DEPTH_MASK, 1)
+    return host.finish()
+
+
+for _i, _op in enumerate(LOGIC_OPS):
+    SCENES['logicop_Op_' + _op] = ('Logic_op/Op_%s.png' % _op, (lambda i: lambda: logic_op(i))(_i), {})
+SCENES['logicop_BlendPrecedence'] = ('Logic_op/BlendPrecedence.png', logic_blend_precedence, {})
+SCENES['logicop_NoopDepthStencil'] = ('Logic_op/NoopDepthStencil.png', logic_noop_depth_stencil, {})
+
+
+# ---- Fog_carryover (fog_carryover_tests.cpp: FogCarryoverTests) ----------------------------------
+# A vertex program that does not write oFog fogs with the oFog earlier vertices left (DR-156; xemu
+# pgraph_vsh_carryover_update). Red fog (ABGR 0xFF0000FF) over blue, SPEC_ALPHA gen, the fog params'
+# bias chosen so the fog coordinate alone decides. The first program is passthrough.vsh (oFog = iFog,
+# set per vertex), the second passthrough_just_position_and_color.vsh (no oFog). Text is masked.
+CARRY_FOG_MODES = ('linear', 'exp', 'exp2', 'exp_abs', 'exp2_abs', 'linear_abs')
+CARRY_ZERO_BIAS = {'linear': 2.0, 'linear_abs': 2.0, 'exp': 1.51, 'exp_abs': 1.51, 'exp2': 1.5, 'exp2_abs': 1.5}
+CARRY_FOG_COORD = {'linear': 0.6, 'linear_abs': 0.6, 'exp': 0.1, 'exp_abs': 0.1, 'exp2': 0.2, 'exp2_abs': 0.2}
+
+
+def _carry_host():
+    """FogCarryoverTests::Initialize."""
+    host = Host()
+    host.suite_init()
+    host.m(pgraph.FOG_ENABLE, 1)
+    host.m(pgraph.FOG_COLOR, 0xFF0000FF)
+    host.m(pgraph.FOG_GEN_MODE, FOG_GEN_MODES['spec_alpha'])
+    host.mf(pgraph.FOG_PLANE, 0.0, 0.0, 2.0, 0.0)
+    host.combiner_control(1)
+    host.final_combiner0(a=(pgraph.SRC_FOG, True, False), b=(pgraph.SRC_DIFFUSE, False, False),
+                         c=(pgraph.SRC_FOG, False, False))
+    host.final_combiner1(g=(pgraph.SRC_DIFFUSE, True, False), specular_clamp=True)
+    return host
+
+
+def fog_carryover():
+    """FogCarryoverTests::Test: per fog mode, a triangle with its fog coordinate (left, drawn twice)
+    and one by a program that writes no oFog (right). On the hardware both are fogged alike."""
+    host = _carry_host()
+    host.prepare_draw(0xFF201F20)
+    width, height, spacing = 96.0, 42.0, 8.0
+    start_x = (float(W) - width * 2.0) / 3.0
+    top = 62.0
+    for mode in CARRY_FOG_MODES:
+        def tri(left, top=top, mode=mode):
+            right, bottom = left + width, top + height
+            host.begin(pgraph.TRIANGLES)
+            host.set_diffuse_f(0.0, 0.0, 1.0, 1.0)
+            host.set_specular_f(0.0, 0.0, 1.0, 1.0)
+            host.set_fog_coord(CARRY_FOG_COORD[mode])
+            host.set_vertex(left, top, 0.0)
+            host.set_vertex(right, top, 0.0)
+            host.set_vertex(left + (right - left) * 0.5, bottom, 0.0)
+            host.end()
+        host.set_vertex_shader(shader('passthrough.vsh'))
+        host.m(pgraph.FOG_MODE, FOG_MODES[mode])
+        host.mf(pgraph.FOG_PARAMS, CARRY_ZERO_BIAS[mode], -1.0, 0.0)
+        tri(start_x)
+        tri(start_x)
+        host.set_vertex_shader(shader('passthrough_just_position_and_color.vsh'))
+        tri(start_x * 2.0)
+        top += height + spacing
+    return host.finish()
+
+
+def fog_carryover_vertex_slots():
+    """FogCarryoverTests::TestVertexSlots: per row a batch of 8 + k unfogged points and one fogged
+    marker, all at x 100, then 16 points by the program without oFog. On the hardware points 5 and
+    11 are red in every row, the rest blue: six carried values used round robin, continuing
+    across draws."""
+    host = _carry_host()
+    draw = shader('passthrough.vsh')
+    carry = shader('passthrough_just_position_and_color.vsh')
+    host.set_vertex_shader(draw)
+    host.prepare_draw(0xFFAAAAAA)
+    host.m(pgraph.FOG_MODE, FOG_MODES['exp'])
+    host.mf(pgraph.FOG_PARAMS, CARRY_ZERO_BIAS['exp'], -1.0, 0.0)
+    host.m(pgraph.POINT_SIZE, 16 * 8)
+    for extra in range(8):
+        cy = 25.0 + 25.0 * float(1 + extra * 2) + 8.0
+        host.set_vertex_shader(draw)
+        host.begin(pgraph.POINTS)
+        host.set_diffuse_f(0.0, 0.0, 1.0, 1.0)
+        host.set_specular_f(0.0, 0.0, 1.0, 1.0)
+        for _ in range(8 + extra):
+            host.set_fog_coord(0.0)
+            host.set_vertex(100.0, cy, 0.0)
+        host.set_fog_coord(0.6)
+        host.set_vertex(100.0, cy, 0.0)
+        host.end()
+        host.set_vertex_shader(carry)
+        host.begin(pgraph.POINTS)
+        host.set_diffuse_f(0.0, 0.0, 1.0, 1.0)
+        for i in range(16):
+            host.set_vertex(180.0 + 24.0 * i, cy, 0.0)
+        host.end()
+    host.m(pgraph.POINT_SIZE, 8)
+    return host.finish()
+
+
+SCENES['fogcarry_FogCarryover'] = ('Fog_carryover/FogCarryover.png', fog_carryover, {})
+SCENES['fogcarry_CarryoverVertexSlots'] = ('Fog_carryover/CarryoverVertexSlots.png',
+                                           fog_carryover_vertex_slots, {})
+
+
+def fog_vec4_unset():
+    """FogVec4CoordTests::TestUnset (Fog_coord_vec4/CoordNotSet): the XYZW shader with fog_value
+    (0.25, 0.95, 0.5, 0.75) drawn twice, then the same transform with no oFog write, fogging toward
+    C0 (0.5, 0, 0.75) over white. On the hardware the last draw takes the carried oFog.x 0.25."""
+    host = Host()
+    host.suite_init()
+    host.set_vertex_shader(None)
+    host.xdk_default_viewport_and_matrices()
+    host.m(pgraph.FOG_ENABLE, 1)
+    host.final_combiner1_just(pgraph.SRC_ZERO, True, True)
+    host.m(pgraph.FOG_COLOR, 0x0000FF00)
+    host.m(pgraph.FOG_GEN_MODE, 0)
+    host.m(pgraph.FOG_MODE, FOG_MODES['linear'])
+    host.mf(pgraph.FOG_PARAMS, 1.0, 1.0, 0.0)
+    verts = [{'pos': p, 'diffuse': (1.0, 1.0, 1.0, 1.0)} for tri in FOG_TRIANGLES for p in tri]
+    for _ in range(2):
+        host.set_vertex_shader(_fog_vec4_shader('XYZW'))
+        pgraph.perspective_shader_constants(host, 3.14159265358979 * 0.25, 1.0, 200.0, z_max=float(0x7FFF),
+                                            d3d_viewport=False)
+        host.uniform(24, 0.25, 0.95, 0.5, 0.75)
+        host.prepare_draw(0xFFFF00FF)
+        host.draw_arrays(verts, ('pos', 'diffuse'))
+    host.set_vertex_shader(tuple(vsh.assemble(FOG_VEC4_VSH)))
+    pgraph.perspective_shader_constants(host, 3.14159265358979 * 0.25, 1.0, 200.0, z_max=float(0x7FFF),
+                                        d3d_viewport=False)
+    host.prepare_draw(0xFF341010)
+    host.m(pgraph.SPECULAR_FOG_FACTOR, 0xFF7F00BF)
+    host.final_combiner0(a=(pgraph.SRC_FOG, True, False), b=(pgraph.SRC_C0, False, False),
+                         c=(pgraph.SRC_DIFFUSE, False, False))
+    host.draw_arrays(verts, ('pos', 'diffuse'))
+    return host.finish()
+
+
+SCENES['fogvec4_CoordNotSet'] = ('Fog_coord_vec4/CoordNotSet.png', fog_vec4_unset, {})
+
+
+# ---- Texture_signed_component_tests NegativeEncoding (texture_signed_component_tests.cpp) ---------
+# 16x16 SZ_A8R8G8B8 textures whose four bytes all hold one value (00 01 40 7F 80 81 C0 FE FF, a
+# column each), point sampled, read out by combiner stage 0 as max(0, t) ("+", UNSIGNED_IDENTITY),
+# max(0, -t) ("-", SIGNED_NEGATE) or (t + 1) / 2 ("h", t SIGNED_IDENTITY * 0.5 + 0.5), alpha 1.
+# Rows: U+ unsigned; S+ S- Sh with R, G, B signed; A+ A- Ah with only alpha signed (alpha readout).
+# On the hardware a signed byte reads as its two's complement value times 2/255 (DR-155): S+ of 7F
+# is 254, S- of 81 is 254, Sh of FF is 127. The U+, S+ and S- rows (the decode) compare exactly:
+# the old / 127 read 7F and 81 as 255 there. The whole frame compares at tol 1: the "h" rows land
+# on .5 (01: 128.5, hardware 129) and the GPU backends' combiner output rounds those down
+# [verified on an RDNA 3.5 card, 2026-12-11: Sh/Ah one level low on vulkan/native, the cpu path only at C0].
+MAP_SIGNED_IDENTITY, MAP_SIGNED_NEGATE, MAP_HALFBIAS_NEGATE = 6, 7, 5
+NEG_ENC_VALUES = (0x00, 0x01, 0x40, 0x7F, 0x80, 0x81, 0xC0, 0xFE, 0xFF)
+NEG_ENC_ROWS = ((0x0, False, '+'), (0xE, False, '+'), (0xE, False, '-'), (0xE, False, 'h'),
+                (0x1, True, '+'), (0x1, True, '-'), (0x1, True, 'h'))   # sign bits: A 1, R 2, G 4, B 8
+
+
+def _neg_enc_readout(host, alpha, readout):
+    """TextureSignedComponentTests::SetReadoutCombiner(SRC_TEX0, alpha, readout)."""
+    one = (pgraph.SRC_ZERO, False, pgraph.MAP_UNSIGNED_INVERT)
+    host.combiner_control(1)
+    if readout == 'h':
+        half = (pgraph.SRC_ZERO, False, MAP_HALFBIAS_NEGATE)
+        host.input_color_combiner(0, (pgraph.SRC_TEX0, alpha, MAP_SIGNED_IDENTITY), half, half, one)
+    elif readout == '+':
+        host.input_color_combiner(0, (pgraph.SRC_TEX0, alpha, pgraph.MAP_UNSIGNED_IDENTITY), one)
+    else:
+        host.input_color_combiner(0, (pgraph.SRC_TEX0, alpha, MAP_SIGNED_NEGATE), one)
+    host.m(pgraph.COMBINER_COLOR_OCW, pgraph.DST_R0 << 8)
+    host.input_alpha_combiner(0)
+    host.m(pgraph.COMBINER_ALPHA_OCW, 0)
+    host.final_combiner0_just(pgraph.SRC_R0)
+    host.final_combiner1_just(pgraph.SRC_ZERO, True, True)
+
+
+def tex_signed_negative_encoding():
+    """TextureSignedComponentTests::TestNegativeEncoding (ConfigurePatchTestState: passthrough.vsh,
+    stage 0 alone, 2D projective, blend and alpha test off)."""
+    host = Host()
+    host.suite_init()
+    host.set_vertex_shader(shader('passthrough.vsh'))
+    host.set_blend(False)
+    host.m(pgraph.ALPHA_TEST_ENABLE, 0)
+    host.m(0x1E74, 0)                                             # DOT_RGBMAPPING
+    host.shader_stage_program(pgraph.STAGE_2D_PROJECTIVE)
+    host.m(pgraph.SHADER_OTHER_STAGE_INPUT, 0)
+    for n in (1, 2, 3):
+        host.texture_stage_off(n)
+    texs = [host.add_blob(struct.pack('<I', v * 0x01010101) * 256) for v in NEG_ENC_VALUES]
+    host.prepare_draw(0xFF202020)
+    for c, tex in enumerate(texs):
+        left = 20.0 + 10.0 * (4 + 6 * c)
+        for r, (signs, alpha, readout) in enumerate(NEG_ENC_ROWS):
+            filt = pgraph.tex_filter(1, 1, 1) | ((signs & 1) << 28 | (signs >> 1 & 1) << 29
+                                                 | (signs >> 2 & 1) << 30 | (signs >> 3 & 1) << 31)
+            host.texture_stage(0, tex, size=(16, 16, 1), filt=filt)
+            _neg_enc_readout(host, alpha, readout)
+            top = 25.0 + 25.0 * (3 + 2 * r)
+            right, bottom = left + 52.0, top + 44.0
+            host.begin(pgraph.QUADS)
+            host.set_diffuse(0xFFFFFFFF)
+            for (x, y, u, v) in ((left, top, 0.0, 0.0), (right, top, 1.0, 0.0),
+                                 (right, bottom, 1.0, 1.0), (left, bottom, 0.0, 1.0)):
+                host.set_texcoord0_2f(u, v)
+                host.set_vertex(x, y, 1.0)
+            host.end()
+    return host.finish()
+
+
+SCENES['texsigned_NegativeEncoding'] = ('Texture_signed_component_tests/NegativeEncoding.png',
+                                        tex_signed_negative_encoding,
+                                        {'tol': 0, 'max_bad': 0, 'region': (0, 0, W, 250)})
+SCENES['texsigned_NegativeEncoding_all'] = ('Texture_signed_component_tests/NegativeEncoding.png',
+                                            tex_signed_negative_encoding, {'tol': 1, 'max_bad': 0})
+
+
+# ---- Color space convert (src/tests/color_space_convert_tests.cpp, nxdk_pgraph_tests d1206d2) --
+# SET_CONTROL0's COLOR_SPACE_CONVERT (bits 31:28): 1 CrYCb to RGB (studio swing), 2 full range. The
+# combiners work in YCbCr (a YUY2 / UYVY texel is sampled raw, R=Y G=Cb B=Cr) and the conversion
+# comes after the final combiner, before the alpha test and blending (xemu #1185, Breakdown's FMV
+# tint). The test is newer than the golden commit here (5325854, 2026-12-02; the test 2026-12-03):
+# its frames are not on disk. Until they are, each scene checks probes, the colours the test's own
+# description gives for the hardware (and the raw rows, which are the input bytes), at quad
+# centres (compare.py probes; the full-frame comparison takes over once the golden is copied).
+CSC_CLEAR = 0xFF202020
+CSC_SWATCHES = ((16, 128, 128), (235, 128, 128), (126, 128, 128), (81, 90, 240),
+                (145, 54, 34), (41, 240, 110), (0, 128, 128), (255, 0, 255))
+CSC_FULL_SWATCHES = ((0, 128, 128), (255, 128, 128), (128, 128, 128), (76, 85, 255),
+                     (150, 44, 21), (29, 255, 107), (0, 128, 128), (255, 0, 255))
+# What the test states the hardware makes of a studio swatch (the others it does not state).
+CSC_STUDIO = {0: (0, 0, 0), 1: (254, 255, 254), 5: (0, 3, 253), 6: (0, 0, 0)}
+CSC_TEX_W, CSC_TEX_H = 128, 64
+LC_YUY2, LC_UYVY, SZ_A8R8G8B8 = 0x24, 0x25, 0x06
+TEXCOORD1_2F = 0x15B8
+CSC_MAP_EXPAND_NORMAL, CSC_MAP_SIGNED_IDENTITY = 2, 6
+
+
+def _csc_control0(host, mode):
+    """SetColorSpaceConvert: STENCIL_WRITE_ENABLE | Z_FORMAT_FIXED | TEXTURE_PERSPECTIVE_ENABLE |
+    the mode in bits 31:28 (xemu ea019931cc NV097_SET_CONTROL0_COLOR_SPACE_CONVERT 0xF0000000)."""
+    host.m(pgraph.CONTROL0, 1 | 1 << 20 | (mode & 0xF) << 28)
+
+
+def _csc_host():
+    """ColorSpaceConvertTests::Initialize + ResetState: passthrough.vsh, both stages off, the
+    combiners cleared (one stage), final combiner diffuse, blend and alpha test off, fog off."""
+    host = Host()
+    host.suite_init()
+    host.set_vertex_shader(shader('passthrough.vsh'))
+    host.texture_stage_off(0)
+    host.texture_stage_off(1)
+    host.shader_stage_program(pgraph.STAGE_NONE)
+    for base in (pgraph.COMBINER_COLOR_ICW, pgraph.COMBINER_ALPHA_ICW, pgraph.COMBINER_COLOR_OCW,
+                 pgraph.COMBINER_ALPHA_OCW):
+        host.m(base, *[0] * 8)
+    host.m(pgraph.COMBINER_FACTOR0 + 8, 0)
+    host.m(pgraph.COMBINER_FACTOR0 + 12, 0)
+    host.combiner_control(1)
+    host.final_combiner0_just(pgraph.SRC_DIFFUSE)
+    host.final_combiner1_just(pgraph.SRC_DIFFUSE, True)
+    host.set_blend(False)
+    host.m(pgraph.ALPHA_REF, 0)
+    host.m(pgraph.ALPHA_TEST_ENABLE, 0)
+    host.m(pgraph.FOG_ENABLE, 0)
+    host.m(pgraph.FOG_GEN_MODE, 2)                              # PLANAR
+    host.m(pgraph.FOG_MODE, 0x2601)                             # LINEAR
+    host.mf(pgraph.FOG_PARAMS, 0.0, 0.0, 0.0)
+    host.m(pgraph.FOG_COLOR, 0xFFFFFFFF)
+    _csc_control0(host, 0)
+    return host
+
+
+def _csc_yuv_stripes(yuy2, swatches):
+    """FillYUVStripeTexture: 128x64 linear, one stripe per swatch, every pair Y Y Cb Cr."""
+    stripe = CSC_TEX_W // len(swatches)
+    out = bytearray()
+    for _ in range(CSC_TEX_H):
+        for x in range(0, CSC_TEX_W, 2):
+            y, cb, cr = swatches[min(x // stripe, len(swatches) - 1)]
+            out += bytes((y, cb, y, cr) if yuy2 else (cb, y, cr, y))
+    return bytes(out)
+
+
+def _csc_yuv_macropixels(yuy2, left, right):
+    """FillYUVMacropixelTexture: (y0, y1, cb, cr) pairs, left half and right half."""
+    out = bytearray()
+    for _ in range(CSC_TEX_H):
+        for x in range(0, CSC_TEX_W, 2):
+            y0, y1, cb, cr = left if x < CSC_TEX_W // 2 else right
+            out += bytes((y0, cb, y1, cr) if yuy2 else (cb, y0, cr, y1))
+    return bytes(out)
+
+
+def _csc_linear_stage(host, n, tex, fmt, filt=None):
+    """ConfigureLinearYUVStage: 128x64, 2 bytes a texel, clamp to edge, box filter by default."""
+    host.texture_stage(n, tex, fmt=fmt, size=(CSC_TEX_W, CSC_TEX_H, 1), image=(CSC_TEX_W, CSC_TEX_H),
+                       filt=filt if filt is not None else pgraph.tex_filter(1, 1, 1))
+    host.m(pgraph.TEXTURE_CONTROL1 + 0x40 * n, (2 * CSC_TEX_W) << 16)
+
+
+def _csc_diffuse_quad(host, left, top, right, bottom, rgb, a=255):
+    host.begin(pgraph.QUADS)
+    host.set_diffuse_f(rgb[0] / 255.0, rgb[1] / 255.0, rgb[2] / 255.0, a / 255.0)
+    for x, y in ((left, top), (right, top), (right, bottom), (left, bottom)):
+        host.set_vertex(x, y, 0.1, 1.0)
+    host.end()
+
+
+def _csc_tex_quad(host, left, top, right, bottom, uv0, uv1, diffuse=(1.0, 1.0, 1.0, 1.0), uv1_t1=None):
+    """DrawTexturedQuad (and the dual-stage quads: uv1_t1 the stage 1 coordinates)."""
+    host.begin(pgraph.QUADS)
+    host.set_diffuse_f(*diffuse)
+    for (x, y, i, j) in ((left, top, 0, 0), (right, top, 1, 0), (right, bottom, 1, 1), (left, bottom, 0, 1)):
+        host.set_texcoord0_2f((uv0[0], uv1[0])[i], (uv0[1], uv1[1])[j])
+        if uv1_t1 is not None:
+            a, b = uv1_t1
+            host.mf(TEXCOORD1_2F, (a[0], b[0])[i], (a[1], b[1])[j])
+        host.set_vertex(x, y, 0.1, 1.0)
+    host.end()
+
+
+def _csc_row_probes(y, values, x0=40.0, step=70.0, width=60.0, tol=2):
+    return [(int(x0 + i * step + width / 2), y, rgb, tol) for i, rgb in values]
+
+
+def _csc_swatch_probes(y_raw, y_conv, x0=40.0, step=70.0, width=60.0):
+    raw = _csc_row_probes(y_raw, enumerate(CSC_SWATCHES), x0, step, width, 1)
+    return raw + _csc_row_probes(y_conv, sorted(CSC_STUDIO.items()), x0, step, width)
+
+
+def csc_diffuse_off_vs_on():
+    """TestDiffuseOffVsOn: eight untextured swatches of raw (Y, Cb, Cr), conversion off then on."""
+    host = _csc_host()
+    host.prepare_draw(CSC_CLEAR)
+    for mode, top in ((0, 100.0), (1, 250.0)):
+        _csc_control0(host, mode)
+        for i, s in enumerate(CSC_SWATCHES):
+            left = 40.0 + i * 70.0
+            _csc_diffuse_quad(host, left, top, left + 60.0, top + 110.0, s)
+    return host.finish()
+
+
+def csc_yuv_off_vs_on(fmt):
+    """TestYUVFormatOffVsOn: the swatches as a linear YUY2 / UYVY texture through a pass-through
+    combiner, conversion off then on (texels not converted on fetch)."""
+    host = _csc_host()
+    tex = host.add_blob(_csc_yuv_stripes(fmt == LC_YUY2, CSC_SWATCHES))
+    _csc_linear_stage(host, 0, tex, fmt)
+    host.shader_stage_program(pgraph.STAGE_2D_PROJECTIVE)
+    host.final_combiner0_just(pgraph.SRC_TEX0)
+    host.final_combiner1_just(pgraph.SRC_TEX0, True)
+    host.prepare_draw(CSC_CLEAR)
+    for mode, top in ((0, 100.0), (1, 250.0)):
+        _csc_control0(host, mode)
+        _csc_tex_quad(host, 40.0, top, 600.0, top + 110.0, (0.0, 0.0), (float(CSC_TEX_W), float(CSC_TEX_H)))
+    return host.finish()
+
+
+def csc_breakdown(fmt):
+    """TestBreakdownCombiner: Breakdown's FMV chain on the swatch texture, conversion on:
+    r0 = t0 * v0; r1 = (2 t0 - 1) * v0; r1 = r1 * 0.5 + 0.5; r0 = (r0.r, r1.g, r1.b), with v0 the
+    chroma scales (1, 0.8, 0.647) then (1, 0, 0)."""
+    host = _csc_host()
+    tex = host.add_blob(_csc_yuv_stripes(fmt == LC_YUY2, CSC_SWATCHES))
+    _csc_linear_stage(host, 0, tex, fmt)
+    host.shader_stage_program(pgraph.STAGE_2D_PROJECTIVE)
+    host.combiner_control(4)
+    ident, alpha_ident = pgraph.MAP_UNSIGNED_IDENTITY, pgraph.MAP_UNSIGNED_IDENTITY
+    one = (pgraph.SRC_ZERO, False, pgraph.MAP_UNSIGNED_INVERT)
+    host.input_color_combiner(0, (pgraph.SRC_TEX0, False, ident), (pgraph.SRC_DIFFUSE, False, ident))
+    host.m(pgraph.COMBINER_COLOR_OCW, pgraph.DST_R0 << 4)
+    host.input_alpha_combiner(0, (pgraph.SRC_TEX0, True, alpha_ident), (pgraph.SRC_DIFFUSE, True, alpha_ident))
+    host.m(pgraph.COMBINER_ALPHA_OCW, pgraph.DST_R0 << 4)
+    host.input_color_combiner(1, (pgraph.SRC_TEX0, False, CSC_MAP_EXPAND_NORMAL), (pgraph.SRC_DIFFUSE, False, ident))
+    host.m(pgraph.COMBINER_COLOR_OCW + 4, 0xD << 4)               # AB -> R1
+    host.m(pgraph.COMBINER_FACTOR0 + 8, 0xFF808080)
+    host.input_color_combiner(2, (pgraph.SRC_R1, False, CSC_MAP_SIGNED_IDENTITY), (pgraph.SRC_C0, False, ident),
+                              (pgraph.SRC_C0, False, ident), one)
+    host.m(pgraph.COMBINER_COLOR_OCW + 8, 0xD << 8)               # sum -> R1
+    host.m(pgraph.COMBINER_FACTOR0 + 12, 0x00FF0000)
+    host.input_color_combiner(3, (pgraph.SRC_R0, False, ident), (pgraph.SRC_C0, False, ident),
+                              (pgraph.SRC_R1, False, ident), (pgraph.SRC_C0, False, pgraph.MAP_UNSIGNED_INVERT))
+    host.m(pgraph.COMBINER_COLOR_OCW + 12, pgraph.DST_R0 << 8)    # sum -> R0
+    host.final_combiner0_just(pgraph.SRC_R0)
+    host.final_combiner1_just(pgraph.SRC_R0, True)
+    host.prepare_draw(CSC_CLEAR)
+    _csc_control0(host, 1)
+    for top, cb, cr in ((100.0, 0.8, 0.647), (250.0, 0.0, 0.0)):
+        _csc_tex_quad(host, 40.0, top, 600.0, top + 110.0, (0.0, 0.0), (float(CSC_TEX_W), float(CSC_TEX_H)),
+                      diffuse=(1.0, cb, cr, 1.0))
+    return host.finish()
+
+
+def csc_stage1_yuv_stage0_rgb():
+    """TestStage1YUVWithStage0RGB: the same raw swatches as a swizzled A8R8G8B8 texture on stage 0
+    and a linear YUY2 one on stage 1, each read alone, conversion off (left) and on (right)."""
+    host = _csc_host()
+    texels = []
+    stripe = CSC_TEX_W // len(CSC_SWATCHES)
+    for _ in range(CSC_TEX_H):
+        for x in range(CSC_TEX_W):
+            y, cb, cr = CSC_SWATCHES[min(x // stripe, len(CSC_SWATCHES) - 1)]
+            texels.append(0xFF000000 | y << 16 | cb << 8 | cr)
+    t0 = host.add_blob(pgraph.swizzle(texels, CSC_TEX_W, CSC_TEX_H))
+    t1 = host.add_blob(_csc_yuv_stripes(True, CSC_SWATCHES))
+    host.texture_stage(0, t0, fmt=SZ_A8R8G8B8, size=(CSC_TEX_W, CSC_TEX_H, 1),
+                       image=(CSC_TEX_W, CSC_TEX_H), filt=pgraph.tex_filter(1, 1, 1))
+    _csc_linear_stage(host, 1, t1, LC_YUY2)
+    host.shader_stage_program(pgraph.STAGE_2D_PROJECTIVE, pgraph.STAGE_2D_PROJECTIVE)
+    host.prepare_draw(CSC_CLEAR)
+    wh = (float(CSC_TEX_W), float(CSC_TEX_H))
+    for src, top in ((pgraph.SRC_TEX1, 100.0), (pgraph.SRC_TEX0, 250.0)):
+        host.final_combiner0_just(src)
+        host.final_combiner1_just(src, True)
+        for mode, left in ((0, 40.0), (1, 340.0)):
+            _csc_control0(host, mode)
+            _csc_tex_quad(host, left, top, left + 256.0, top + 110.0, (0.0, 0.0), (1.0, 1.0),
+                          uv1_t1=((0.0, 0.0), wh))
+    return host.finish()
+
+
+def csc_filter_pre_convert():
+    """TestYUY2FilterPreConvert: tent filtering across a step (255, 128, 255) | (16, 128, 128),
+    u 62..66 over 560 px, conversion off then on: filtered in YCbCr, then converted."""
+    host = _csc_host()
+    tex = host.add_blob(_csc_yuv_stripes(True, ((255, 128, 255), (16, 128, 128))))
+    _csc_linear_stage(host, 0, tex, LC_YUY2, pgraph.tex_filter(2, 2, 1))
+    host.shader_stage_program(pgraph.STAGE_2D_PROJECTIVE)
+    host.final_combiner0_just(pgraph.SRC_TEX0)
+    host.final_combiner1_just(pgraph.SRC_TEX0, True)
+    host.prepare_draw(CSC_CLEAR)
+    for mode, top in ((0, 100.0), (1, 250.0)):
+        _csc_control0(host, mode)
+        _csc_tex_quad(host, 40.0, top, 600.0, top + 110.0, (62.0, 16.0), (66.0, 48.0))
+    return host.finish()
+
+
+def csc_macropixel_luma():
+    """TestYUVMacropixelLuma: texels 62..66 (two macropixels, Y0 != Y1) of YUY2 (stage 0) and UYVY
+    (stage 1), nearest (left) and tent (right), conversion on."""
+    host = _csc_host()
+    left, right = (235, 16, 128, 128), (41, 200, 240, 110)
+    t0 = host.add_blob(_csc_yuv_macropixels(True, left, right))
+    t1 = host.add_blob(_csc_yuv_macropixels(False, left, right))
+    _csc_linear_stage(host, 0, t0, LC_YUY2)
+    _csc_linear_stage(host, 1, t1, LC_UYVY)
+    host.shader_stage_program(pgraph.STAGE_2D_PROJECTIVE, pgraph.STAGE_2D_PROJECTIVE)
+    host.prepare_draw(CSC_CLEAR)
+    _csc_control0(host, 1)
+    uv = ((62.0, 16.0), (66.0, 48.0))
+    for x, filt in ((40.0, None), (340.0, pgraph.tex_filter(2, 2, 1))):
+        if filt is not None:
+            _csc_linear_stage(host, 0, t0, LC_YUY2, filt)
+            _csc_linear_stage(host, 1, t1, LC_UYVY, filt)
+        for src, top in ((pgraph.SRC_TEX0, 100.0), (pgraph.SRC_TEX1, 250.0)):
+            host.final_combiner0_just(src)
+            host.final_combiner1_just(src, True)
+            _csc_tex_quad(host, x, top, x + 256.0, top + 110.0, uv[0], uv[1], uv1_t1=uv)
+    return host.finish()
+
+
+def csc_pipeline_order():
+    """TestPipelineOrderFogBlendAlpha: fog (FOG_X, linear 1 + x - 1) mixing studio white diffuse
+    toward studio black fog, conversion off (left) then on (right); YCbCr red at 50% over opaque
+    blue, conversion off then on; alpha test > 0x80 on alpha 0x40, 0x80, 0xC0 with it on."""
+    host = _csc_host()
+    host.prepare_draw(CSC_CLEAR)
+    host.m(pgraph.FOG_ENABLE, 1)
+    host.m(pgraph.FOG_MODE, 0x2601)
+    host.m(pgraph.FOG_GEN_MODE, 6)                              # FOG_X
+    host.mf(pgraph.FOG_PARAMS, 1.0, 1.0, 0.0)
+    host.m(pgraph.FOG_COLOR, 0xFF808010)                        # (Y 16, Cb 128, Cr 128)
+    host.final_combiner0(a=(pgraph.SRC_FOG, True, False), b=(pgraph.SRC_DIFFUSE, False, False),
+                         c=(pgraph.SRC_FOG, False, False))
+    host.final_combiner1_just(pgraph.SRC_DIFFUSE, True)
+    for mode, x0 in ((0, 40.0), (1, 340.0)):
+        _csc_control0(host, mode)
+        for i, f in enumerate((0.0, 0.5, 1.0)):
+            left = x0 + i * 85.0
+            host.begin(pgraph.QUADS)
+            host.set_diffuse_f(235.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0, 1.0)
+            host.set_fog_coord(f)
+            for x, y in ((left, 75.0), (left + 75.0, 75.0), (left + 75.0, 145.0), (left, 145.0)):
+                host.set_vertex(x, y, 0.1, 1.0)
+            host.end()
+    host.m(pgraph.FOG_ENABLE, 0)
+    host.final_combiner0_just(pgraph.SRC_DIFFUSE)
+    _csc_control0(host, 0)
+    host.set_blend(False)
+    _csc_diffuse_quad(host, 40.0, 200.0, 285.0, 270.0, (0, 0, 255))
+    _csc_diffuse_quad(host, 340.0, 200.0, 585.0, 270.0, (0, 0, 255))
+    host.set_blend(True)
+    _csc_diffuse_quad(host, 60.0, 210.0, 265.0, 260.0, (81, 90, 240), 128)
+    _csc_control0(host, 1)
+    _csc_diffuse_quad(host, 360.0, 210.0, 565.0, 260.0, (81, 90, 240), 128)
+    host.set_blend(False)
+    host.m(pgraph.ALPHA_REF, 0x80)
+    host.m(pgraph.ALPHA_TEST_ENABLE, 1)
+    host.m(pgraph.ALPHA_FUNC, 0x204)                            # GREATER
+    _csc_control0(host, 1)
+    for i, a in enumerate((0x40, 0x80, 0xC0)):
+        left = 40.0 + i * 180.0
+        _csc_diffuse_quad(host, left, 325.0, left + 140.0, 390.0, (235, 128, 128), a)
+    host.m(pgraph.ALPHA_TEST_ENABLE, 0)
+    return host.finish()
+
+
+def csc_full_range():
+    """TestFullRangeCrYCb: mode 1 on the studio swatches, mode 2 on them, mode 2 on full-range ones."""
+    host = _csc_host()
+    host.prepare_draw(CSC_CLEAR)
+    for mode, top, sw in ((1, 98.0, CSC_SWATCHES), (2, 198.0, CSC_SWATCHES), (2, 298.0, CSC_FULL_SWATCHES)):
+        _csc_control0(host, mode)
+        for i, s in enumerate(sw):
+            left = 40.0 + i * 70.0
+            _csc_diffuse_quad(host, left, top, left + 60.0, top + 70.0, s)
+    return host.finish()
+
+
+def _csc_scene(name, build, probes):
+    SCENES['csc_' + name] = ('Color_space_convert/%s.png' % name, build, {'probes': probes})
+
+
+def _csc_tex_swatch_probes(y_raw, y_conv):
+    # 128 texels over 560 px: a 16-texel swatch is 70 px, its centre 40 + 70 i + 35.
+    return _csc_swatch_probes(y_raw, y_conv, 40.0, 70.0, 70.0)
+
+
+_csc_scene('Diffuse_OffVsOn', csc_diffuse_off_vs_on, _csc_swatch_probes(155, 305))
+_csc_scene('YUY2_OffVsOn', lambda: csc_yuv_off_vs_on(LC_YUY2), _csc_tex_swatch_probes(155, 305))
+_csc_scene('UYVY_OffVsOn', lambda: csc_yuv_off_vs_on(LC_UYVY), _csc_tex_swatch_probes(155, 305))
+# Stated: neutral swatches stay untinted under both chroma scales; studio black and white then
+# convert as without the chain (Cb, Cr 128 -> 0.5 +- an LSB). And the desaturated row is pure
+# grey: its Red, Grn and Blu swatches are their luma alone (the fitted conversion's value of
+# (Y, 128, 128), tol 3 for an LSB of chroma either way), which a bypassed chain would not give.
+_BREAKDOWN = _csc_row_probes(155, ((0, (0, 0, 0)), (1, (254, 255, 254))), 40.0, 70.0, 70.0) \
+    + _csc_row_probes(305, ((0, (0, 0, 0)), (1, (254, 255, 254))), 40.0, 70.0, 70.0) \
+    + _csc_row_probes(305, ((3, (75, 76, 75)), (4, (149, 150, 149)), (5, (28, 29, 28))), 40.0, 70.0, 70.0, 3)
+_csc_scene('BreakdownCombiner_YUY2', lambda: csc_breakdown(LC_YUY2), _BREAKDOWN)
+_csc_scene('BreakdownCombiner_UYVY', lambda: csc_breakdown(LC_UYVY), _BREAKDOWN)
+# 128 texels over 256 px: a swatch is 32 px.
+_csc_scene('Stage1_YUV_WithStage0_RGB', csc_stage1_yuv_stage0_rgb,
+           [p for top in (155, 305) for p in
+            _csc_row_probes(top, enumerate(CSC_SWATCHES), 40.0, 32.0, 32.0, 1)
+            + _csc_row_probes(top, sorted(CSC_STUDIO.items()), 340.0, 32.0, 32.0)])
+# u = 64 (the step) at x 320; the ramp is 1.7 levels a pixel there, hence the wider tolerance.
+_csc_scene('YUY2_FilterPreConvert', csc_filter_pre_convert,
+           [(320, 155, (136, 128, 192), 3), (320, 305, (241, 88, 139), 4),
+            (60, 155, (255, 128, 255), 1), (580, 155, (16, 128, 128), 1)])
+# Nearest: four 64-px bands; tent: u 63, 64, 65 at x 404, 468, 532 (3.4 luma a pixel at u 63).
+_MACRO = []
+for _top in (155, 305):
+    _MACRO += [(72, _top, (254, 255, 254), 2), (136, _top, (0, 0, 0), 2), (200, _top, (0, 3, 253), 2),
+               (264, _top, (183, 188, 255), 2), (404, _top, (125, 126, 125), 3),
+               (468, _top, (0, 1, 128), 3), (532, _top, (93, 98, 255), 3)]
+_csc_scene('YUV_MacropixelLuma', csc_macropixel_luma, _MACRO)
+_csc_scene('PipelineOrder_FogBlendAlpha', csc_pipeline_order,
+           [(377, 110, (0, 0, 0), 2), (462, 110, (126, 127, 126), 2), (547, 110, (254, 255, 254), 2),
+            (77, 110, (16, 128, 128), 2), (247, 110, (235, 128, 128), 2),
+            (462, 235, (127, 1, 127), 2), (345, 235, (0, 0, 255), 1),
+            (110, 357, (32, 32, 32), 0), (290, 357, (32, 32, 32), 0), (470, 357, (254, 255, 254), 2)])
+_csc_scene('FullRangeCrYCb', csc_full_range,
+           _csc_row_probes(133, sorted(CSC_STUDIO.items()))
+           + _csc_row_probes(233, ((0, (16, 16, 16)), (1, (235, 235, 235))))
+           + _csc_row_probes(333, ((0, (0, 0, 0)), (1, (255, 255, 255)), (2, (128, 128, 128)))))

@@ -533,6 +533,11 @@ static void prec_end(const uint8_t *mem, uint32_t start_va, uint32_t end_va)
  * pb_block=0 turns it off for an A/B. -1 unread. */
 static int s_block = -1;
 
+/* The API fast path (nv2a_pb_api.c) runs a record's words as the walker
+ * would run them from the ring: through these block paths only when the
+ * walker takes them. Read inside a walk, where it is set. */
+int nv2a_pb_scan_blocks(void) { return s_block > 0; }
+
 /* How many of the method in progress's next parameters, from va, the walk
  * would read in a row as parameters: none past PUT (end_va), the end of the
  * contiguous window, the walk's word limit (`words` read so far), or the
@@ -556,6 +561,40 @@ static inline uint32_t block_words(uint32_t va, uint32_t end_va, uint32_t words)
             n = lim;
     }
     return n;
+}
+
+/* USER DMA_GET while a walk is under way. The ack loop moves it to PUT when
+ * the walk ends, but a title that ran ahead is walked in one go, 1.3 MB in
+ * Project Gotham Racing, and D3D reads GET to judge what the GPU has still to
+ * read. With GET left at the walk's start, its MakeSpace saw the ring ahead as
+ * free and wrote over words not read yet, and its BlockOnTime wrote the
+ * software method that sets its event behind the walk: the race froze.
+ *
+ * So GET is where the walk is, as on the console: at a header at least
+ * GET_STEP bytes on (with the longest method that is under 0x3000 behind),
+ * and exactly before what the title can see: a fence release, a software
+ * method. Everywhere: the ring's first and last kilobytes, where no PUT need
+ * ever have stood, and a block the stream calls or jumps to, where D3D finds
+ * GET outside its ring and takes DMA_SUBROUTINE's return address instead
+ * (published before the block is entered). Everything before GET has been
+ * executed, and a held batch's indices are the executor's own copy. */
+extern void xbox_SpinWake(void);              /* kernel_pacing.h */
+#define GET_STEP 0x1000u
+static uint32_t s_get_at;
+
+static void get_publish(uint32_t va)
+{
+    s_get_at = va;
+    __atomic_thread_fence(__ATOMIC_RELEASE);    /* its words were read first */
+    *(volatile uint32_t *)((uint8_t *)xbox_GetMemoryOffset() + 0xFD800044u) =
+        va & 0x0FFFFFFFu;
+    xbox_SpinWake();
+}
+
+static inline void get_follow(uint32_t va)
+{
+    if (va - s_get_at >= GET_STEP)      /* (a jump back makes it huge) */
+        get_publish(va);
 }
 
 void nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
@@ -596,6 +635,7 @@ void nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
         why = "injected (RECOMP_DEBUG=pb_inject_stop)";
     if (s_prec)
         prec_begin(start_va);
+    s_get_at = start_va;
 
     /* Bounded at 4 MB of words, a sane single-frame amount: GET that never
      * reaches PUT is a stream this walk is out of step with. */
@@ -671,6 +711,9 @@ void nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
             }
             if (s_exec_enabled) {
                 s_param_va = at;
+                /* 0x1D70: BACK_END_WRITE_SEMAPHORE_RELEASE, D3D's fence. */
+                if ((s_method == 0x1D70u && s_subch == 0) || (s_method == 0x0100u && w))
+                    get_publish(at);
                 if (s_method == 0x0100u && w) {
                     /* A software method: the title's interrupt code runs
                      * and may move the subroutine state. */
@@ -724,13 +767,18 @@ void nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
             continue;
         }
         /* The API fast path's marker (nv2a_pb_api.h): pre-decoded state
-         * a natively run XDK function left for this place in the stream. */
-        if (w == NV2A_API_MARK && g_recomp_api_fast > 0) {
-            nv2a_pb_exec_merge_flush();     /* its state lands outside the methods */
+         * a natively run XDK function left for this place in the stream.
+         * A held draw is the record's business: SetVertexShaderConstant's
+         * draws it (its state lands outside the methods), a general record's
+         * methods do what they would from the ring (BEGIN_END and index
+         * words may join it). */
+        if (w == NV2A_API_MARK && nv2a_api_on()) {
             if (nv2a_api_marker(at))
                 continue;
         }
         if ((w & 0xE0030003u) == 0u || (w & 0xE0030003u) == 0x40000000u) {
+            if (s_exec_enabled)
+                get_follow(at);
             s_left   = (w >> 18) & 0x7FFu;
             s_subch  = (w >> 13) & 7u;
             s_method =  w & 0x1FFCu;
@@ -756,7 +804,7 @@ void nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
         s_in_call = 0;              /* and whatever call it thought it was in */
         subr_publish();
         sm_drop();
-        if (g_recomp_api_fast > 0)
+        if (nv2a_api_on())
             nv2a_api_drop();
         uint32_t v = 0;
         const char *fence = stop_salvage(mem, at, end_va, &v);

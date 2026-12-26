@@ -323,6 +323,19 @@ def main():
                              "_localize_registers): on Wreckless, 6%% less CPU "
                              "on the game thread")
 
+    parser.add_argument("--fp-locals", action="store_true",
+                        help="The x87 stack, TOP and the last compare in each x87 "
+                             "function's C locals, written back and reloaded where "
+                             "the register locals are (translator.py, "
+                             "FP_LOCALS_DECL). Off by default")
+
+    parser.add_argument("--no-entry-stubs", dest="entry_stubs", action="store_false",
+                        help="A call or jump target inside a known function gets "
+                             "the old stub (pop the return address, return: the "
+                             "code there is skipped) instead of the containing "
+                             "function's copy entered at that address "
+                             "(translator.py, entry_stub)")
+
     parser.add_argument("--plain-mem", action="store_true",
                         help="Plain (non-volatile, may_alias) guest memory "
                              "accesses in the title's own .text functions, "
@@ -485,6 +498,8 @@ def main():
         poll_edges=args.poll_edges,
     )
     translator.translator.reg_verify = args.reg_verify
+    translator.translator.fp_locals = args.fp_locals
+    translator.entry_stubs = args.entry_stubs
     if args.api_fast:
         from tools.xdk.api_fast import plan_xbe
         hooks, notes, build = plan_xbe(args.xbe_path)
@@ -670,6 +685,9 @@ def main():
               f"{stats['total_lines']} lines of C, "
               f"{stats['num_chunks']} source files",
               file=sys.stderr)
+        if stats.get("entry_stubs"):
+            print(f"{stats['entry_stubs']} call targets inside a function entered there "
+                  f"(entry stubs)", file=sys.stderr)
         if stats.get("unresolved_stubs"):
             print(f"{stats['unresolved_stubs']} unresolved call targets stubbed "
                   f"(addresses called but not detected as functions)",
@@ -707,6 +725,10 @@ def main():
         _finish_mem_order(translator.translator.lifter.mem_order, output_dir)
     print(f"MMIO: {translator.translator.mmio_lowered} constant device-register"
           f" accesses lowered to direct calls", file=sys.stderr)
+    p3 = sorted(translator.translator.disasm.pentium3_mmx)
+    if p3:
+        print(f"Pentium III MMX: {len(p3)} 66-prefixed MMX instruction(s) lifted as"
+              f" MMX, the 66 ignored (L133), e.g. 0x{p3[0]:08X}", file=sys.stderr)
 
 
 def _load_observed_seeds(paths):

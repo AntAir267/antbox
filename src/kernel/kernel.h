@@ -134,6 +134,9 @@ enum {
 #ifndef STATUS_MUTANT_NOT_OWNED
 #define STATUS_MUTANT_NOT_OWNED         ((NTSTATUS)0xC0000046L)
 #endif
+#ifndef STATUS_DIRECTORY_NOT_EMPTY
+#define STATUS_DIRECTORY_NOT_EMPTY      ((NTSTATUS)0xC0000101L)
+#endif
 
 #ifndef STATUS_INVALID_DEVICE_REQUEST
 #define STATUS_INVALID_DEVICE_REQUEST   ((NTSTATUS)0xC0000010L)
@@ -156,6 +159,9 @@ enum {
 #endif
 
 #define NT_SUCCESS(Status)  (((NTSTATUS)(Status)) >= 0)
+#ifndef NT_ERROR
+#define NT_ERROR(Status)    ((((ULONG)(Status)) >> 30) == 3)   /* severity: error */
+#endif
 
 /* Xbox ANSI_STRING (Xbox kernel uses ANSI, not Unicode, for paths) */
 typedef struct _XBOX_ANSI_STRING {
@@ -574,9 +580,32 @@ void xbox_SetLaunchHandler(xbox_launch_handler_fn fn);
 void xbox_SetLaunchImage(const char *image);
 
 /* A title formatted cache partition `part` (3-5, behind X:, Y:, Z:): the
- * files in the save dir's Cache, which the drive's paths reach, go as the
- * format took them (kernel_path.c). */
+ * files in that partition's folder go as the format took them, and on a new
+ * install the partition takes the Cache folder (kernel_path.c, "Volumes"). */
 void xbox_PathCacheFormatted(int part);
+
+/* A title linked `link` ("\??\Z:") to `target`: Z: mounted on a cache
+ * partition gives that partition the Cache folder if none has it yet.
+ * xbox_IoCreateSymbolicLink calls it. */
+void xbox_PathDriveLinked(const char *link, const char *target);
+
+/* The cache partition (3-5) a guest path is on, through the title's links:
+ * a path on PartitionN, its root, or Z: (the partition that has the Cache
+ * folder, or XBOX_VOL_UTILITY when none has yet). 0 for anything else,
+ * the raw devices included (their images are told apart by name). */
+#define XBOX_VOL_UTILITY 6
+int xbox_path_cache_partition(const char *xbox_path);
+
+/* One hard-disk partition as a volume (kernel_path.c, "Volumes"). */
+typedef struct {
+    int      partition;             /* 1-5 */
+    char     dir[16];               /* its folder in the save dir: "Cache",
+                                       "PartitionN"; "" for 1 and 2 */
+    uint64_t bytes;                 /* its size, from the partition table */
+    uint32_t sectors_per_cluster;   /* from its FATX header; 0 = unformatted */
+    int      holds_cache;           /* 1 for the partition Cache belongs to */
+} xbox_volume_desc;
+int xbox_volume_describe(int partition, xbox_volume_desc *out);
 
 /*
  * Character type of a translated host path. The Win32 file APIs take wide
@@ -737,6 +766,9 @@ NTSTATUS __stdcall xbox_NtOpenFile(
  * is (-1 when it is no file) and the host path it opened (NULL when the
  * backend keeps none). */
 long long   xbox_FileHandleTell(HANDLE FileHandle);
+/* 1 when a host handle is one the file layer opened (a file, a directory,
+ * a partition image): the bridge's guest FILE_OBJECTs are made for those. */
+int         xbox_FileHandleIsFile(HANDLE FileHandle);
 const char *xbox_FileHandlePath(HANDLE FileHandle);
 NTSTATUS __stdcall xbox_NtReadFile(
     HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext,
@@ -850,6 +882,11 @@ void      xbox_FrametimeFlip(uint32_t flip, uint32_t iv, int late, uint64_t hold
 void      xbox_FrametimeGpu(double gpu_ms, double tu_ms, double tu_pred);
 /* RECOMP_TRACE=frametime is writing a file. */
 int       xbox_FrametimeOn(void);
+/* A frame dump was written (or queued) on the executor's thread: the next
+ * frametime line's `dump` column counts it, so a timing analysis can leave
+ * that frame out (a dump costs a GPU sync and a readback: ~27 ms on the
+ * Deck). Any thread; one load and a branch while frametime is off. */
+void      xbox_FrametimeDumped(void);
 
 /* ============================================================================
  * The one guest CPU (kernel_cpu.c, RECOMP_DEBUG=cpu=one or RECOMP_CPU=one;
@@ -905,6 +942,26 @@ int      xbox_CpuRelease(int kind, uint32_t where);
 void     xbox_CpuAcquire(void);
 void     xbox_CpuBlocked(void);
 void     xbox_CpuBlockedOn(void *key);          /* ... on a lock a leave signals */
+
+/* kernel_ksync.c: SLists, KQUEUE, KDEVICE_QUEUE and ERWLOCK in guest memory
+ * (guest VAs in and out). */
+uint32_t xbox_SListPush(uint32_t head, uint32_t entry);
+uint32_t xbox_SListPop(uint32_t head);
+uint32_t xbox_SListFlush(uint32_t head);
+void     xbox_KQueueInit(uint32_t q, uint32_t count);
+int32_t  xbox_KQueueInsert(uint32_t q, uint32_t entry, int at_head);
+uint32_t xbox_KQueueRemove(uint32_t q, uint32_t timeout_va);
+uint32_t xbox_KQueueRundown(uint32_t q);
+void     xbox_DevQueueInit(uint32_t dq);
+int      xbox_DevQueueInsert(uint32_t dq, uint32_t entry);
+int      xbox_DevQueueInsertByKey(uint32_t dq, uint32_t entry, uint32_t key);
+uint32_t xbox_DevQueueRemove(uint32_t dq);
+uint32_t xbox_DevQueueRemoveByKey(uint32_t dq, uint32_t key);
+int      xbox_DevQueueRemoveEntry(uint32_t dq, uint32_t entry);
+void     xbox_RwLockInit(uint32_t l);
+void     xbox_RwLockAcquireExclusive(uint32_t l);
+void     xbox_RwLockAcquireShared(uint32_t l);
+void     xbox_RwLockRelease(uint32_t l);
 /* A guest wait. A wait satisfied at once, or with a zero timeout, keeps the
  * CPU: Begin answers it (1, the result in *r). Else the CPU is given up for
  * the wait's length (0), and the caller waits on the host as before. */
@@ -913,7 +970,10 @@ int      xbox_CpuWaitBegin(const HANDLE *h, DWORD n, BOOL all, DWORD ms,
 DWORD    xbox_CpuWait(const HANDLE *h, DWORD n, BOOL all, DWORD ms, BOOL alertable);
 int      xbox_CpuSleep(int zero);
 /* After a host signal on h (count 0: an event; else the most it wakes),
- * with the wake's priority increment (xsched_boost). */
+ * with the wake's priority increment (xsched_boost). Begin, just before
+ * the host signal, notes who was waiting (a waiter that wakes before
+ * Signalled looks is still counted). */
+void     xbox_CpuSignalBegin(HANDLE h);
 void     xbox_CpuSignalled(HANDLE h, int count, int increment);
 /* A loop back edge (RECOMP_BACK_EDGE) and a lowered spin-wait pass: the
  * owner hands over here when a switch is due, and runs what is posted. */
@@ -1119,6 +1179,9 @@ LARGE_INTEGER __stdcall xbox_KeQueryPerformanceCounter(void);
 /* RECOMP_DEBUG=detseed=1 (kernel_hal.c): the guest's clocks from fixed values. */
 int xbox_DetSeed(void);
 uint32_t xbox_GuestTickCount(void);
+/* The guest's clock-interrupt count, ms since boot: KeTickCount is its low
+ * 32 bits, the interrupt time it x 10000 (kernel_hal.c). */
+uint64_t xbox_GuestClockMs(void);
 LARGE_INTEGER __stdcall xbox_KeQueryPerformanceFrequency(void);
 VOID    __stdcall xbox_KeQuerySystemTime(PLARGE_INTEGER CurrentTime);
 
@@ -1286,17 +1349,34 @@ NTSTATUS __stdcall xbox_ExSaveNonVolatileSetting(ULONG ValueIndex, ULONG Type, P
 #define AV_REFRESH_60Hz         0x00400000
 #define AV_REFRESH_50Hz         0x00800000
 
-/* ---- AV option codes for AvSendTVEncoderOption ---- */
-#define AV_OPTION_QUERY_MODE            0x01
-#define AV_OPTION_SET_MODE              0x02
-#define AV_OPTION_QUERY_AVPACK          0x06
-#define AV_OPTION_QUERY_ENCODER_TYPE    0x08
-#define AV_OPTION_QUERY_AV_CAPABILITIES 0x09
-#define AV_OPTION_BLANK_SCREEN          0x0A
-#define AV_OPTION_MACROVISION_MODE      0x0C
-#define AV_OPTION_FLICKER_FILTER        0x0B
-#define AV_OPTION_ZERO_MODE             0x0D
-#define AV_OPTION_QUERY_MODE_CAPS       0x0E
+/* ---- AV option codes for AvSendTVEncoderOption ----
+ *
+ * The XDK's numbering [verified: nxdk lib/hal/video.h pins 6, 9, 11 and 14
+ * (VIDEO_ENC_GET_SETTINGS, _VIDEOENABLE, _FLICKERFILTER, _SOFTEN_FILTER)]
+ * [guess: the rest, as Xrecomp daf89511 (MIT) lists them; that list agrees
+ * with nxdk on the four; the values only, no code]. The old table had its own numbers:
+ * option 2 (enable closed captions) was taken as "set mode" and its
+ * parameter written over the display mode; 13, the real mode query, was
+ * not known. */
+#define AV_OPTION_MACROVISION_MODE      1
+#define AV_OPTION_ENABLE_CC             2
+#define AV_OPTION_DISABLE_CC            3
+#define AV_OPTION_SEND_CC_DATA          4
+#define AV_QUERY_CC_STATUS              5
+#define AV_QUERY_AV_CAPABILITIES        6
+#define AV_OPTION_BLANK_SCREEN          9
+#define AV_OPTION_MACROVISION_COMMIT    10
+#define AV_OPTION_FLICKER_FILTER        11
+#define AV_OPTION_ZERO_MODE             12
+#define AV_OPTION_QUERY_MODE            13
+#define AV_OPTION_ENABLE_LUMA_FILTER    14
+#define AV_OPTION_GUESS_FIELD           15
+#define AV_QUERY_ENCODER_TYPE           16
+#define AV_QUERY_MODE_TABLE_VERSION     17
+#define AV_OPTION_CGMS                  18
+#define AV_OPTION_WIDESCREEN            19
+/* The capabilities word carries the pack (see above): the name callers used. */
+#define AV_OPTION_QUERY_AVPACK          AV_QUERY_AV_CAPABILITIES
 
 /* ---- AV flags (for capabilities / display mode) ---- */
 #define AV_FLAGS_HDTV_480i      0x00000001
@@ -1339,12 +1419,16 @@ NTSTATUS __stdcall xbox_ExSaveNonVolatileSetting(ULONG ValueIndex, ULONG Type, P
  * and boots to the dashboard when it loses the comparison, which it always
  * did against 0x00010001.
  */
+/* The time-zone block in the kernel's order [verified: nxdk xboxkrnl.h
+ * XC_TZ_*: name, date, bias for standard time, then the same for daylight
+ * time]; it was listed as two names, two dates, two biases (Xrecomp
+ * 639f4cf5, MIT), so index 2 (a date) was answered with a name. */
 #define XC_TIMEZONE_BIAS          0x00
 #define XC_TZ_STD_NAME            0x01
-#define XC_TZ_DLT_NAME            0x02
-#define XC_TZ_STD_DATE            0x03
-#define XC_TZ_DLT_DATE            0x04
-#define XC_TZ_STD_BIAS            0x05
+#define XC_TZ_STD_DATE            0x02
+#define XC_TZ_STD_BIAS            0x03
+#define XC_TZ_DLT_NAME            0x04
+#define XC_TZ_DLT_DATE            0x05
 #define XC_TZ_DLT_BIAS            0x06
 #define XC_LANGUAGE               0x07
 #define XC_VIDEO                  0x08

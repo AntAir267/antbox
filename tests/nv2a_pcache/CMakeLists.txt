@@ -5,8 +5,10 @@
 cmake_minimum_required(VERSION 3.20)
 project(nv2a_pcache_test C)
 set(CMAKE_C_STANDARD 11)
-add_executable(nv2a_pcache_test test_main.c ../../src/d3d/nv2a_pcache.c)
-target_include_directories(nv2a_pcache_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../src/d3d)
+add_executable(nv2a_pcache_test test_main.c ../../src/d3d/nv2a_pcache.c
+    ../../src/platform/recomp_exe_dir.c)
+target_include_directories(nv2a_pcache_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../src/d3d
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../src)            # platform/recomp_exe_dir.h
 if(NOT MSVC)
     target_compile_options(nv2a_pcache_test PRIVATE -Wall -Wextra)
 endif()

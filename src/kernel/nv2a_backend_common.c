@@ -13,6 +13,19 @@
 #include <stdatomic.h>
 #include <string.h>
 
+/* RECOMP_DEBUG=mem_alias: set by xbox_memory_layout.c (nv2a_backend_common.h). */
+const uint8_t *nv2a_mem_alias_map;
+
+int nv2a_zeta_window_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = recomp_env(RENV_ZETA_WINDOW);
+        on = !(e && e[0] == '0');
+    }
+    return on;
+}
+
 uint32_t nv2a_tex_extent(uint32_t fmt, uint32_t w, uint32_t h,
                          uint32_t pitch, uint32_t levels)
 {
@@ -31,6 +44,11 @@ uint32_t nv2a_tex_extent(uint32_t fmt, uint32_t w, uint32_t h,
     tb = nv2a_tex_texel_bytes(fmt);
     if (!tb || !pitch)
         return 0;
+    /* YUY2 / UYVY decode two texels from one four-byte group, so an odd
+     * width's last texel reads its group's other half too (fuzz_tex: 2 bytes
+     * past the extent). */
+    if (fmt == 0x24 || fmt == 0x25)
+        w = (w + 1u) & ~1u;
     return pitch * (h - 1u) + w * tb;
 }
 
@@ -291,6 +309,58 @@ static void vin_run(const struct vin *s, uint32_t i0, uint32_t n, float *t, size
     }
 }
 
+int nv2a_vtx_ranges(const struct nv2a_pb_draw *d, const int *slot, int nf4,
+                    uint32_t lo, uint32_t count, uint32_t *rlo, uint32_t *rn)
+{
+    int k, j, n = 0;
+
+    if (d->inline_data || !count)
+        return 0;
+    if (nf4 > NV_VERTEX_ATTRS)
+        nf4 = NV_VERTEX_ATTRS;
+    for (k = 0; k < nf4; k++) {
+        const VertexAttr *a = &d->attr[slot[k]];
+        uint32_t el;
+        uint64_t at, end;
+        if (!a->size || !a->stride || !a->offset)
+            continue;
+        switch (a->type) {
+        case NV2A_VTX_FLOAT: el = 4u * a->size; break;
+        case NV2A_VTX_S1:
+        case NV2A_VTX_S32K:  el = 2u * a->size; break;
+        case NV2A_VTX_UBYTE: el = a->size;      break;
+        case NV2A_VTX_D3DCOLOR:
+        case NV2A_VTX_CMP:   el = 4u;           break;
+        default: continue;                       /* no decoder: not read */
+        }
+        at = (uint64_t)(a->offset & 0x07FFFFFFu) + (uint64_t)lo * a->stride;
+        end = at + (uint64_t)(count - 1u) * a->stride + el;
+        if (at >= 0x08000000u)
+            continue;
+        if (end > 0x08000000u)
+            end = 0x08000000u;
+        /* An interleaved vertex's inputs read the same bytes: one range for
+         * those that meet, so a backend looks once and not once an input.
+         * A new range that joins two earlier ones leaves the second as is. */
+        for (j = 0; j < n; j++)
+            if (at <= (uint64_t)rlo[j] + rn[j] && end >= rlo[j])
+                break;
+        if (j < n) {
+            uint64_t e0 = (uint64_t)rlo[j] + rn[j];
+            if (end < e0)
+                end = e0;
+            if (at > rlo[j])
+                at = rlo[j];
+            rlo[j] = (uint32_t)at;
+            rn[j] = (uint32_t)(end - at);
+            continue;
+        }
+        rlo[n] = (uint32_t)at;
+        rn[n++] = (uint32_t)(end - at);
+    }
+    return n;
+}
+
 void nv2a_vtx_gather(const struct nv2a_pb_draw *d, const int *slot, int nf4,
                      uint32_t lo, uint32_t count, const float (*inl)[4],
                      const uint8_t *mem, float *out)
@@ -386,17 +456,35 @@ static _Atomic uint64_t s_rt_hashes;
  * here so a test that links the shared code alone still links. */
 struct nv2a_split *nv2a_split;
 
-static uint64_t rt_own_hash(const uint8_t *mem, uint32_t addr, uint32_t pitch, uint32_t h)
+static uint64_t rt_own_bytes(uint32_t addr, uint32_t pitch, uint32_t h)
 {
     /* The end of the window addr lies in; an address in neither (a test's
      * own surface) is read as the seed and a write-back would read it. */
     uint64_t top = addr >= NV2A_RT_CONTIG_BASE
                        ? (uint64_t)NV2A_RT_CONTIG_BASE + NV2A_RT_CONTIG_SIZE
                  : addr < NV2A_RT_WINDOW ? NV2A_RT_WINDOW : 0x100000000ull;
-    uint64_t n = (uint64_t)pitch * h, r, t0;
+    uint64_t n = (uint64_t)pitch * h;
+    return n > top - addr ? top - addr : n;
+}
+
+#define RT_SAMPLES 128u
+static uint64_t rt_own_sample(const uint8_t *mem, uint32_t addr, uint32_t pitch, uint32_t h)
+{
+    uint64_t n = rt_own_bytes(addr, pitch, h) / 8u, r = NV2A_TEX_HASH_SEED, w;
+    uint32_t i;
+    for (i = 0; n && i < RT_SAMPLES; i++) {
+        /* one in each 128th, further along in each: not all in one column */
+        memcpy(&w, mem + addr + (n * i / RT_SAMPLES + (n / RT_SAMPLES) * i / RT_SAMPLES) * 8u, 8);
+        r = (r ^ w) * 0x100000001B3ull;
+        r ^= r >> 29;
+    }
+    return r;
+}
+
+static uint64_t rt_own_hash(const uint8_t *mem, uint32_t addr, uint32_t pitch, uint32_t h)
+{
+    uint64_t n = rt_own_bytes(addr, pitch, h), r, t0;
     struct nv2a_split *sp = nv2a_split;   /* RECOMP_TRACE=pb_split (BO-282.12) */
-    if (n > top - addr)
-        n = top - addr;
     atomic_fetch_add_explicit(&s_rt_hashes, 1, memory_order_relaxed);
     if (!sp)
         return nv2a_tex_hash(mem + addr, (uint32_t)n, NV2A_TEX_HASH_SEED);
@@ -412,6 +500,7 @@ void nv2a_rt_own_reset(struct nv2a_rt_own *o, const uint8_t *mem, uint32_t addr,
                        uint32_t pitch, uint32_t h, uint32_t flip)
 {
     o->mem_hash = rt_own_hash(mem, addr, pitch, h);
+    o->mem_sample = rt_own_sample(mem, addr, pitch, h);
     /* Knowledge of this instant, not a check for the flip: a title write
      * later in the same flip (a CPU fill before its next draw) must still
      * be seen by the next check. */
@@ -425,6 +514,24 @@ int nv2a_rt_own_stale(struct nv2a_rt_own *o, const uint8_t *mem, uint32_t addr,
         return 0;
     o->checked_flip = flip;
     return rt_own_hash(mem, addr, pitch, h) != o->mem_hash;
+}
+
+void nv2a_rt_own_cleared(struct nv2a_rt_own *o, const uint8_t *mem, uint32_t addr,
+                         uint32_t pitch, uint32_t h, uint32_t flip)
+{
+    if (rt_own_sample(mem, addr, pitch, h) != o->mem_sample)
+        nv2a_rt_own_reset(o, mem, addr, pitch, h, flip);
+}
+
+void nv2a_owed_sort(struct nv2a_owed *o, int n)
+{
+    int i, j;
+    for (i = 1; i < n; i++) {
+        struct nv2a_owed t = o[i];
+        for (j = i; j > 0 && o[j - 1].at > t.at; j--)
+            o[j] = o[j - 1];
+        o[j] = t;
+    }
 }
 
 uint64_t nv2a_rt_own_hashes(void)
@@ -590,8 +697,13 @@ void nv2a_zeta_encode(uint8_t *mem, uint32_t format, uint32_t control0, uint32_t
             f = f > 0.0f ? (f < 1.0f ? f : 1.0f) : 0.0f;
             if (fl)
                 v = L.bpp == 2 ? zeta_float_to_f16(f * zmax) : zeta_float_to_f24(f * zmax);
-            else
+            else {
                 v = (uint32_t)(f * zmax + 0.5f);
+                /* 16777215.0f + 0.5f is 2^24: the far plane went out as
+                 * depth 0 (hw_goldens wbuf_* on cpu) */
+                if (v > (uint32_t)zmax)
+                    v = (uint32_t)zmax;
+            }
             if (L.bpp == 2) {
                 const uint16_t v16 = (uint16_t)v;
                 memcpy(mem + o, &v16, 2);
@@ -653,6 +765,29 @@ int nv2a_zeta_blank(const uint8_t *mem, uint32_t n)
         if (mem[i])
             return 0;
     return 1;
+}
+
+int nv2a_zeta_relayout(uint32_t zeta, uint32_t format, uint32_t control0, uint32_t pitch,
+                       uint32_t format_now, uint32_t control0_now, uint32_t pitch_now)
+{
+    static int on = -1, said;
+    const int swz = ((format_now >> 8) & 0xFu) == 2u;
+
+    if (!((format ^ format_now) & 0xF0u) && !((control0 ^ control0_now) & NV2A_CONTROL0_Z_FLOAT)
+            && (swz || pitch == pitch_now))
+        return 0;
+    if (on < 0) {
+        const char *e = recomp_env(RENV_ZETA_RELAYOUT);
+        on = !(e && e[0] == '0');
+    }
+    if (said < 10) {
+        said++;
+        fprintf(stderr, "[NV2A] zeta 0x%08X: Z format %u%s pitch %u is now %u%s pitch %u%s\n", zeta,
+                (format >> 4) & 0xFu, (control0 & NV2A_CONTROL0_Z_FLOAT) ? " float" : "", pitch,
+                (format_now >> 4) & 0xFu, (control0_now & NV2A_CONTROL0_Z_FLOAT) ? " float" : "",
+                pitch_now, on ? "" : " (kept as it was)");
+    }
+    return on;
 }
 
 size_t nv2a_tex_texels(uint32_t w, uint32_t h, uint32_t levels)
@@ -883,6 +1018,10 @@ void nv2a_stage_decode(int n, const uint32_t *r, const uint8_t *set,
     t->raw_mode = mode;
     t->on = on;
     t->alpha_kill = (int)((ctl0 >> 2) & 1u);
+    /* log2 of the maximum anisotropy [verified: nxdk nv_regs.h
+     * NV097_SET_TEXTURE_CONTROL0_ANISOTROPY 0x30; xemu nv2a_regs.h
+     * NV_PGRAPH_TEXCTL0_0_MAX_ANISOTROPY]. */
+    t->aniso = 1u << ((ctl0 >> 4) & 3u);
     /* PASSTHRU and CLIPPLANE have no texture to be valid: they stay. The
      * GPU backends drop CLIPPLANE to 0 themselves (no per-pixel kill yet). */
     if (mode != 4 && mode != 5 && (!on || !t->valid))
@@ -1323,6 +1462,8 @@ void nv2a_vp_consts_fill(const struct nv2a_pb_vsh *v, uint32_t surface_format,
     if ((v->control0 & (1u << 16)) && v->clip_max > 0.0f) {
         o->u[7] = 1u;
         o->c[11] = 1.0f / v->clip_max;
+        /* the offset's constant part in the same measure */
+        o->c[3] = v->poly_offset ? v->poly_bias / v->clip_max : 0.0f;
     }
     /* Point size [verified: xemu glsl/vsh.c and vsh-ff.c]: SET_POINT_SIZE
      * is in 1/8 pixels. A vertex program's own oPts under
@@ -1355,6 +1496,18 @@ void nv2a_vp_consts_fill(const struct nv2a_pb_vsh *v, uint32_t surface_format,
         lo.f = v->clip_set ? v->clip_min : 0.0f;
         hi.f = v->clip_set ? v->clip_max : nv2a_zmax_c0(surface_format, v->control0);
         o->pt_ctl[1] = v->zminmax & 1u;
+        /* bit 2: oPts.y is the triangle's W-buffered slope offset (raw w) */
+        if (v->wbuf_tri_offset == 1 && o->u[7])
+            o->pt_ctl[1] |= 4u;
+        /* Left to the backend's geometry shader (nvk_wbuf_gs_glsl), a draw of
+         * triangles: its numbers in place of the point parameters. */
+        if (v->wbuf_tri_offset == 2) {
+            memcpy(o->pp, v->wbuf_tri, 4 * sizeof o->pp[0]);
+            o->pp[4] = v->poly_factor;
+            o->pp[5] = v->wbuf_tri[4];
+            o->pp[6] = v->wbuf_tri[5];
+            o->pp[7] = 0.0f;
+        }
         o->pt_ctl[2] = lo.u;
         o->pt_ctl[3] = hi.u;
     }
@@ -1392,8 +1545,22 @@ void nv2a_occ_set_scale(struct nv2a_occ *o, unsigned scale)
     o->scale_x2 = 0;
 }
 
+static int s_exact_state;               /* 0 not worked out, 1 a size, -1 whole or half steps */
+static int host_exact(void);
+
+static uint32_t occ_scale_count_area(uint64_t samples, double area)
+{
+    double g = floor((double)samples / area + 0.5);
+    if (samples && g < 1.0)
+        g = 1.0;                        /* a sliver is still visible */
+    return g > 4294967295.0 ? 0xFFFFFFFFu : (uint32_t)g;
+}
+
 void nv2a_occ_set_scale_x2(struct nv2a_occ *o, unsigned x2)
 {
+    double sx, sy;
+    nv2a_host_scale_xy(&sx, &sy);
+    o->area = host_exact() ? sx * sy : 0.0;
     o->scale_x2 = x2 > 2 ? x2 : 0;
     if (!o->scale_x2)
         o->scale = 1;
@@ -1470,7 +1637,8 @@ static int occ_ready(struct nv2a_occ *o, const struct nv2a_occ_report *p,
             return 0;
         sum += v;
     }
-    *count = o->scale_x2 ? nv2a_occ_scale_count_x2(sum, o->scale_x2)
+    *count = o->area > 0.0 ? occ_scale_count_area(sum, o->area)
+           : o->scale_x2 ? nv2a_occ_scale_count_x2(sum, o->scale_x2)
                          : nv2a_occ_scale_count(sum, o->scale);
     return 1;
 }
@@ -1593,6 +1761,15 @@ static struct nv2a_host_opts s_host_opts;   /* zero: stock */
 
 void nv2a_host_opts_set(const struct nv2a_host_opts *o)
 {
+    const struct nv2a_host_opts *was = &s_host_opts;
+
+    /* The size is worked out once a run. The overlay sets the options again
+     * for its live rows (the filter, fullscreen), and by then the title's base
+     * size may answer for the next start: only a new size asks again. */
+    if (o->render_scale != was->render_scale || o->render_scale_half != was->render_scale_half
+            || o->render_w != was->render_w || o->render_h != was->render_h
+            || o->render_screen != was->render_screen || o->present_aspect != was->present_aspect)
+        s_exact_state = 0;
     s_host_opts = *o;
 }
 
@@ -1602,6 +1779,7 @@ const struct nv2a_host_opts *nv2a_host_opts(void)
 }
 
 static volatile int s_aniso = -1;     /* -1: not read yet */
+static volatile int s_aniso_none = -1; /* RECOMP_GFX_ANISO=none, until a level is set */
 
 static int aniso_level(int n)
 {
@@ -1620,6 +1798,142 @@ int nv2a_host_aniso(void)
 void nv2a_host_set_aniso(int level)
 {
     s_aniso = aniso_level(level);
+    s_aniso_none = 0;
+}
+
+uint32_t nv2a_stage_aniso(const struct nv2a_stage *t, int eligible)
+{
+    static uint32_t seen;
+    const int host = nv2a_host_aniso();
+
+    if (t->aniso > 1 && !(seen & t->aniso)) {
+        seen |= t->aniso;
+        fprintf(stderr, "[GPU] the title asks for %ux anisotropic filtering\n", t->aniso);
+    }
+    if (s_aniso_none < 0) {
+        const char *e = recomp_env(RENV_GFX_ANISO);
+        s_aniso_none = e && !strcmp(e, "none");
+    }
+    if (host > 1)
+        return eligible ? (uint32_t)host : t->aniso;
+    return s_aniso_none ? 1u : t->aniso;
+}
+
+int nv2a_stage_tent(const struct nv2a_stage *t)
+{
+    return nv2a_tex_filter_linear(t->filter, 0) && nv2a_tex_filter_linear(t->filter, 1);
+}
+
+float nv2a_wbuf_slope(const float x[3], const float y[3], const float w[3],
+                      const uint32_t clip[4])
+{
+    double h[3][3], p[4][2], det, a, b, c, q, qmin = 0.0, rx, ry;
+    int i, j, n = 0, row, y0, y1, bx, by, top = -1, left = 0, right_half, first = 1;
+
+    for (i = 0; i < 3; i++) {
+        h[i][0] = (double)x[i] * w[i];
+        h[i][1] = (double)y[i] * w[i];
+        h[i][2] = w[i];
+    }
+    /* 1/w = a x + b y + c on the screen: a X + b Y + c W = 1 at each corner. */
+    det = h[0][0] * (h[1][1] * h[2][2] - h[1][2] * h[2][1])
+        - h[0][1] * (h[1][0] * h[2][2] - h[1][2] * h[2][0])
+        + h[0][2] * (h[1][0] * h[2][1] - h[1][1] * h[2][0]);
+    if (!(fabs(det) > 0.0) || !isfinite(det))
+        return 0.0f;
+    a = ((h[1][1] * h[2][2] - h[1][2] * h[2][1]) - (h[0][1] * h[2][2] - h[0][2] * h[2][1])
+         + (h[0][1] * h[1][2] - h[0][2] * h[1][1])) / det;
+    b = (-(h[1][0] * h[2][2] - h[1][2] * h[2][0]) + (h[0][0] * h[2][2] - h[0][2] * h[2][0])
+         - (h[0][0] * h[1][2] - h[0][2] * h[1][0])) / det;
+    c = ((h[1][0] * h[2][1] - h[1][1] * h[2][0]) - (h[0][0] * h[2][1] - h[0][1] * h[2][0])
+         + (h[0][0] * h[1][1] - h[0][1] * h[1][0])) / det;
+    /* The visible polygon: cut where w reaches a small positive value. */
+    for (i = 0; i < 3; i++) {
+        const double *u = h[i], *v = h[(i + 1) % 3];
+        const double eps = 1.0e-4;
+        if (u[2] >= eps) {
+            p[n][0] = u[0] / u[2]; p[n][1] = u[1] / u[2]; n++;
+        }
+        if ((u[2] >= eps) != (v[2] >= eps)) {
+            const double t = (eps - u[2]) / (v[2] - u[2]);
+            p[n][0] = (u[0] + t * (v[0] - u[0])) / eps;
+            p[n][1] = (u[1] + t * (v[1] - u[1])) / eps;
+            n++;
+        }
+    }
+    if (n < 3)
+        return 0.0f;
+    {
+        double lo = p[0][1], hi = p[0][1], xlo = p[0][0], xhi = p[0][0];
+        for (i = 1; i < n; i++) {
+            if (p[i][1] < lo) lo = p[i][1];
+            if (p[i][1] > hi) hi = p[i][1];
+            if (p[i][0] < xlo) xlo = p[i][0];
+            if (p[i][0] > xhi) xhi = p[i][0];
+        }
+        if (!(xlo < (double)clip[2]) || !(xhi > (double)clip[0]))
+            return 0.0f;                    /* beside the clip: nothing covered */
+        y0 = lo > (double)clip[1] ? (lo < (double)clip[3] ? (int)floor(lo) : (int)clip[3]) : (int)clip[1];
+        y1 = hi < (double)clip[3] ? (hi > (double)clip[1] ? (int)ceil(hi) : (int)clip[1]) : (int)clip[3];
+    }
+    bx = by = right_half = 0;
+    for (row = y0; row < y1; row++) {
+        const double yc = row + 0.5;
+        double xl = 1.0e30, xr = -1.0e30;
+        int f, l;
+        if (top >= 0 && row >= by + 4)
+            break;
+        for (i = 0; i < n; i++) {
+            j = (i + 1) % n;
+            if ((p[i][1] <= yc) != (p[j][1] <= yc)) {
+                const double xc = p[i][0] + (yc - p[i][1]) * (p[j][0] - p[i][0]) / (p[j][1] - p[i][1]);
+                if (xc < xl) xl = xc;
+                if (xc > xr) xr = xc;
+            }
+        }
+        if (!(xl < xr) || xr <= (double)clip[0] || xl >= (double)clip[2])
+            continue;
+        f = xl > (double)clip[0] ? (int)ceil(xl - 0.5) : (int)clip[0];
+        l = xr < (double)clip[2] ? (int)ceil(xr - 0.5) : (int)clip[2];     /* end, exclusive */
+        if (f < (int)clip[0]) f = (int)clip[0];
+        if (l > (int)clip[2]) l = (int)clip[2];
+        if (f >= l)
+            continue;
+        if (top < 0) {
+            top = row;
+            by = row & ~3;
+        }
+        if (first || f < left) {
+            /* the block's top half, right columns only (so far) */
+            if (first || (f & ~3) < bx)
+                right_half = row < by + 2 && (f & 3) >= 2;
+            else if ((f & 3) < 2 && row < by + 2)
+                right_half = 0;
+            left = f;
+            bx = f & ~3;
+            first = 0;
+        }
+    }
+    if (first)
+        return 0.0f;
+    rx = bx + 3.0;
+    ry = by + (right_half ? 1.0 : 3.0);
+    q = a * rx + b * ry + c;
+    /* The place can be outside the triangle, where 1/w may run to 0 and the
+     * slope to infinity: no less than half the visible corners' least 1/w
+     * [guess: a bound, the console's own is not measured]. */
+    for (i = 0; i < n; i++) {
+        const double qi = 0.5 * (a * p[i][0] + b * p[i][1] + c);
+        if (i == 0 || qi < qmin)
+            qmin = qi;
+    }
+    if (q < qmin)
+        q = qmin;
+    a = fabs(a); b = fabs(b);
+    if (!(fabs(q) > 0.0))
+        return 0.0f;
+    q = (a > b ? a : b) / (q * q);
+    return q < 1.0e30 ? (float)q : 0.0f;
 }
 
 static volatile int s_post_aa = -1;          /* -1: not read yet */
@@ -1680,6 +1994,11 @@ float nv2a_host_lod_bias(void)
     if (s_lod_mode == NV2A_LOD_AUTO) {
         /* x2 is the scale in halves (1.5x is 3), so 2 / x2 is 1 / scale. */
         unsigned x2 = nv2a_host_render_scale_x2();
+        if (host_exact()) {
+            double sx, sy;
+            nv2a_host_scale_xy(&sx, &sy);
+            return -0.25f * log2f((float)(sx * sy));      /* the mean of the two */
+        }
         return x2 > 2 ? -0.5f * log2f((float)x2 * 0.5f) : 0.0f;
     }
     return s_lod_mode == NV2A_LOD_VALUE ? s_lod_value : 0.0f;
@@ -1727,9 +2046,14 @@ int nv2a_host_hdr(void)
     return s_hdr_on;
 }
 
+static volatile int s_hdr_unavailable;
+void nv2a_host_hdr_unavailable(void) { s_hdr_unavailable = 1; }
+
 int nv2a_host_hdr_active(void)
 {
     static int dbg = -1;
+    if (s_hdr_unavailable)
+        return 0;
     if (dbg < 0)
         dbg = hdr_debug();
     return nv2a_host_hdr() && (dbg || s_hdr_pot > 1.0f);
@@ -1846,7 +2170,7 @@ void nv2a_host_hdr_display(float potential, float now)
     s_hdr_cap = cap;
 }
 
-float nv2a_host_hdr_potential(void) { return s_hdr_pot; }
+float nv2a_host_hdr_potential(void) { return s_hdr_unavailable ? 0.0f : s_hdr_pot; }
 float nv2a_host_hdr_granted(void) { return s_hdr_cap; }
 
 void nv2a_host_set_hdr_patch_fn(void *(*fn)(float)) { s_hdr_patch_fn = fn; }
@@ -1910,14 +2234,40 @@ void nv2a_host_set_dither(int on)
     s_dither = on ? 1 : 0;
 }
 
-int nv2a_rt_reduce_draw(uint32_t src_w, uint32_t src_h, uint32_t src_hw, uint32_t src_hh,
-                        uint32_t dst_w, uint32_t dst_h)
+/* Each pair of sizes the rule takes, said once: a scene among them would be
+ * drawn at the title's size whatever the render scale. */
+static void reduce_note(uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh)
 {
+    static uint32_t seen[16][4];
+    static unsigned n;
+    unsigned i;
+    for (i = 0; i < n; i++)
+        if (seen[i][0] == sw && seen[i][1] == sh && seen[i][2] == dw && seen[i][3] == dh)
+            return;
+    if (n == 16)
+        return;
+    seen[n][0] = sw; seen[n][1] = sh; seen[n][2] = dw; seen[n][3] = dh;
+    n++;
+    fprintf(stderr, "[RT-REDUCE] %ux%u read into %ux%u: from its title-size copy\n", sw, sh, dw, dh);
+}
+
+int nv2a_rt_reduce_draw(uint32_t src_format, uint32_t src_w, uint32_t src_h,
+                        uint32_t src_hw, uint32_t src_hh, uint32_t dst_w, uint32_t dst_h)
+{
+    uint32_t fx, fy;
     if (!src_w || !src_h || !dst_w || !dst_h)
         return 0;
     if (src_hw <= src_w && src_hh <= src_h)
         return 0;                       /* not scaled: 1x */
-    return dst_w <= src_w && dst_h <= src_h && (dst_w < src_w || dst_h < src_h);
+    nv2a_aa_factor(src_format, &fx, &fy);
+    src_w /= fx;                        /* an AA resolve is a same-size pass */
+    src_h /= fy;
+    if (dst_w > src_w || dst_h > src_h)
+        return 0;                       /* larger on one side */
+    if (3u * dst_w > 2u * src_w && 3u * dst_h > 2u * src_h)
+        return 0;                       /* the scene fitted to the frame */
+    reduce_note(src_w, src_h, dst_w, dst_h);
+    return 1;
 }
 
 int nv2a_rt_reduce_on(uint32_t flips)
@@ -1952,10 +2302,212 @@ unsigned nv2a_host_render_scale_x2(void)
     return 2u * nv2a_host_render_scale();
 }
 
+/* An exact size: the base and the display as last told, and the two scales
+ * worked out from them at the first use, so every target has the same. */
+static unsigned s_base_w = 640, s_base_h = 480, s_screen_w, s_screen_h;
+static double s_exact_x = 1.0, s_exact_y = 1.0;
+static void (*s_base_fn)(int *w, int *h);
+static void (*s_shown_fn)(int *w, int *h);
+/* The present settings that cut the frame (see nv2a_present_layout). */
+static volatile int s_crop = -1, s_fill = -1;   /* -1: not read yet */
+static volatile int s_clip_crop = -1;
+static void present_env(void);
+
+int nv2a_host_parse_size(const char *s, struct nv2a_host_opts *o)
+{
+    unsigned a = 0, b = 0;
+    int n = 0;
+
+    if (!s)
+        return 0;
+    if (!strcmp(s, "screen")) {
+        o->render_screen = 1;
+        return 1;
+    }
+    if (sscanf(s, "%ux%u%n", &a, &b, &n) == 2 && !s[n]) {
+        if (a < 320 || b < 240 || a > 16384 || b > 16384)
+            return 0;
+        o->render_w = a;
+        o->render_h = b;
+        return 1;
+    }
+    n = 0;
+    if (sscanf(s, "%up%n", &b, &n) == 1 && n && !s[n] && b >= 240 && b <= 8640) {
+        o->render_w = 0;
+        o->render_h = b;
+        return 1;
+    }
+    return 0;
+}
+
+void nv2a_host_base_size(unsigned w, unsigned h)
+{
+    s_base_w = w && h ? w : 640;
+    s_base_h = w && h ? h : 480;
+}
+
+void nv2a_host_base_size_fn(void (*fn)(int *w, int *h))
+{
+    s_base_fn = fn;
+}
+
+void nv2a_host_shown_size_fn(void (*fn)(int *w, int *h))
+{
+    s_shown_fn = fn;
+}
+
+void nv2a_host_base(unsigned *w, unsigned *h)
+{
+    int fw = 0, fh = 0;
+
+    if (s_base_fn)
+        s_base_fn(&fw, &fh);
+    *w = fw > 0 && fh > 0 ? (unsigned)fw : s_base_w;
+    *h = fw > 0 && fh > 0 ? (unsigned)fh : s_base_h;
+}
+
+void nv2a_host_screen_size(unsigned w, unsigned h)
+{
+    s_screen_w = w;
+    s_screen_h = h;
+}
+
+/* The picture's size for these options; 0 without one. */
+static int exact_picture(const struct nv2a_host_opts *o, unsigned bw, unsigned bh, unsigned *w, unsigned *h)
+{
+    double shape = o->present_aspect == NV2A_ASPECT_16_9 ? 16.0 / 9.0
+                 : o->present_aspect == NV2A_ASPECT_16_10 ? 16.0 / 10.0
+                 : o->present_aspect == NV2A_ASPECT_4_3 ? 4.0 / 3.0
+                 : (double)bw / bh;
+    double pw, ph;
+
+    if (o->render_screen) {
+        if (!s_screen_w || !s_screen_h)
+            return 0;
+        ph = s_screen_h;                /* the largest that fits, no bars drawn */
+        pw = ph * shape;
+        present_env();
+        if (pw > s_screen_w && s_fill <= 0) {   /* the fit crops the sides instead */
+            pw = s_screen_w;
+            ph = pw / shape;
+        }
+    } else if (o->render_h) {
+        ph = o->render_h;
+        pw = o->render_w ? o->render_w : ph * shape;
+    } else {
+        return 0;
+    }
+    /* Never less than the console's own. */
+    *w = (unsigned)(pw + 0.5) > bw ? (unsigned)(pw + 0.5) : bw;
+    *h = (unsigned)(ph + 0.5) > bh ? (unsigned)(ph + 0.5) : bh;
+    return 1;
+}
+
+int nv2a_host_size_of(const char *scale_text, int aspect, unsigned *w, unsigned *h)
+{
+    struct nv2a_host_opts o;
+    unsigned bw, bh;
+    memset(&o, 0, sizeof o);
+    o.present_aspect = aspect < 0 ? s_host_opts.present_aspect : aspect;
+    nv2a_host_base(&bw, &bh);
+    return nv2a_host_parse_size(scale_text, &o) && exact_picture(&o, bw, bh, w, h);
+}
+
+/* What nv2a_present_layout leaves of f host pixels: of a frame b across that
+ * the title draws s of, in the middle (present.crop), or, with s 0, of the
+ * overscan's 448 in 480. */
+static unsigned shown_of(unsigned f, unsigned b, unsigned s)
+{
+    if (s) {
+        const unsigned lo = (b - s) / 2;
+        return nv2a_host_edge(lo + s, f, b) - nv2a_host_edge(lo, f, b);
+    }
+    return f - 2u * ((f * 16u + 240u) / 480u);
+}
+
+/* The frame that leaves `want`, to the pixel. */
+static unsigned frame_for(unsigned want, unsigned b, unsigned s)
+{
+    static const int step[] = { 0, 1, -1, 2, -2 };
+    const unsigned f = (unsigned)((s ? (double)want * b / s : want * 480.0 / 448.0) + 0.5);
+    unsigned i;
+
+    for (i = 0; i < sizeof step / sizeof step[0]; i++)
+        if (shown_of(f + step[i], b, s) == want)
+            return f + step[i];
+    return f;
+}
+
+/* The whole frame for a picture of w x h: larger where a border is cut. */
+static void exact_frame(unsigned bw, unsigned bh, unsigned *w, unsigned *h)
+{
+    int sw = 0, sh = 0;
+
+    present_env();
+    if (s_clip_crop > 0 && s_shown_fn)
+        s_shown_fn(&sw, &sh);
+    if (sw > 0 && sh > 0 && (unsigned)sw <= bw && (unsigned)sh <= bh
+            && ((unsigned)sw < bw || (unsigned)sh < bh)) {
+        *w = frame_for(*w, bw, (unsigned)sw);
+        *h = frame_for(*h, bh, (unsigned)sh);
+    } else if (s_crop == NV2A_OVERSCAN_CROP || s_crop == NV2A_OVERSCAN_FILL) {
+        if (s_crop == NV2A_OVERSCAN_CROP)
+            *w = frame_for(*w, bw, 0);
+        *h = frame_for(*h, bh, 0);
+    }
+}
+
+static int host_exact(void)
+{
+    unsigned w, h, bw, bh, pw, ph;
+
+    if (s_exact_state)
+        return s_exact_state > 0;
+    nv2a_host_base(&bw, &bh);
+    if (!s_host_opts.render_h && !s_host_opts.render_screen) {
+        s_exact_state = -1;
+    } else if (exact_picture(&s_host_opts, bw, bh, &w, &h)) {
+        pw = w;
+        ph = h;
+        exact_frame(bw, bh, &w, &h);
+        s_exact_x = (double)w / bw;
+        s_exact_y = (double)h / bh;
+        s_exact_state = 1;
+        fprintf(stderr, "[ENHANCE] the picture is drawn at %ux%u (the frame %ux%u: %ux%u times %.4g x %.4g)\n",
+                pw, ph, w, h, bw, bh, s_exact_x, s_exact_y);
+    } else {
+        s_exact_state = -1;
+        fprintf(stderr, "[ENHANCE] render.scale=screen: the display's size is not known;"
+                " drawing at %ux\n", nv2a_host_render_scale());
+    }
+    return s_exact_state > 0;
+}
+
+void nv2a_host_scale_xy(double *x, double *y)
+{
+    if (host_exact()) {
+        *x = s_exact_x;
+        *y = s_exact_y;
+    } else {
+        *x = *y = nv2a_host_render_scale_x2() * 0.5;
+    }
+}
+
 unsigned nv2a_host_size_x2(uint32_t w, uint32_t h, unsigned x2, uint32_t max_dim,
                            uint32_t *hw, uint32_t *hh)
 {
     unsigned n = x2 > 2 ? x2 : 2;
+    if (host_exact()) {
+        /* Too large for the card: smaller, in the same shape. */
+        double sy = s_exact_y, sx = w == h ? sy : s_exact_x, big = w * sx > h * sy ? w * sx : h * sy;
+        if (big > max_dim) {
+            sx *= max_dim / big;
+            sy *= max_dim / big;
+        }
+        *hw = (uint32_t)(w * (sx > 1.0 ? sx : 1.0) + 0.5);
+        *hh = (uint32_t)(h * (sy > 1.0 ? sy : 1.0) + 0.5);
+        return n;
+    }
     while (n > 2 && (((uint64_t)w * n + 1) / 2 > max_dim || ((uint64_t)h * n + 1) / 2 > max_dim))
         n--;
     *hw = (uint32_t)(((uint64_t)w * n + 1) / 2);
@@ -2056,7 +2608,6 @@ uint32_t nv2a_present_width(uint32_t src_w, uint32_t src_h)
 /* RECOMP_PRESENT_OVERSCAN=crop|fill / RECOMP_PRESENT_FIT=fill16x10 (see
  * nv2a_backend_common.h, nv2a_present_layout). The overscan is
  * NV2A_OVERSCAN_OFF / CROP / FILL; the fit 0 / 1. */
-static volatile int s_crop = -1, s_fill = -1;   /* -1: not read yet */
 
 /* The same two, live (the overlay's Display page); the next present uses
  * them. */
@@ -2071,7 +2622,6 @@ void nv2a_present_set_fit(int fill)
 }
 
 /* present.crop and the drawn part of the frame last presented. */
-static volatile int s_clip_crop = -1;           /* -1: not read yet */
 static volatile uint32_t s_drawn[6];            /* x0, y0, x1, y1, w, h */
 
 void nv2a_present_set_crop(int mode)
@@ -2169,10 +2719,8 @@ void nv2a_present_visible_x(uint32_t fw, uint32_t fh, double *x0, double *x1)
     nv2a_present_visible_x_at(fw, fh, s_host_opts.present_aspect, x0, x1);
 }
 
-static int present_layout(uint32_t fw, uint32_t fh, uint32_t dw, uint32_t dh, int filter,
-                          int aspect, double fa, struct nv2a_rect *src, struct nv2a_rect *dst)
+static void present_env(void)
 {
-    int whole, crop, fill;
     if (s_crop < 0) {
         const char *e = recomp_env(RENV_PRESENT_OVERSCAN);
         s_crop = e && !strcmp(e, "crop") ? NV2A_OVERSCAN_CROP
@@ -2186,6 +2734,13 @@ static int present_layout(uint32_t fw, uint32_t fh, uint32_t dw, uint32_t dh, in
         const char *e = recomp_env(RENV_PRESENT_CROP);
         s_clip_crop = e && !strcmp(e, "clip");
     }
+}
+
+static int present_layout(uint32_t fw, uint32_t fh, uint32_t dw, uint32_t dh, int filter,
+                          int aspect, double fa, struct nv2a_rect *src, struct nv2a_rect *dst)
+{
+    int whole, crop, fill;
+    present_env();
     crop = s_crop;
     fill = s_fill;
     src->x = src->y = 0;
@@ -2198,10 +2753,10 @@ static int present_layout(uint32_t fw, uint32_t fh, uint32_t dw, uint32_t dh, in
         uint32_t gw = s_drawn[4], gh = s_drawn[5];
         if (gw && gh && x1 > x0 && y1 > y0 && x1 <= gw && y1 <= gh
                 && (x0 || y0 || x1 < gw || y1 < gh)) {
-            src->x = (int32_t)((uint64_t)x0 * fw / gw);
-            src->y = (int32_t)((uint64_t)y0 * fh / gh);
-            src->w = (int32_t)((uint64_t)x1 * fw / gw) - src->x;
-            src->h = (int32_t)((uint64_t)y1 * fh / gh) - src->y;
+            src->x = (int32_t)nv2a_host_edge(x0, fw, gw);
+            src->y = (int32_t)nv2a_host_edge(y0, fh, gh);
+            src->w = (int32_t)nv2a_host_edge(x1, fw, gw) - src->x;
+            src->h = (int32_t)nv2a_host_edge(y1, fh, gh) - src->y;
             crop = NV2A_OVERSCAN_OFF;   /* the title's border is the TV's margin */
         }
     }
@@ -2334,6 +2889,31 @@ void nv2a_upscale_nearest32(const uint8_t *src, uint32_t src_pitch, uint32_t w, 
     }
 }
 
+void nv2a_downscale_area32(const uint8_t *src, uint32_t src_pitch, uint32_t hw, uint32_t hh,
+                           uint8_t *dst, uint32_t dst_pitch, uint32_t w, uint32_t h)
+{
+    uint32_t x, y, i, j, c;
+    for (y = 0; y < h; y++) {
+        const uint32_t y0 = (uint32_t)((uint64_t)y * hh / h), y1 = (uint32_t)((uint64_t)(y + 1) * hh / h);
+        uint8_t *d = dst + (size_t)y * dst_pitch;
+        for (x = 0; x < w; x++, d += 4) {
+            const uint32_t x0 = (uint32_t)((uint64_t)x * hw / w), x1 = (uint32_t)((uint64_t)(x + 1) * hw / w);
+            const uint32_t nn = (x1 - x0) * (y1 - y0);
+            uint32_t sum[4] = {0, 0, 0, 0};
+            if (!nn)
+                continue;               /* only of an image smaller than the surface */
+            for (j = y0; j < y1; j++) {
+                const uint8_t *s = src + (size_t)j * src_pitch + (size_t)x0 * 4u;
+                for (i = x0; i < x1; i++, s += 4)
+                    for (c = 0; c < 4; c++)
+                        sum[c] += s[c];
+            }
+            for (c = 0; c < 4; c++)
+                d[c] = (uint8_t)((sum[c] + nn / 2u) / nn);
+        }
+    }
+}
+
 void nv2a_downscale_box32(const uint8_t *src, uint32_t src_pitch, uint32_t w, uint32_t h,
                           unsigned n, uint8_t *dst, uint32_t dst_pitch)
 {
@@ -2353,4 +2933,36 @@ void nv2a_downscale_box32(const uint8_t *src, uint32_t src_pitch, uint32_t w, ui
                 d[(size_t)x * 4u + c] = (uint8_t)((sum[c] + half) / nn);
         }
     }
+}
+
+int nv2a_cpu_read_sizes(uint32_t (*size)[2], int max)
+{
+    const char *e = recomp_env(RENV_GPU_CPU_READS);
+    int n = 0;
+    while (e && *e && n < max) {
+        char *x;
+        uint32_t w = (uint32_t)strtoul(e, &x, 10), h = 0;
+        if (x != e && (*x == 'x' || *x == 'X'))
+            h = (uint32_t)strtoul(x + 1, NULL, 10);
+        if (w && h) {
+            size[n][0] = w;
+            size[n++][1] = h;
+        }
+        e = strchr(e, ',');
+        if (e)
+            e++;
+    }
+    return n;
+}
+
+int nv2a_cpu_reads_release(void)
+{
+    const char *e = recomp_env(RENV_GPU_CPU_READS);
+    while (e && *e) {
+        size_t n = strcspn(e, ",");
+        if (n == 7 && !memcmp(e, "release", 7))
+            return 1;
+        e += n + (e[n] == ',');
+    }
+    return 0;
 }

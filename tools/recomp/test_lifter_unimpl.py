@@ -43,12 +43,13 @@ def _reg(name):
 class UnimplementedMarkerTest(unittest.TestCase):
 
     def test_unknown_mnemonic_carries_the_runtime_marker(self):
-        # `daa` has no translation and no operands, so nothing about operand
-        # formatting can interfere with what is being tested.
-        lifter, out = _lift("daa")
-        self.assertIn('RECOMP_UNIMPL("daa", 0x00012340u);', out)
-        self.assertIn("/* TODO: daa */", out)
-        self.assertEqual(lifter.unimplemented, {"daa": [0x00012340]})
+        # `rsm` has no translation and no operands, so nothing about operand
+        # formatting can interfere with what is being tested. (It was `daa`
+        # until the coverage job lifted the BCD adjusts.)
+        lifter, out = _lift("rsm")
+        self.assertIn('RECOMP_UNIMPL("rsm", 0x00012340u);', out)
+        self.assertIn("/* TODO: rsm */", out)
+        self.assertEqual(lifter.unimplemented, {"rsm": [0x00012340]})
 
     def test_hlt_is_not_an_ignored_instruction(self):
         # The lifter's own comment says hlt is deliberately NOT in the ignored

@@ -177,13 +177,21 @@ void nv2a_vsh_run(const uint32_t prog[NV2A_VSH_SLOTS][4], uint32_t start,
         if (mac == MAC_ARL)
             st.a0 = nv2a_vsh_arl(a[0]);
         if (mac_wr) {
-            if (mac_mask && out_r <= 12)
+            /* sw-render: paired with an ILU, a MAC write to R1 is dropped
+             * (abaire/nv2a_vsh_cpu #16), as nv2a_vsh_cpu.c now does. */
+            if (mac_mask && out_r <= 12 && !(out_r == 1 && ilu))
                 write_masked(out_r == 12 ? st.o[NV2A_VSH_O_POS] : st.r[out_r],
                              mr, mac_mask);
             if (omux == 0 && o_mask) {
                 if (orb) {
                     if (addr < NV2A_VSH_O_COUNT)
                         write_masked(st.o[addr], mr, o_mask);
+                    /* Refreshed 2026-12-22, not frozen: any masked write to
+                     * oFog puts the result's x in oFog.x (nv2a_vsh_cpu.c
+                     * since dbaf78b9) [verified: Xbox goldens
+                     * Fog_coord_vec4, tests/hw_goldens]. */
+                    if (addr == NV2A_VSH_O_FOG)
+                        st.o[addr][0] = mr[0];
                 } else if (const_write && addr < NV2A_VSH_CONSTANTS) {
                     write_masked(c[addr], mr, o_mask);
                 }
@@ -198,6 +206,8 @@ void nv2a_vsh_run(const uint32_t prog[NV2A_VSH_SLOTS][4], uint32_t start,
                 if (orb) {
                     if (addr < NV2A_VSH_O_COUNT)
                         write_masked(st.o[addr], ir, o_mask);
+                    if (addr == NV2A_VSH_O_FOG)
+                        st.o[addr][0] = ir[0];
                 } else if (const_write && addr < NV2A_VSH_CONSTANTS) {
                     write_masked(c[addr], ir, o_mask);
                 }

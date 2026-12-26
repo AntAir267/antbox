@@ -2,13 +2,15 @@
  * nv2a_wide_lines (BO-385): nv2a_lines_expand against hand-placed lines.
  *
  *   1. Pre-transformed vertices (no program): a horizontal, a vertical and
- *      a diagonal segment become quads one guest pixel wide about the line,
+ *      a diagonal segment become the hardware's quads (nv2a_line_quad,
+ *      e75f435f: 0.5 + 0.25 * minor/major to each side along the minor axis,
+ *      ties moved 1/256 pixel) about the line,
  *      the ends' colours carried to their corners, two triangles each.
  *   2. A vertex program (mov oPos, v0; mov oD0, v3), run on the CPU: the
  *      position comes out with 1/w, a segment with an end behind the eye
  *      (w <= 0) is left out.
- *   3. nv2a_wide_lines: only a line list, only into a scaled target, not
- *      with fog on.
+ *   3. nv2a_wide_lines: only a line list, at any scale from 1x, not with
+ *      fog on.
  *
  * Exit 0 when every check holds.
  */
@@ -22,6 +24,7 @@
 
 static int s_fail;
 #define CHECK(c, ...) do { if (!(c)) { s_fail++; fprintf(stderr, "FAIL: " __VA_ARGS__); fputc('\n', stderr); } } while (0)
+#define EPS (1.0f / 256.0f)      /* the tie step: a GPU's sub-pixel grid */
 #define NEAR(a, b) (fabsf((a) - (b)) < 1e-4f)
 
 /* The vertex program encoder of tests/nv2a_vsh (xemu vsh.c's field table). */
@@ -97,23 +100,24 @@ static void check_pass(void)
     arr(3, 20);
     n = expand(0, lidx, 6, 6, out, oidx);
     CHECK(n == 18, "pass: %u indices, want 18", n);
-    /* Horizontal: corners at y 10 +- 0.5, x at the ends. */
+    /* Horizontal: corners at y 10 +- 0.5 (+ the tie step), x at the ends. */
     p = corner(out, 0, 0);
-    CHECK(NEAR(p[0], 10) && NEAR(p[1], 10.5f) && NEAR(p[2], 100) && NEAR(p[4], 0),
+    CHECK(NEAR(p[0], 10) && NEAR(p[1], 10.5f + EPS) && NEAR(p[2], 100) && NEAR(p[4], 0),
           "pass: horizontal corner 0 (%g, %g, %g) d0 %g", p[0], p[1], p[2], p[4]);
     p = corner(out, 0, 1);
-    CHECK(NEAR(p[0], 10) && NEAR(p[1], 9.5f), "pass: horizontal corner 1 (%g, %g)", p[0], p[1]);
+    CHECK(NEAR(p[0], 10) && NEAR(p[1], 9.5f + EPS), "pass: horizontal corner 1 (%g, %g)", p[0], p[1]);
     p = corner(out, 0, 3);
-    CHECK(NEAR(p[0], 30) && NEAR(p[1], 9.5f) && NEAR(p[4], 1),
+    CHECK(NEAR(p[0], 30) && NEAR(p[1], 9.5f + EPS) && NEAR(p[4], 1),
           "pass: horizontal corner 3 (%g, %g) d0 %g", p[0], p[1], p[4]);
-    /* Vertical: corners at x 50 -+ 0.5. */
+    /* Vertical: corners at x 50 +- 0.5 (+ the tie step). */
     p = corner(out, 1, 0);
-    CHECK(NEAR(p[0], 49.5f) && NEAR(p[1], 20), "pass: vertical corner 0 (%g, %g)", p[0], p[1]);
+    CHECK(NEAR(p[0], 50.5f + EPS) && NEAR(p[1], 20), "pass: vertical corner 0 (%g, %g)", p[0], p[1]);
     p = corner(out, 1, 3);
-    CHECK(NEAR(p[0], 50.5f) && NEAR(p[1], 60), "pass: vertical corner 3 (%g, %g)", p[0], p[1]);
-    /* Diagonal (3, 4), length 5: half a pixel along the normal (-4, 3) / 5. */
+    CHECK(NEAR(p[0], 49.5f + EPS) && NEAR(p[1], 60), "pass: vertical corner 3 (%g, %g)", p[0], p[1]);
+    /* Diagonal (3, 4), length 5, y major: h = 0.5 + 0.25 * 3/4 = 0.6875
+     * along x, so h * 4/5 (+ the step) along the normal (4, -3) / 5. */
     p = corner(out, 2, 0);
-    CHECK(NEAR(p[0], -0.4f) && NEAR(p[1], 0.3f), "pass: diagonal corner 0 (%g, %g)", p[0], p[1]);
+    CHECK(NEAR(p[0], (0.6875f * 0.8f + EPS) * 0.8f) && NEAR(p[1], -(0.6875f * 0.8f + EPS) * 0.6f), "pass: diagonal corner 0 (%g, %g)", p[0], p[1]);
     /* Two triangles a segment: 0 1 2, 1 3 2 from its first corner (the
      * second is 2 1 3 rotated to start at an end-a corner, the provoking
      * one under flat shading). */
@@ -149,7 +153,7 @@ static void check_program(void)
     n = expand(1, lidx, 4, 4, out, oidx);
     CHECK(n == 6, "program: %u indices, want 6 (the segment behind the eye left out)", n);
     p = corner(out, 0, 0);
-    CHECK(NEAR(p[0], 99.5f) && NEAR(p[1], 50) && NEAR(p[2], 10) && NEAR(p[3], 0.5f),
+    CHECK(NEAR(p[0], 100.5f + EPS) && NEAR(p[1], 50) && NEAR(p[2], 10) && NEAR(p[3], 0.5f),
           "program: corner 0 (%g, %g, %g, rhw %g)", p[0], p[1], p[2], p[3]);
     CHECK(NEAR(p[4], 1.0f) && NEAR(p[5], 0.25f), "program: oD0 (%g, %g)", p[4], p[5]);
     /* No specular: oD1 is (0, 0, 0, 1). */
@@ -160,7 +164,7 @@ static void check_gate(void)
 {
     memset(&s_v, 0, sizeof s_v);
     CHECK(nv2a_wide_lines(&s_v, NV2A_TOPO_LINES, 640, 1280), "gate: a 2x line list");
-    CHECK(!nv2a_wide_lines(&s_v, NV2A_TOPO_LINES, 640, 640), "gate: a 1x line list");
+    CHECK(nv2a_wide_lines(&s_v, NV2A_TOPO_LINES, 640, 640), "gate: a 1x line list");
     CHECK(!nv2a_wide_lines(&s_v, NV2A_TOPO_TRIANGLES, 640, 1280), "gate: triangles");
     s_v.fog_enable = 1;
     CHECK(!nv2a_wide_lines(&s_v, NV2A_TOPO_LINES, 640, 1280), "gate: fog on");

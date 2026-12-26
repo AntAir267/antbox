@@ -545,7 +545,8 @@ static void test_browse(void)
     /* A Downloads that cannot be listed (no permission, as Android's shared
      * folders before the audio permission): left out like a missing one. */
 #if !defined(_WIN32)
-    mkdir(in_work("home/deck/Downloads"), 0000);
+    if (geteuid() != 0)                  /* root, as in a container, can list it: left missing */
+        mkdir(in_work("home/deck/Downloads"), 0000);
 #endif
     write_wav(in_work("home/deck/Music/loose.wav"), 8000, 1, 440, 10);
     write_wav(in_work("home/deck/Music/Album/1.wav"), 8000, 1, 440, 10);

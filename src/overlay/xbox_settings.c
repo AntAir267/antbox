@@ -5,6 +5,7 @@
 
 #include "recomp_cfg.h"
 #include "recomp_save_dir.h"
+#include "recomp_exit_hook.h"
 #include "input_backend.h"
 #include "input_map.h"
 #include "pad_glyphs.h"
@@ -19,7 +20,9 @@
 #include "apu_bus.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,6 +30,7 @@
 #include <io.h>              /* _commit */
 #else
 #include <unistd.h>          /* fsync */
+#include <pthread.h>
 #endif
 
 #if defined(_WIN32)
@@ -55,6 +59,10 @@ static const char *const k_fits[]     = { "letterbox", "fill16x10", NULL };
 static const char *const k_speakers[] = { "auto", "stereo", "5.1", NULL };
 #if defined(__ANDROID__)
 static const char *const k_scale[]    = { "1", "1.5", "2", "3", "4", NULL };
+#else
+/* By lines for a 640x480 title. The rows offer the sizes on a renderer that
+ * draws them and the whole steps elsewhere (xbox_settings_rows.c). */
+static const char *const k_scale[]    = { "screen", "1", "720p", "2", "1080p", "3", "1440p", "4", "2160p", NULL };
 #endif
 static const char *const k_aniso[]    = { "off", "2x", "4x", "8x", "16x", NULL };
 static const char *const k_aniso_env[] = { "1", "2", "4", "8", "16", NULL };
@@ -71,6 +79,7 @@ static const char *const k_units[]    = { "mph", "kmh", NULL };
 static const char *const k_face[]     = { "xbox", "nintendo", NULL };
 static const char *const k_scheme[]   = { "xbox", "ps2", NULL };
 static const char *const k_first_pad[] = { "player1", "player2", NULL };
+static const char *const k_background[] = { "play", "neutral", NULL };
 static const char *const k_glyphs[]   = { "auto", "xbox", "xbox_modern", "playstation", "playstation5", "nintendo", "steam", "positional", "keyboard", NULL };
 _Static_assert(sizeof k_glyphs / sizeof k_glyphs[0] == XBOX_GLYPHS_MODE_COUNT + 1, "one choice per glyph mode, in pad_glyphs.h order");
 #if defined(__ANDROID__)
@@ -121,7 +130,7 @@ static xs_setting s_set[XS_COUNT] = {
 #if defined(__ANDROID__)     /* with 1.5 (the Vulkan backend's half step): a choice there */
     [XS_GRAPHICS_RENDER_SCALE] = SETTING("graphics.render_scale", XS_CHOICE, XS_RESTART, RENV_RENDER_SCALE, k_scale, k_scale, 0, 0, 0),
 #else
-    [XS_GRAPHICS_RENDER_SCALE] = SETTING("graphics.render_scale", XS_INT, XS_RESTART, RENV_RENDER_SCALE, NULL, NULL, 1, 4, 1),
+    [XS_GRAPHICS_RENDER_SCALE] = SETTING("graphics.render_scale", XS_CHOICE, XS_RESTART, RENV_RENDER_SCALE, k_scale, k_scale, 0, 0, 1),
 #endif
     [XS_GRAPHICS_ANISO]     = SETTING("graphics.aniso", XS_CHOICE, 0, RENV_GFX_ANISO, k_aniso, k_aniso_env, 0, 0, 0),
     [XS_GRAPHICS_AA]        = SETTING("graphics.aa", XS_CHOICE, 0, RENV_GFX_AA, k_aa, NULL, 0, 0, 0),
@@ -134,6 +143,7 @@ static xs_setting s_set[XS_COUNT] = {
     /* The voice processor's HRTF (apu.h): on, as the console filters its
      * 3D voices; off hears them unfiltered. Live. */
     [XS_AUDIO_HRTF]         = SETTING("audio.hrtf", XS_BOOL, 0, RENV_APU_HRTF, NULL, NULL, 0, 0, 1),
+    [XS_INPUT_BACKGROUND]   = SETTING("input.background", XS_CHOICE, 0, RENV_INPUT_BACKGROUND, k_background, NULL, 0, 0, 0),
     [XS_AUDIO_FX_LEVEL]     = SETTING("audio.fx_level", XS_FLOAT, 0, RENV_AUDIO_FX_LEVEL, NULL, NULL, 0, 1, 0.25),
     [XS_AUDIO_MIXER]        = SETTING("audio.mixer", XS_BOOL, 0, RENV_AUDIO_MIXER, NULL, NULL, 0, 0, 0),
     [XS_INPUT_DEADZONE]     = SETTING("input.deadzone", XS_INT, 0, RENV_PAD_DEADZONE, NULL, NULL, 0, 32767, 0),
@@ -323,13 +333,15 @@ static int s_power_locked_pacing, s_power_locked_lead;
 static char s_game_pacing[16], s_game_lead[16];
 
 static char s_path[1024];
-static int s_dirty, s_ready, s_finished;
+static volatile int s_dirty;       /* also set by the writer, when a write failed */
+static int s_ready, s_finished;
 static int s_background;
 
 /* Keys in the file no setting knows: kept as they were on the next write. */
 #define KEEP_MAX 64
 static struct { char key[64]; char val[192]; } s_keep[KEEP_MAX];
 static int s_n_keep;
+static int s_unread;               /* the file could not be parsed: kept as .bad */
 
 /* Text settings: a key whose value is a string (a folder), not one of the
  * stepped settings above. Read from the file into its variable like them,
@@ -345,7 +357,12 @@ static struct {
     /* BO-267: the keyboard's keys that differ from the defaults, as
      * "boost=Shift;look_back=Space" (input/keyboard.h). */
     { "input.keys", RENV_KEYBOARD_KEYS, "", 0, 0, 0 },
+    /* A flight stick's or HOTAS' bindings that differ from the defaults, as
+     * "rt=b0,a2~;a=b1", or "off" (input/joy_map.h); at start. */
+    { "input.joystick", RENV_INPUT_JOYSTICK, "", 0, 0, 0 },
     { "display.present_mode", RENV_PRESENT_MODE, "", 0, 0, 0 },
+    /* L282: part of the Vulkan card's name (nv2a_vk_core.c); at start. */
+    { "graphics.device", RENV_VK_DEVICE, "", 0, 0, 0 },
     { "console.hdd_key", RENV_CONSOLE_HDKEY, "", 0, 0, 0 },
     { "console.eeprom", RENV_CONSOLE_EEPROM, "", 0, 0, 0 },
     { "online.server", RENV_ONLINE_SERVER, "", 0, 0, 0 },
@@ -707,6 +724,9 @@ static void apply(xs_id id)
     case XS_INPUT_FIRST_PAD:
         xbox_InputSetFirstPadPort((int)v);
         break;
+    case XS_INPUT_BACKGROUND:
+        xbox_InputSetBackgroundNeutral(v != 0.0);
+        break;
 #if defined(__ANDROID__)
     case XS_INPUT_TOUCH:
     case XS_INPUT_TOUCH_OPACITY:
@@ -755,24 +775,71 @@ static const char *section_of(const char *key, char *out, size_t n)
     return dot ? dot + 1 : key;
 }
 
-static void quote(FILE *f, const char *s)
+/* The file's text, built in memory: only the writer thread touches the disk. */
+typedef struct { char *p; size_t n, cap; int bad; } sbuf;
+
+static void sb_add(sbuf *b, const char *s, size_t n)
 {
-    fputc('"', f);
-    for (; *s; s++) {
-        if (*s == '"' || *s == '\\')
-            fputc('\\', f);
-        fputc(*s, f);
+    if (b->bad)
+        return;
+    if (b->n + n + 1 > b->cap) {
+        size_t cap = (b->n + n + 1) * 2 + 1024;
+        char *p = (char *)realloc(b->p, cap);
+        if (!p) {
+            b->bad = 1;
+            return;
+        }
+        b->p = p;
+        b->cap = cap;
     }
-    fputc('"', f);
+    memcpy(b->p + b->n, s, n);
+    b->n += n;
+    b->p[b->n] = 0;
 }
 
-static void write_value(FILE *f, const xs_setting *s, double v)
+static void sb_s(sbuf *b, const char *s) { sb_add(b, s, strlen(s)); }
+static void sb_c(sbuf *b, int c) { char ch = (char)c; sb_add(b, &ch, 1); }
+
+static void sb_f(sbuf *b, const char *fmt, ...)
+{
+    char t[1400];               /* a text setting's path is the longest part */
+    va_list ap;
+    int n;
+    va_start(ap, fmt);
+    n = vsnprintf(t, sizeof t, fmt, ap);
+    va_end(ap);
+    if (n < 0 || (size_t)n >= sizeof t)
+        b->bad = 1;
+    else
+        sb_add(b, t, (size_t)n);
+}
+
+static void quote(sbuf *f, const char *s)
+{
+    sb_c(f, '"');
+    for (; *s; s++) {
+        if (*s == '"' || *s == '\\')
+            sb_c(f, '\\');
+        sb_c(f, *s);
+    }
+    sb_c(f, '"');
+}
+
+static void write_value(sbuf *f, const xs_setting *s, double v)
 {
     switch (s->type) {
-    case XS_BOOL:   fputs(v != 0.0 ? "true" : "false", f); break;
-    case XS_INT:    fprintf(f, "%d", (int)v); break;
-    case XS_FLOAT:  fprintf(f, "%g", v); break;
-    default:        quote(f, s->choices[(int)clampd(s, v)]); break;
+    case XS_BOOL:   sb_s(f, v != 0.0 ? "true" : "false"); break;
+    case XS_INT:    sb_f(f, "%d", (int)v); break;
+    case XS_FLOAT:  sb_f(f, "%g", v); break;
+    default: {
+        const char *c = s->choices[(int)clampd(s, v)];
+        /* A whole render scale stays the number it was in older files. */
+        if (s == &s_set[XS_GRAPHICS_RENDER_SCALE] && c[0] && !c[1])
+            sb_s(f, c);
+        else
+            quote(f, c);
+        break;
+    }
     }
 }
 
@@ -792,10 +859,43 @@ static int section_written_before(int i)
     return 0;
 }
 
+/* Does a setting or a text of the overlay's get section `sec` a header? */
+static int section_open(const char *sec)
+{
+    char b[32];
+    int i;
+    for (i = 0; i < XS_COUNT; i++) {
+        section_of(s_set[i].key, b, sizeof b);
+        if (s_set[i].user && !strcmp(b, sec))
+            return 1;
+    }
+    for (i = 0; i < TEXT_COUNT; i++) {
+        section_of(s_text[i].key, b, sizeof b);
+        if (s_text[i].user && (s_text[i].val[0] || s_text[i].keep_empty) && !strcmp(b, sec))
+            return 1;
+    }
+    return 0;
+}
+
+/* The kept keys: those of section `sec` under its header, or, with sec NULL,
+ * the rest, dotted, before any header. A dotted key and a [header] of the
+ * same section make a file the reader refuses, with every setting in it. */
+static void write_kept(sbuf *f, const char *sec)
+{
+    char b[sizeof s_keep[0].key];
+    int i;
+    for (i = 0; i < s_n_keep; i++) {
+        const char *name = section_of(s_keep[i].key, b, sizeof b);
+        int dotted = name != s_keep[i].key;
+        if (sec ? dotted && !strcmp(b, sec) : !dotted || !section_open(b))
+            sb_f(f, "%s = %s\n", sec ? name : s_keep[i].key, s_keep[i].val);
+    }
+}
+
 /* The text settings of section `sec`, under its header (in_section), or,
  * with sec NULL, those whose section no stepped setting opened, each under a
  * header of its own: a key and its [table] are written once (TOML). */
-static void write_texts(FILE *f, const char *sec, int in_section)
+static void write_texts(sbuf *f, const char *sec, int in_section)
 {
     int t, i;
 
@@ -827,29 +927,178 @@ static void write_texts(FILE *f, const char *sec, int in_section)
                 if (!strcmp(tu, ts) && s_text[u].user && (s_text[u].val[0] || s_text[u].keep_empty))
                     again = 1;
             }
-            if (!again)
-                fprintf(f, "\n[%s]\n", ts);
+            if (!again) {
+                sb_f(f, "\n[%s]\n", ts);
+                write_kept(f, ts);
+            }
         }
-        fprintf(f, "%s = ", name);
+        sb_f(f, "%s = ", name);
         quote(f, s_text[t].val);
-        fputc('\n', f);
+        sb_c(f, '\n');
     }
+}
+
+/* All of f on the disk, and f closed. After a failed fflush glibc drops what
+ * it held and fclose says 0, so each step counts. A file system that has no
+ * sync (EINVAL, ENOTSUP) is not a failed write. */
+static int flush_close(FILE *f)
+{
+    int ok = !ferror(f) && fflush(f) == 0;
+#if defined(_WIN32)
+    ok = ok && _commit(_fileno(f)) == 0;
+#else
+    ok = ok && (fsync(fileno(f)) == 0 || errno == EINVAL || errno == ENOTSUP || errno == ENOSYS);
+#endif
+    return fclose(f) == 0 && ok;
+}
+
+/* ── the writer ─────────────────────────────────────────────────────
+ *
+ * A flush is called from the thread that draws (the overlay's, a title's own
+ * menu), and an fsync takes as long as the disk likes: more than ten seconds
+ * on a Steam Deck's nearly full SD card. So the text is built there and
+ * written here. Only the newest text matters: one not begun yet is replaced.
+ * The ways out wait for it (xbox_SettingsFlushWait). */
+#if defined(_WIN32)
+static SRWLOCK s_wmu = SRWLOCK_INIT, s_bmu = SRWLOCK_INIT;
+static CONDITION_VARIABLE s_wcv = CONDITION_VARIABLE_INIT;
+#define W_LOCK(m)   AcquireSRWLockExclusive(m)
+#define W_UNLOCK(m) ReleaseSRWLockExclusive(m)
+#define W_WAIT()    SleepConditionVariableSRW(&s_wcv, &s_wmu, INFINITE, 0)
+#define W_SIGNAL()  WakeAllConditionVariable(&s_wcv)
+#else
+static pthread_mutex_t s_wmu = PTHREAD_MUTEX_INITIALIZER, s_bmu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  s_wcv = PTHREAD_COND_INITIALIZER;
+#define W_LOCK(m)   pthread_mutex_lock(m)
+#define W_UNLOCK(m) pthread_mutex_unlock(m)
+#define W_WAIT()    pthread_cond_wait(&s_wcv, &s_wmu)
+#define W_SIGNAL()  pthread_cond_broadcast(&s_wcv)
+#endif
+static char *s_job, s_job_path[sizeof s_path];  /* the text to write; under s_wmu */
+static int   s_writing, s_writer;               /* one is being written; the thread is there */
+
+/* The file was not written: the old one stands and the change stays to be
+ * written (the overlay's next close or change, the way out). */
+static void flush_failed(const char *tmp)
+{
+    XR_ERROR( LOGP "cannot write %s; the settings on the disk are the ones before\n", tmp);
+    remove(tmp);
+    s_dirty = 1;
+}
+
+/* On the disk before it replaces the old file, and replaced in one step
+ * (XboxXBERecomp's settings.cpp does the same, MIT): a crash or power loss
+ * leaves the old file or the new, never a short one or none. */
+static void write_file_text(const char *path, const char *text)
+{
+    char tmp[sizeof s_path + 8];
+    FILE *f;
+
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    f = fopen(tmp, "wb");
+    if (!f) {
+        flush_failed(tmp);
+        return;
+    }
+    fputs(text, f);
+    if (!flush_close(f)) {
+        flush_failed(tmp);
+        return;
+    }
+    /* A file that could not be read is the player's still: one typing error
+     * is not worth all of it. */
+    if (s_unread) {
+        char bad[sizeof s_path + 8];
+        snprintf(bad, sizeof bad, "%s.bad", path);
+#if defined(_WIN32)
+        MoveFileExA(path, bad, MOVEFILE_REPLACE_EXISTING);
+#else
+        (void)!rename(path, bad);
+#endif
+        s_unread = 0;
+    }
+#if defined(_WIN32)
+    if (!MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+#else
+    if (rename(tmp, path) != 0) {
+#endif
+        flush_failed(tmp);
+        return;
+    }
+    fprintf(stderr, LOGP "saved\n");
+}
+
+/* The text waiting, if there is one, written. s_wmu is held, and let go for
+ * the writing. */
+static void write_job(void)
+{
+    char path[sizeof s_path], *text = s_job;
+    s_job = NULL;
+    memcpy(path, s_job_path, sizeof path);
+    s_writing = 1;
+    W_UNLOCK(&s_wmu);
+    write_file_text(path, text);
+    free(text);
+    W_LOCK(&s_wmu);
+    s_writing = 0;
+    W_SIGNAL();
+}
+
+#if defined(_WIN32)
+static DWORD WINAPI writer_main(LPVOID arg)
+#else
+static void *writer_main(void *arg)
+#endif
+{
+    (void)arg;
+    W_LOCK(&s_wmu);
+    for (;;) {
+        while (!s_job || s_writing)
+            W_WAIT();
+        write_job();
+    }
+    return 0;
+}
+
+static int writer_start(void)
+{
+#if defined(_WIN32)
+    HANDLE h = CreateThread(NULL, 0, writer_main, NULL, 0, NULL);
+    if (h)
+        CloseHandle(h);
+    return h != NULL;
+#else
+    pthread_t t;
+    if (pthread_create(&t, NULL, writer_main, NULL) != 0)
+        return 0;
+    pthread_detach(t);
+    return 1;
+#endif
+}
+
+static void flush_at_exit(void) { xbox_SettingsFlushWait(); }
+static void flush_exit_hook(const char *why) { (void)why; xbox_SettingsFlushWait(); }
+
+static void flush_quit_hook(int stage)
+{
+    if (stage == RECOMP_QUIT_SETTLE)
+        xbox_SettingsFlushWait();
 }
 
 void xbox_SettingsFlush(void)
 {
-    char tmp[sizeof s_path + 8], sec[32];
-    FILE *f;
+    static int hooked;
+    char sec[32];
+    sbuf b = { NULL, 0, 0, 0 };
     int i;
 
     /* Also called from the Android life-cycle callback, on another thread
-     * than the overlay's: one writer at a time, the other's change stays
-     * dirty for the next call. */
-    static volatile LONG writing;
-    if (!s_dirty || !s_path[0])
+     * than the overlay's: one builds the text at a time. */
+    W_LOCK(&s_bmu);
+    if (!s_dirty || !s_path[0]) {
+        W_UNLOCK(&s_bmu);
         return;
-    if (InterlockedExchange(&writing, 1))
-        return;
+    }
     s_dirty = 0;
 #if defined(__APPLE__)
     /* BO-236: a timing chosen from 0.3 on is kept as chosen (the rev says
@@ -859,18 +1108,10 @@ void xbox_SettingsFlush(void)
         s_text[TEXT_TIMING_REV].user = 1;
     }
 #endif
-    snprintf(tmp, sizeof tmp, "%s.tmp", s_path);
-    f = fopen(tmp, "wb");
-    if (!f) {
-        XR_ERROR( LOGP "cannot write %s\n", tmp);
-        InterlockedExchange(&writing, 0);
-        return;
-    }
-    fputs("# Written by the in-game settings overlay (Back+Start, F1).\n"
+    sb_s(&b, "# Written by the in-game settings overlay (Back+Start, F1).\n"
           "# Only settings you changed are kept; the rest follow the defaults.\n"
-          "# A RECOMP_* environment variable overrides what is here.\n", f);
-    for (i = 0; i < s_n_keep; i++)
-        fprintf(f, "%s = %s\n", s_keep[i].key, s_keep[i].val);
+          "# A RECOMP_* environment variable overrides what is here.\n");
+    write_kept(&b, NULL);
     /* One [table] per section, whatever order the enum keeps its keys in: a
      * second header of the same name is an error for the reader (and for
      * TOML). A section is written at its first key, with all of its keys. */
@@ -879,7 +1120,7 @@ void xbox_SettingsFlush(void)
         if (!s_set[i].user || section_written_before(i))
             continue;
         section_of(s_set[i].key, sec, sizeof sec);
-        fprintf(f, "\n[%s]\n", sec);
+        sb_f(&b, "\n[%s]\n", sec);
         for (j = i; j < XS_COUNT; j++) {
             const xs_setting *s = &s_set[j];
             char sj[32];
@@ -889,51 +1130,103 @@ void xbox_SettingsFlush(void)
             name = section_of(s->key, sj, sizeof sj);
             if (strcmp(sec, sj))
                 continue;
-            fprintf(f, "%s = ", name);
+            sb_f(&b, "%s = ", name);
             /* A setting the environment overrides keeps what the file said. */
-            write_value(f, s, s->locked ? s->filev : s->value);
-            fputc('\n', f);
+            write_value(&b, s, s->locked ? s->filev : s->value);
+            sb_c(&b, '\n');
         }
-        write_texts(f, sec, 1);
+        write_texts(&b, sec, 1);
+        write_kept(&b, sec);
     }
-    write_texts(f, NULL, 0);
-    /* On the disk before it replaces the old file, and replaced in one step
-     * (XboxXBERecomp's settings.cpp does the same, MIT): a crash or power loss
-     * leaves the old file or the new, never a short one or none. */
-    fflush(f);
-#if defined(_WIN32)
-    _commit(_fileno(f));
-#else
-    fsync(fileno(f));
-#endif
-    if (fclose(f) != 0) {
-        XR_ERROR( LOGP "cannot write %s\n", tmp);
-        InterlockedExchange(&writing, 0);
+    write_texts(&b, NULL, 0);
+    if (b.bad || !b.p) {
+        XR_ERROR( LOGP "no memory for %s; not written\n", s_path);
+        free(b.p);
+        s_dirty = 1;
+        W_UNLOCK(&s_bmu);
         return;
     }
-#if defined(_WIN32)
-    if (!MoveFileExA(tmp, s_path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-        XR_ERROR( LOGP "cannot replace %s\n", s_path);
-#else
-    if (rename(tmp, s_path) != 0)
-        XR_ERROR( LOGP "cannot replace %s\n", s_path);
-#endif
-    else
-        fprintf(stderr, LOGP "saved\n");
-    InterlockedExchange(&writing, 0);
+    if (!hooked) {
+        hooked = 1;
+        atexit(flush_at_exit);
+        recomp_exit_hook_add(flush_exit_hook);
+        recomp_quit_hook_add(flush_quit_hook);
+    }
+    W_LOCK(&s_wmu);
+    free(s_job);
+    s_job = b.p;
+    memcpy(s_job_path, s_path, sizeof s_job_path);
+    if (!s_writer)
+        s_writer = writer_start();
+    if (s_writer) {
+        W_SIGNAL();
+    } else {                        /* no thread to be had: written here */
+        while (s_writing)
+            W_WAIT();
+        if (s_job)
+            write_job();
+    }
+    W_UNLOCK(&s_wmu);
+    W_UNLOCK(&s_bmu);
 }
 
-static void keep_unknown(const recomp_cfg *c, const char *key)
+/* Nothing waiting and nothing being written. */
+static void writer_wait(void)
+{
+    W_LOCK(&s_wmu);
+    while (s_job || s_writing)
+        W_WAIT();
+    W_UNLOCK(&s_wmu);
+}
+
+void xbox_SettingsFlushWait(void)
+{
+    writer_wait();                  /* a write that fails is tried once more */
+    xbox_SettingsFlush();
+    writer_wait();
+}
+
+/* A part of a kept key that needs no quotes in the file. */
+static int plain_key(const char *key)
+{
+    for (; *key; key++)
+        if (!isalnum((unsigned char)*key) && !strchr("_-.", *key))
+            return 0;
+    return 1;
+}
+
+/* One key holds a value and the other is under it: both cannot be in one
+ * file ("display = 5" and a [display]). */
+static int key_clashes(const char *a, const char *b)
+{
+    size_t na = strlen(a), nb = strlen(b);
+    if (!na || !nb || na == nb)
+        return 0;
+    return na < nb ? !strncmp(a, b, na) && b[na] == '.' : !strncmp(a, b, nb) && a[nb] == '.';
+}
+
+/* Only what the reader takes back is kept: a key or a value it would refuse
+ * costs the whole file at the next start. */
+static int keep_unknown(const recomp_cfg *c, const char *key)
 {
     char v[192];
+    int k, clash = !plain_key(key);
+    for (k = 0; k < XS_COUNT && !clash; k++)
+        clash = key_clashes(key, s_set[k].key);
+    for (k = 0; k < TEXT_COUNT && !clash; k++)
+        clash = key_clashes(key, s_text[k].key);
+    if (clash)
+        return 0;
     if (s_n_keep == KEEP_MAX || strlen(key) >= sizeof s_keep[0].key)
-        return;
+        return 0;
     switch (recomp_cfg_type_of(c, key)) {
     case RCFG_STRING: {
         const char *t = recomp_cfg_string(c, key, "");
         size_t n = 0, i;
         v[n++] = '"';
-        for (i = 0; t[i] && n + 3 < sizeof v; i++) {
+        for (i = 0; t[i]; i++) {
+            if (n + 4 > sizeof v || (unsigned char)t[i] < 0x20)
+                return 0;             /* cut, it would be another value */
             if (t[i] == '"' || t[i] == '\\')
                 v[n++] = '\\';
             v[n++] = t[i];
@@ -945,11 +1238,12 @@ static void keep_unknown(const recomp_cfg *c, const char *key)
     case RCFG_INT:   snprintf(v, sizeof v, "%lld", recomp_cfg_int(c, key, 0)); break;
     case RCFG_FLOAT: snprintf(v, sizeof v, "%.17g", recomp_cfg_float(c, key, 0)); break;
     case RCFG_BOOL:  snprintf(v, sizeof v, "%s", recomp_cfg_bool(c, key, 0) ? "true" : "false"); break;
-    default: return;                  /* arrays are not kept */
+    default: return 0;                /* arrays are not kept */
     }
     snprintf(s_keep[s_n_keep].key, sizeof s_keep[0].key, "%s", key);
     snprintf(s_keep[s_n_keep].val, sizeof s_keep[0].val, "%s", v);
     s_n_keep++;
+    return 1;
 }
 
 /* Read the file into the settings' values (user = 1). */
@@ -970,7 +1264,9 @@ static void load_file(void)
      * two when its keys were not next to each other in the enum. */
     c = recomp_cfg_load_file_flags(s_path, RCFG_REOPEN_TABLES, err, sizeof err);
     if (!c) {
-        XR_ERROR( LOGP "%s (file ignored, the next change replaces it)\n", err);
+        s_unread = 1;
+        XR_ERROR( LOGP "%s (file ignored; the next change replaces it and keeps it as %s.bad)\n",
+                  err, s_path);
         return;
     }
     /* The print gate first (BO-193): the file's value is applied to it before
@@ -1012,6 +1308,12 @@ static void load_file(void)
                 if (now == was || !s->choices[ch])
                     ch = -1;
             }
+            if (i == XS_GRAPHICS_RENDER_SCALE && t == RCFG_INT) {      /* render_scale = 2 */
+                const long long f = recomp_cfg_int(c, s->key, 1);
+                const char d[2] = { (char)('0' + (f < 1 ? 1 : f > 4 ? 4 : f)), 0 };
+                for (ch = 0; s->choices[ch] && strcmp(d, s->choices[ch]); ch++)
+                    ;
+            }
             if (ch >= 0) v = ch; else want = "one of its choices";
             break;
         }
@@ -1045,9 +1347,8 @@ static void load_file(void)
                 }
                 continue;
             }
-            fprintf(stderr, LOGP "%s:%d: unknown key %s (kept)\n", s_path,
-                    recomp_cfg_line(c, key), key);
-            keep_unknown(c, key);
+            fprintf(stderr, LOGP "%s:%d: unknown key %s (%s)\n", s_path,
+                    recomp_cfg_line(c, key), key, keep_unknown(c, key) ? "kept" : "not kept");
         }
     }
     recomp_cfg_free(c);
@@ -1087,7 +1388,9 @@ static int env_real(recomp_env_id id)
     return v && *v;
 }
 
-void xbox_SettingsInit(const char *title)
+static int s_unkept;               /* no file, and not by RECOMP_SETTINGS=none */
+
+static void settings_init(const char *title, const char *at)
 {
     const char *over;
     int i;
@@ -1126,9 +1429,11 @@ void xbox_SettingsInit(const char *title)
     if (over && *over) {
         snprintf(s_path, sizeof s_path, "%s", over);
     } else {
-        const char *dir = recomp_save_dir(title);
-        if (!dir || !*dir)
+        const char *dir = at ? at : recomp_save_dir(title);
+        if (!dir || !*dir) {
+            s_unkept = 1;
             return;
+        }
         snprintf(s_path, sizeof s_path, "%s/settings.toml", dir);
     }
     load_file();
@@ -1159,7 +1464,45 @@ void xbox_SettingsInit(const char *title)
     /* recomp_save_dir read the table before these were set. */
     recomp_env_reload();
     XR_NOTICE( LOGP "%s\n", s_path);
-    xbox_SettingsFlush();      /* a migration above (BO-236); nothing when unchanged */
+    xbox_SettingsFlushWait();      /* a migration above (BO-236); nothing when unchanged */
+}
+
+void xbox_SettingsInit(const char *title) { settings_init(title, NULL); }
+void xbox_SettingsInitAt(const char *dir) { settings_init(NULL, dir ? dir : ""); }
+int  xbox_SettingsKept(void) { return !s_unkept; }
+
+void xbox_SettingsWithoutFile(void)
+{
+    int i;
+
+    if (s_ready)
+        return;
+    s_ready = s_finished = s_unkept = 1;
+    XR_ERROR(LOGP "this build names no settings file: the overlay's changes are lost at quit"
+             " (the host calls neither xbox_SettingsInit nor xbox_SettingsInitAt)\n");
+    s_set[XS_ADVANCED_DIAG_LOG].builtin = xr_log_default();
+    s_set[XS_GRAPHICS_FILMUP].builtin = nv2a_filmup_default();
+    for (i = 0; i < XS_COUNT; i++) {
+        xs_setting *s = &s_set[i];
+        double v = s->builtin;
+        if (i >= XS_TITLE_0 && i <= XS_TITLE_LAST && !s_title[i - XS_TITLE_0]) {
+            s->key = "";
+            s->type = XS_BOOL;
+            s->env = RENV_COUNT;
+        }
+        /* The host's own defaults are in the environment and cannot be told
+         * from the user's: all of it is the default here. */
+        if (i == XS_POWER_MODE)
+            v = power_from(recomp_env(RENV_PRESENT_PACING), recomp_env(RENV_PRESENT_SPIN_LEAD));
+        else if (s->env != RENV_COUNT) {
+            const char *e = recomp_env(s->env);
+            if (e && *e && !parse_env(s, e, &v)) {
+                v = s->builtin;
+                s->locked = 1;
+            }
+        }
+        s->value = s->def = s->launch = v;
+    }
 }
 
 void xbox_SettingsGameDefault(const char *name, const char *value)
@@ -1219,6 +1562,7 @@ void xbox_SettingsFinish(void)
     xbox_InputSetFaceLayoutNintendo(s_set[XS_INPUT_FACE_LAYOUT].value != 0.0);
     xbox_InputSetControlScheme((int)s_set[XS_INPUT_CONTROL_SCHEME].value);
     xbox_InputSetFirstPadPort((int)s_set[XS_INPUT_FIRST_PAD].value);
+    xbox_InputSetBackgroundNeutral(s_set[XS_INPUT_BACKGROUND].value != 0.0);
     xbox_InputSetGlyphMode((int)s_set[XS_INPUT_GLYPHS].value);
 #if defined(__ANDROID__)
     apply_touch();

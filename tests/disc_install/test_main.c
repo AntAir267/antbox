@@ -402,6 +402,60 @@ static void test_sha256(void)
     CHECK(!strcmp(hex, want_million));
 }
 
+/* One entry of a table: a directory "a", "b", ... (`k`) at `sector`, its right
+ * link to the next entry unless it is the last. Entries are 16 bytes. */
+static void dir_entry(uint8_t *table, unsigned k, uint32_t sector, uint32_t size, int last)
+{
+    uint8_t *e = table + k * 16;
+    memset(e, 0, 16);
+    if (!last) {
+        e[2] = (uint8_t)((k + 1) * 4);
+        e[3] = (uint8_t)((k + 1) * 4 >> 8);
+    }
+    put32(e + 4, sector);
+    put32(e + 8, size);
+    e[12] = 0x10;
+    e[13] = 2;
+    e[14] = (uint8_t)('a' + k / 26);
+    e[15] = (uint8_t)('a' + k % 26);
+}
+
+/* An image whose directories are few and named often. `wide`: 256 entries
+ * for one table of 1 MB. Else 31 tables, each naming the next one twice. */
+static void many_dirs(const char *path, int wide)
+{
+    uint8_t sec[S], *table = (uint8_t *)malloc(1 << 20);
+    FILE *f = fopen(path, "wb");
+    unsigned i;
+
+    memset(sec, 0, S);
+    for (i = 0; i < 32; i++)
+        fwrite(sec, 1, S, f);
+    memcpy(sec, "MICROSOFT*XBOX*MEDIA", 20);
+    memcpy(sec + 0x7EC, "MICROSOFT*XBOX*MEDIA", 20);
+    put32(sec + 0x14, 33);
+    put32(sec + 0x18, wide ? 256 * 16 : 32);
+    fwrite(sec, 1, S, f);
+    memset(table, 0xFF, 1 << 20);
+    if (wide) {
+        for (i = 0; i < 256; i++)
+            dir_entry(table, i, 35, 1 << 20, i == 255);
+        fwrite(table, 1, 2 * S, f);
+        memset(table, 0xFF, 1 << 20);
+        fwrite(table, 1, 1 << 20, f);
+    } else {
+        for (i = 0; i < 31; i++) {
+            dir_entry(table, 0, 34 + i, 32, 0);
+            dir_entry(table, 1, 34 + i, 32, 1);
+            fwrite(table, 1, S, f);
+        }
+        memset(table, 0xFF, 1 << 20);
+        fwrite(table, 1, S, f);
+    }
+    fclose(f);
+    free(table);
+}
+
 static void test_reader(fx_disc *d)
 {
     xdvdfs_image *img = NULL;
@@ -463,6 +517,13 @@ static void test_reader(fx_disc *d)
     if (img)
         xdvdfs_close(img);
     img = NULL;
+
+    /* Tables named over and over: two thousand million of them to read, and
+     * 256 MB of one table. Neither is a disc. */
+    many_dirs(ROOT "/chain.iso", 0);
+    CHECK(xdvdfs_open(ROOT "/chain.iso", &img, err, sizeof err) == XDVDFS_E_CORRUPT && !img);
+    many_dirs(ROOT "/wide.iso", 1);
+    CHECK(xdvdfs_open(ROOT "/wide.iso", &img, err, sizeof err) == XDVDFS_E_CORRUPT && !img);
 
 #if !defined(_WIN32)
     /* The last file's end is not in the image. */
@@ -646,6 +707,7 @@ static void test_install(fx_disc *d)
     /* The words give the two numbers apart: what must be free, and what the game uses. */
     CHECK(strstr(r.message, "needs ") && strstr(r.message, " GB free (the game uses ")
           && strstr(r.message, " GB is free. Free up space on this disk.")
+          && strstr(r.message, ": Fixture Racer needs ")
           && !strstr(r.message, " more,") && !strstr(r.message, "another folder"));
     CHECK(!exists(ROOT "/g/.complete") && !exists(ROOT "/g/Game Files/default.xbe"));
 #if !defined(_WIN32)

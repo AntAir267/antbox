@@ -19,6 +19,7 @@
  */
 #include "kernel.h"
 #include "xbox_memory_layout.h"
+#include "recomp_env.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,6 +41,7 @@ recomp_func_t recomp_lookup_manual(uint32_t va) { (void)va; return NULL; }
 extern recomp_func_t recomp_lookup_kernel(uint32_t xbox_va);
 extern RECOMP_TLS uint32_t g_eax, g_esp, g_ecx;
 extern ptrdiff_t g_xbox_mem_offset;
+extern uint32_t xbox_HeapInUseBytes(void);
 
 static int failures;
 
@@ -61,11 +63,12 @@ enum { ORD_MMALLOC = 165, ORD_MMALLOCEX = 166, ORD_MMFREE = 171,
        ORD_NTCREATE = 190, ORD_NTFREE = 199, ORD_NTSETINFO = 226,
        ORD_KEWAIT = 159, ORD_NTDUP = 197, ORD_NTWAIT = 233, ORD_OBREF = 246,
        ORD_OBDEREF = 250, ORD_PSCREATE = 255, ORD_PSTERM = 258,
-       ORD_NTWRITE = 236, ORD_NTQUERYINFO = 211 };
+       ORD_NTWRITE = 236, ORD_NTQUERYINFO = 211, ORD_NTPROTECT = 204,
+       ORD_MMPROTECT = 182 };
 static const uint32_t ORDS[] = { ORD_MMALLOC, ORD_MMALLOCEX, ORD_MMFREE,
     ORD_MMQUERYSIZE, ORD_NTALLOC, ORD_NTCLOSE, ORD_NTCREATE, ORD_NTFREE,
     ORD_NTSETINFO, ORD_KEWAIT, ORD_NTDUP, ORD_NTWAIT, ORD_OBREF, ORD_OBDEREF,
-    ORD_PSCREATE, ORD_PSTERM, ORD_NTWRITE, ORD_NTQUERYINFO };
+    ORD_PSCREATE, ORD_PSTERM, ORD_NTWRITE, ORD_NTQUERYINFO, ORD_NTPROTECT, ORD_MMPROTECT };
 #define NORDS (sizeof ORDS / sizeof ORDS[0])
 
 static uint32_t g_thunks, g_stack, g_scratch;
@@ -209,9 +212,151 @@ static void test_virtual_memory(void)
     G32(psize) = 0;
     st = CALL(ORD_NTFREE, pbase, psize, 0x8000);
     check(st == 0xC00000A0u, "free below the heap is refused, not zeroed", NULL);
+
+    /* Kernel-chosen regions take whole 64 KB granules (L372): two 68 KB
+     * reserves never share one, and each is told its page-rounded size. */
+    {
+        uint32_t a, b;
+        G32(pbase) = 0;
+        G32(psize) = 0x11000 - 0x10;        /* 68 KB less a little */
+        st = CALL(ORD_NTALLOC, pbase, 0, psize, 0x3000, 4);
+        a = G32(pbase);
+        snprintf(d, sizeof d, "status 0x%08X size 0x%X", st, G32(psize));
+        check(st == 0 && G32(psize) == 0x11000, "a 68 KB region reports its page-rounded size", d);
+        G32(pbase) = 0;
+        G32(psize) = 0x11000;
+        st = CALL(ORD_NTALLOC, pbase, 0, psize, 0x3000, 4);
+        b = G32(pbase);
+        snprintf(d, sizeof d, "0x%08X and 0x%08X", a, b);
+        check(st == 0 && a && b && !(a & 0xFFFF) && !(b & 0xFFFF)
+                  && (a >> 16) != ((b + 0x10FFF) >> 16) && (b >> 16) != ((a + 0x10FFF) >> 16)
+                  && (a + 0x20000 <= b || b + 0x20000 <= a),
+              "two 68 KB regions never share a 64 KB granule", d);
+        G32(pbase) = a; G32(psize) = 0; CALL(ORD_NTFREE, pbase, psize, 0x8000);
+        G32(pbase) = b; G32(psize) = 0; CALL(ORD_NTFREE, pbase, psize, 0x8000);
+    }
+}
+
+/* ---- protection a title left on heap pages ----------------------------- */
+static uint32_t nt_alloc(uint32_t at, uint32_t size, uint32_t type, uint32_t prot)
+{
+    G32(g_scratch) = at;
+    G32(g_scratch + 4) = size;
+    return CALL(ORD_NTALLOC, g_scratch, 0, g_scratch + 4, type, prot) ? 0 : G32(g_scratch);
+}
+
+static uint32_t nt_free(uint32_t at, uint32_t size, uint32_t type)
+{
+    G32(g_scratch) = at;
+    G32(g_scratch + 4) = size;
+    return CALL(ORD_NTFREE, g_scratch, g_scratch + 4, type);
+}
+
+static uint32_t nt_protect(uint32_t at, uint32_t size, uint32_t prot)
+{
+    G32(g_scratch) = at;
+    G32(g_scratch + 4) = size;
+    return CALL(ORD_NTPROTECT, g_scratch, g_scratch + 4, prot, g_scratch + 8);
+}
+
+/* 1 when the host lets this page be written: the kernel copies into it. */
+static int writable(uint32_t va)
+{
+    int p[2], ok;
+    char c = 0x5A;
+
+    if (pipe(p) != 0 || write(p[1], &c, 1) != 1)
+        exit(2);
+    ok = read(p[0], GP(va), 1) == 1;
+    close(p[0]);
+    close(p[1]);
+    return ok;
+}
+
+/* Without the fix the runtime itself faults here, and the test with it. */
+static void test_protected_heap(void)
+{
+    char d[160];
+    uint32_t a, b, i, zeroed = 1;
+
+    printf("heap pages a title protected\n");
+    a = nt_alloc(0, 0x10000, 0x3000, 4);
+    memset(GP(a), 0xAB, 0x10000);
+    check(nt_protect(a, 0x10000, 0x02) == 0 && !writable(a + 0x8000),
+          "NtProtectVirtualMemory makes the block read-only", NULL);
+    nt_free(a, 0, 0x8000);
+    b = nt_alloc(0, 0x10000, 0x3000, 4);
+    snprintf(d, sizeof d, "0x%08X, was 0x%08X", b, a);
+    check(b == a && writable(b) && writable(b + 0xF000),
+          "freed and allocated again, it is writable", d);
+
+    nt_protect(b + 0x2000, 0x1000, 0x01);
+    check(!writable(b + 0x2000), "one page no-access", NULL);
+    check(nt_free(b + 0x1000, 0x3000, 0x4000) == 0, "decommit over it", NULL);
+    for (i = 0x1000; i < 0x4000; i++) zeroed &= G8(b + i) == 0;
+    check(zeroed && writable(b + 0x2000), "is zeroed", NULL);
+
+    CALL(ORD_MMPROTECT, b + 0x4000, 0x2000, 0x02);
+    check(!writable(b + 0x5000), "MmSetAddressProtect read-only", NULL);
+    check(nt_alloc(b + 0x4000, 0x1000, 0x1000 /* COMMIT */, 4) == b + 0x4000
+              && writable(b + 0x4000), "a read/write commit makes it writable", NULL);
+    check(!writable(b + 0x5000), "and not the page after it", NULL);
+    check(nt_alloc(b + 0x5000, 0x1000, 0x1000, 2) && !writable(b + 0x5000),
+          "a read-only commit leaves it read-only", NULL);
+    check(nt_alloc(b + 0x8000, 0x1000, 0x1000, 2) && writable(b + 0x8000),
+          "a page never protected keeps its access whatever the commit asks", NULL);
+    CALL(ORD_MMPROTECT, b + 0x5000, 0x1000, 4);
+    check(writable(b + 0x5000), "MmSetAddressProtect read/write gives it back", NULL);
+    nt_free(b, 0, 0x8000);
 }
 
 /* ---- contiguous arena -------------------------------------------------- */
+/* A range exactly one block wide names the pages (XPhysicalAlloc at an
+ * address). */
+static void test_pinned(void)
+{
+    char d[160];
+    uint32_t a, b, c, phys, i, same = 1, zeroed = 1, used;
+
+    printf("pinned contiguous blocks\n");
+    a = CALL(ORD_MMALLOC, 0x20000);
+    phys = a - XBOX_CONTIG_BASE;
+    memset(GP(a), 0xAB, 0x20000);
+    b = CALL(ORD_MMALLOCEX, 0x10000, phys, phys + 0xFFFF, 0, 4);
+    for (i = 0; i < 0x20000; i++) same &= GP(a)[i] == 0xAB;
+    snprintf(d, sizeof d, "got 0x%08X", b);
+    check(b == 0, "a pin over a live block is refused", d);
+    check(same, "and leaves its data alone", NULL);
+
+    used = xbox_ContiguousInUseBytes();
+    b = CALL(ORD_MMALLOCEX, 0x10000, 0x03FFF000, 0x03FFF000 + 0xFFFF, 0, 4);
+    check(b == 0 && xbox_ContiguousInUseBytes() == used,
+          "a pin past the end of the window is refused", NULL);
+
+    /* Free pages, dirtied by their last owner. */
+    b = CALL(ORD_MMALLOCEX, 0x10000, 0x02000000, 0x0200FFFF, 0, 4);
+    check(b == XBOX_CONTIG_BASE + 0x02000000u, "a pin on free pages gets its address", NULL);
+    if (b) memset(GP(b), 0xCD, 0x10000);
+    CALL(ORD_MMFREE, b);
+    c = CALL(ORD_MMALLOCEX, 0x10000, 0x02000000, 0x0200FFFF, 0, 4);
+    for (i = 0; c && i < 0x10000; i++) zeroed &= GP(c)[i] == 0;
+    check(c == b && zeroed, "freed, the same pin works again, zeroed", NULL);
+
+    /* A page to spare: the first place is taken, the second is not. */
+    b = CALL(ORD_MMALLOCEX, 0x10000, 0x0200F000, 0x0201FFFF, 0, 4);
+    snprintf(d, sizeof d, "got 0x%08X", b);
+    check(b == XBOX_CONTIG_BASE + 0x02010000u,
+          "a range a page wider falls back to its other place", d);
+    CALL(ORD_MMFREE, b);
+
+    recomp_env_set(RENV_CONTIG_PIN_SHARED, "1");
+    b = CALL(ORD_MMALLOCEX, 0x10000, phys, phys + 0xFFFF, 0, 4);
+    check(b == a, "contig_pin_shared=1 shares the pages, as before", NULL);
+    recomp_env_set(RENV_CONTIG_PIN_SHARED, NULL);
+    CALL(ORD_MMFREE, c);
+    CALL(ORD_MMFREE, a);
+}
+
 static void test_contiguous(void)
 {
     char d[160];
@@ -486,6 +631,42 @@ static void test_threads(void)
     obderef(obj);
 }
 
+/* ---- a worker's TIB goes back to the heap ------------------------------ */
+static void run_workers(int n)
+{
+    int i;
+
+    for (i = 0; i < n; i++) {
+        uint32_t h = spawn(i & 1 ? 0x00020000u : 0x00010000u, g_scratch + 0x100);
+        CALL(ORD_NTWAIT, h, 0, 0);
+        CALL(ORD_NTCLOSE, h);
+    }
+}
+
+static void test_worker_memory(void)
+{
+    char d[160];
+    uint32_t used, big, after, again;
+
+    printf("memory of ended workers\n");
+    g_worker_go = 1;
+    run_workers(10);
+    used = xbox_HeapInUseBytes();
+    run_workers(1000);
+    after = xbox_HeapInUseBytes();
+    snprintf(d, sizeof d, "%u bytes, then %u", used, after);
+    check(after == used, "a thousand workers leave the heap as ten did", d);
+
+    big = xbox_HeapAlloc(4u << 20, 4096);
+    xbox_HeapAlloc(0x1000, 4096);            /* keeps it apart from the rest */
+    xbox_HeapFree(big);
+    run_workers(20);
+    again = xbox_HeapAlloc(4u << 20, 4096);
+    snprintf(d, sizeof d, "0x%08X, then 0x%08X", big, again);
+    check(big && again == big, "and a big freed block can be had again", d);
+    xbox_HeapFree(again);
+}
+
 int main(int argc, char **argv)
 {
     char tmpl[] = "/tmp/kmembridgeXXXXXX", cache[256], cmd[300];
@@ -516,10 +697,13 @@ int main(int argc, char **argv)
     xbox_kernel_bridge_init();
 
     test_virtual_memory();
+    test_protected_heap();
     test_contiguous();
+    test_pinned();
     test_rename(cache);
     test_overwrite(cache);
     test_threads();
+    test_worker_memory();
 
     snprintf(cmd, sizeof cmd, "rm -rf '%s'", tmpl);
     (void)system(cmd);

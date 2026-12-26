@@ -584,7 +584,9 @@ static int parse_table_header(P *ps, Buf *table)
                 return expect_eol(ps);
             return fail(ps, "table [%s] defined twice", table->b);
         }
-    if (list_has(ps->cfg->dotted, ps->cfg->n_dotted, table->b, table->n))
+    /* Reopening covers this too: the settings writer used to put the keys it
+     * did not know first, dotted, and their section's header after them. */
+    if (!ps->cfg->reopen_tables && list_has(ps->cfg->dotted, ps->cfg->n_dotted, table->b, table->n))
         return fail(ps, "table [%s] was already defined by a dotted key", table->b);
     for (i = 0; i < ps->cfg->n; i++)
         if (is_prefix(ps->cfg->e[i].key, table->b))

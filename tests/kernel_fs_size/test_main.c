@@ -15,6 +15,8 @@
  *      count holds them), and free <= total.
  *   2. free is still non-zero on a host with room.
  *   3. The cluster size is still the Xbox's 16 KiB.
+ *   4. Windows: the volume asked is the one the handle is on, not the
+ *      current directory's (a game on D: with its saves on C:).
  *
  * Run in the build directory, which is on a real drive (tmpfs may have less
  * than 2 GiB free, which would pass without the fix). Cross-platform.
@@ -35,6 +37,10 @@ recomp_func_t recomp_lookup(uint32_t xbox_va);
 recomp_func_t recomp_lookup(uint32_t xbox_va) { (void)xbox_va; return NULL; }
 recomp_func_t recomp_lookup_manual(uint32_t xbox_va);
 recomp_func_t recomp_lookup_manual(uint32_t xbox_va) { (void)xbox_va; return NULL; }
+
+#if defined(_WIN32)
+BOOL xbox_volume_query_dir(HANDLE h, WCHAR *dir, DWORD n);     /* kernel_file.c */
+#endif
 
 static int failures;
 static void check(int ok, const char *what)
@@ -107,6 +113,29 @@ int main(void)
     check(avail < two_gib, "free under 2 GiB");
     check(avail <= total, "free <= total");
     check(avail > 0, "free is not zero");
+#if defined(_WIN32)
+    {
+        WCHAR want[MAX_PATH], long_root[MAX_PATH], dir[1024];
+        DWORD n;
+        SetCurrentDirectoryA("C:\\");
+        MultiByteToWideChar(CP_UTF8, 0, root, -1, long_root, MAX_PATH);
+        n = GetLongPathNameW(long_root, want, MAX_PATH);
+        check(n && xbox_volume_query_dir(h, dir, 1024) && wcsstr(dir, want)
+              && dir[wcslen(dir) - 1] == L'\\', "a folder's handle: that folder is asked");
+        printf("    (%ls)\n", dir);
+        xbox_NtClose(h);
+        ansi(&name, &oa, "\\Device\\Harddisk0\\Partition1\\UDATA\\save.bin");
+        {
+            char sub[600];
+            snprintf(sub, sizeof sub, "%s\\UDATA", root);
+            CreateDirectoryA(sub, NULL);
+        }
+        st = xbox_NtCreateFile(&h, 0xC0100000u, &oa, &ios, NULL, 0x80, 3, XBOX_FILE_CREATE, 0x60);
+        check(NT_SUCCESS(st) && xbox_volume_query_dir(h, dir, 1024) && wcsstr(dir, want)
+              && wcsstr(dir, L"UDATA\\") && !wcsstr(dir, L"save.bin"), "a save's handle: the folder it is in");
+        printf("    (%ls)\n", dir);
+    }
+#endif
     xbox_NtClose(h);
 
     printf("kernel_fs_size: %s\n", failures ? "FAILED" : "ALL PASS");

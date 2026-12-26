@@ -24,6 +24,7 @@
 #if defined(_WIN32)
 #include <windows.h>
 #include <direct.h>
+#include <process.h>
 #define rs_mkdir(p) _mkdir(p)
 #define rs_rmdir(p) _rmdir(p)
 #define rs_unlink(p) _unlink(p)
@@ -333,6 +334,13 @@ typedef struct {
 
 static int copy_tree_a(const char *from, const char *to, int skip_images, int atomic, CopyFail *fail);
 
+/* A name of the save guard's (kernel_saveguard.h): ".~new", ".~pend". */
+static int unfinished_name(const char *name)
+{
+    size_t n = strlen(name);
+    return (n > 5 && !strcmp(name + n - 5, ".~new")) || (n > 6 && !strcmp(name + n - 6, ".~pend"));
+}
+
 static int copy_entry(const char *dir, const char *name, int dir_entry, void *vctx)
 {
     CopyCtx *c = (CopyCtx *)vctx;
@@ -345,7 +353,7 @@ static int copy_entry(const char *dir, const char *name, int dir_entry, void *vc
      * save: the file beside it is. A pending one (".~pend") is kept by the
      * guard itself, and the copy of a save tree that is put in place here
      * would carry it over the save it waits for. */
-    if (!dir_entry && ((n > 5 && !strcmp(name + n - 5, ".~new")) || (n > 6 && !strcmp(name + n - 6, ".~pend"))))
+    if (!dir_entry && unfinished_name(name))
         return 1;
     if (dir_entry) {
         if (!copy_tree_a(src, dst, c->skip_images, c->atomic, c->fail))
@@ -793,6 +801,9 @@ int recomp_save_backup(const char *dir, int keep, char *out, unsigned out_size)
 #define SIO_STAGED   "save-import.txt"
 #define SIO_RESULT   "save-import-result.txt"
 #define SIO_BEFORE   "save-before-import"
+#define SIO_MARK     "save-import-progress.txt"
+#define SIO_NEW      ".~import"           /* beside the title's folder: the import, */
+#define SIO_OLD      ".~before"           /* and the save it takes the place of */
 
 static const char *const k_sio_parts[] = { "UDATA", "TDATA" };
 
@@ -899,7 +910,7 @@ static int sio_count_entry(const char *dir, const char *name, int dir_entry, voi
     if (dir_entry) {
         snprintf(p, sizeof p, "%s/%s", dir, name);
         *(int *)ctx += sio_count_files(p);
-    } else {
+    } else if (!unfinished_name(name)) {      /* a copy leaves them out */
         (*(int *)ctx)++;
     }
     return 1;
@@ -1134,94 +1145,324 @@ int recomp_save_import_result(const char *dir, char *text, unsigned size)
     return n > 0;
 }
 
-int recomp_save_import_apply(const char *dir, const char *title_id, char *report, unsigned size)
-{
-    char folder[RS_PATH], stamp[32], before[RS_PATH], cur[RS_PATH], src[RS_PATH], dst[RS_PATH];
-    char text[RS_PATH * 3], why[RS_PATH + 128] = "";
-    int k, ok = 1, had[2] = { 0, 0 };
+/* An import on its way. The import is copied beside the title's folders and
+ * flushed, then two renames for each folder put it in place. The marker
+ * (SIO_MARK) says how far it was when the program ended: "copy", nothing of
+ * the save in use was touched; "swap", every copy is whole, and the renames
+ * are finished at the next start. */
+typedef struct {
+    char folder[RS_PATH];           /* where it is from */
+    char before[RS_PATH];           /* the copy of the save in use, "" none */
+    char live[2][RS_PATH];          /* UDATA/<title id>, TDATA/<title id> */
+    int  had[2], has[2];            /* there before; in the import */
+} SioImport;
 
-    if (report && size)
-        report[0] = 0;
-    if (!recomp_save_import_staged(dir, folder, sizeof folder)) {
-        /* Nothing asked for: the last import's message was for the start
-         * that did it. */
-        snprintf(cur, sizeof cur, "%s/%s", dir, SIO_RESULT);
-        rs_unlink(cur);
+static int s_import_fault;
+
+void recomp_save_import_fault_at(int step)
+{
+    s_import_fault = step;
+}
+
+/* A test ends the process at this step. */
+static void sio_step(int step)
+{
+    if (s_import_fault == step) {
+        fflush(NULL);
+        _exit(90 + step);
+    }
+}
+
+/* A folder this made; a link's target is not its. */
+static void sio_drop(const char *live, const char *suffix)
+{
+    char p[RS_PATH + 16];
+    snprintf(p, sizeof p, "%s%s", live, suffix);
+    if (is_dir(p) && !rm_link_dir(p))
+        rm_tree(p);
+}
+
+static int sio_mark(const char *dir, const char *state, const SioImport *m)
+{
+    char p[RS_PATH], tmp[RS_PATH];
+    size_t n = strlen(dir);
+    FILE *f;
+    int k, ok;
+
+    snprintf(p, sizeof p, "%s/%s", dir, SIO_MARK);
+    snprintf(tmp, sizeof tmp, "%s/%s.~new", dir, SIO_MARK);
+    f = fopen(tmp, "w");
+    if (!f)
+        return 0;
+    ok = fprintf(f, "%s\n%s\n%s\n", state, m->folder, m->before) > 0;
+    for (k = 0; k < 2; k++)         /* under the save root, which can move */
+        ok &= fprintf(f, "%d %d %s\n", m->had[k], m->has[k],
+                      !strncmp(m->live[k], dir, n) && m->live[k][n] == '/' ? m->live[k] + n + 1
+                                                                           : m->live[k]) > 0;
+    ok &= fflush(f) == 0;
+    ok &= fclose(f) == 0;
+    if (ok && sync_file(tmp, NULL) && replace_file(tmp, p, NULL))
+        return 1;
+    rs_unlink(tmp);
+    return 0;
+}
+
+static void sio_unmark(const char *dir)
+{
+    char p[RS_PATH];
+    snprintf(p, sizeof p, "%s/%s", dir, SIO_MARK);
+    rs_unlink(p);
+}
+
+static int sio_line(FILE *f, char *out, size_t n)
+{
+    if (!fgets(out, (int)n, f))
+        return 0;
+    out[strcspn(out, "\r\n")] = 0;
+    return 1;
+}
+
+/* 0 no marker, 1 "copy" (or one that cannot be read), 2 "swap". */
+static int sio_marked(const char *dir, SioImport *m)
+{
+    char p[RS_PATH], line[RS_PATH];
+    int k, at, ok, swap;
+    FILE *f;
+
+    memset(m, 0, sizeof *m);
+    snprintf(p, sizeof p, "%s/%s", dir, SIO_MARK);
+    f = fopen(p, "r");
+    if (!f)
+        return 0;
+    ok = sio_line(f, line, sizeof line);
+    swap = ok && !strcmp(line, "swap");
+    ok = ok && sio_line(f, m->folder, sizeof m->folder) && sio_line(f, m->before, sizeof m->before);
+    for (k = 0; k < 2 && ok; k++) {
+        at = 0;
+        ok = sio_line(f, line, sizeof line)
+             && sscanf(line, "%d %d %n", &m->had[k], &m->has[k], &at) == 2 && at && line[at];
+        if (ok && (line[at] == '/' || line[at] == '\\' || line[at + 1] == ':'))
+            snprintf(m->live[k], sizeof m->live[k], "%s", line + at);
+        else if (ok)
+            snprintf(m->live[k], sizeof m->live[k], "%s/%s", dir, line + at);
+    }
+    fclose(f);
+    return ok && swap ? 2 : 1;
+}
+
+/* Where the title's folder of a part is, or goes: the disk's own spelling,
+ * and what a link points to, so that the link stays. */
+static int sio_live(const char *dir, int part, const char *title_id, char *out, size_t n)
+{
+    char parent[RS_PATH];
+    if (!sio_child(dir, k_sio_parts[part], parent, sizeof parent))
+        snprintf(parent, sizeof parent, "%s/%s", dir, k_sio_parts[part]);
+    if (!sio_child(parent, title_id, out, n)) {
+        snprintf(out, n, "%s/%s", parent, title_id);
         return 0;
     }
-    /* Whatever happens next, it is tried once. */
-    recomp_save_import_cancel(dir);
-    if (!recomp_save_export_check(folder, title_id, why, sizeof why)) {
-        snprintf(text, sizeof text, "The save was not imported: %s The save in use is unchanged.", why);
-        sio_result(dir, text);
-        if (report && size)
-            snprintf(report, size, "%s", text);
-        return -1;
+#if !defined(_WIN32)
+    if (!is_real_dir(out)) {
+        char *to = realpath(out, NULL);
+        if (to && strlen(to) < n)
+            snprintf(out, n, "%s", to);
+        free(to);
     }
+#endif
+    return 1;
+}
 
-    /* The save in use, aside first. */
-    sio_stamp(stamp, sizeof stamp);
-    snprintf(before, sizeof before, "%s/%s/%s", dir, SIO_BEFORE, stamp);
-    for (k = 0; k < 2 && ok; k++) {
-        if (!sio_part(dir, k, title_id, cur, sizeof cur))
-            continue;
-        had[k] = 1;
-        snprintf(dst, sizeof dst, "%s/%s/%s", before, k_sio_parts[k], title_id);
-        ok = copy_tree(cur, dst, 0) && sio_count_files(dst) == sio_count_files(cur);
-    }
-    if (!ok) {
-        rm_tree(before);
-        snprintf(text, sizeof text, "The save was not imported: the save in use could not be copied "
-                 "aside first (to %s/%s). It is unchanged.", dir, SIO_BEFORE);
-        sio_result(dir, text);
-        if (report && size)
-            snprintf(report, size, "%s", text);
-        return -1;
-    }
+/* The two renames for each folder; one done by an earlier start is left. */
+static int sio_swap(const SioImport *m)
+{
+    char neu[RS_PATH + 16], old[RS_PATH + 16], parent[RS_PATH];
+    char *slash;
+    int k;
 
-    /* The export in its place. */
-    for (k = 0; k < 2 && ok; k++) {
-        snprintf(cur, sizeof cur, "%s/%s/%s", dir, k_sio_parts[k], title_id);
-        if (had[k]) {
-            char real[RS_PATH];
-            if (sio_part(dir, k, title_id, real, sizeof real))
-                rm_tree(real);
+    for (k = 0; k < 2; k++) {
+        snprintf(neu, sizeof neu, "%s%s", m->live[k], SIO_NEW);
+        snprintf(old, sizeof old, "%s%s", m->live[k], SIO_OLD);
+        if (m->had[k] && !exists(old) && !replace_file(m->live[k], old, NULL))
+            return 0;
+        sio_step(3 + 2 * k);
+        if (m->has[k] && exists(neu)) {
+            snprintf(parent, sizeof parent, "%s", m->live[k]);
+            slash = strrchr(parent, '/');
+            if (slash)
+                *slash = 0;
+            mkdir_p(parent);
+            if (!replace_file(neu, m->live[k], NULL))
+                return 0;
         }
-        if (!sio_part(folder, k, title_id, src, sizeof src))
-            continue;
-        ok = copy_tree(src, cur, 0) && sio_count_files(cur) == sio_count_files(src);
+        if (m->has[k] && !is_dir(m->live[k]))
+            return 0;
+        sio_step(4 + 2 * k);
     }
-    if (!ok) {
-        /* Back to what it was. */
-        int back = 1;
-        for (k = 0; k < 2; k++) {
-            snprintf(cur, sizeof cur, "%s/%s/%s", dir, k_sio_parts[k], title_id);
-            if (is_dir(cur))
-                rm_tree(cur);
-            if (!had[k])
-                continue;
-            snprintf(src, sizeof src, "%s/%s/%s", before, k_sio_parts[k], title_id);
-            if (!copy_tree(src, cur, 0))
-                back = 0;
-        }
-        snprintf(text, sizeof text, back
-                 ? "The save was not imported: %s could not be copied. The save in use was put back."
-                 : "The save was not imported: %s could not be copied, and the save in use could "
-                   "not be put back either: its copy is in the save-before-import folder.", folder);
-        sio_result(dir, text);
-        if (report && size)
-            snprintf(report, size, "%s", text);
-        return -1;
+    return 1;
+}
+
+static int sio_swap_back(const SioImport *m)
+{
+    char neu[RS_PATH + 16], old[RS_PATH + 16];
+    int k, ok = 1;
+
+    for (k = 0; k < 2; k++) {
+        snprintf(neu, sizeof neu, "%s%s", m->live[k], SIO_NEW);
+        snprintf(old, sizeof old, "%s%s", m->live[k], SIO_OLD);
+        if (m->had[k] && !exists(old))
+            continue;                       /* not moved */
+        if (m->has[k] && !exists(neu) && exists(m->live[k]))
+            ok &= replace_file(m->live[k], neu, NULL);
+        if (m->had[k])
+            ok &= replace_file(old, m->live[k], NULL);
     }
-    if (had[0] || had[1])
-        snprintf(text, sizeof text, "Imported the save from %s. The save that was here is in %s.",
-                 folder, before);
-    else
-        snprintf(text, sizeof text, "Imported the save from %s (there was no save here before).", folder);
+    return ok;
+}
+
+static int sio_end(const char *dir, int result, const char *text, char *report, unsigned size)
+{
     sio_result(dir, text);
     if (report && size)
         snprintf(report, size, "%s", text);
+    return result;
+}
+
+/* Every copy is whole and the marker says so: the swap, now or at the start
+ * after the one that did not get to its end. */
+static int sio_finish(const char *dir, const SioImport *m, int late, char *report, unsigned size)
+{
+    char text[RS_PATH * 3];
+    int k;
+
+    if (!sio_swap(m)) {
+        if (sio_swap_back(m)) {
+            sio_unmark(dir);
+            for (k = 0; k < 2; k++)
+                sio_drop(m->live[k], SIO_NEW);
+            snprintf(text, sizeof text, "The save was not imported: the save from %s could not be put in "
+                     "place. The save in use was put back.", m->folder);
+        } else {
+            /* The marker stays: the next start finishes it. */
+            snprintf(text, sizeof text, "The save from %s could not be put in place, and the save in use "
+                     "could not be put back either: its copy is in %s. It is tried again at the next start.",
+                     m->folder, m->before);
+        }
+        return sio_end(dir, -1, text, report, size);
+    }
+    if (m->had[0] || m->had[1])
+        snprintf(text, sizeof text, "Imported the save from %s%s. The save that was here is in %s.",
+                 m->folder, late ? " (the start before this one was interrupted)" : "", m->before);
+    else
+        snprintf(text, sizeof text, "Imported the save from %s (there was no save here before).", m->folder);
+    sio_end(dir, 1, text, report, size);
+    sio_unmark(dir);
+    sio_step(7);
+    for (k = 0; k < 2; k++)
+        sio_drop(m->live[k], SIO_OLD);
     return 1;
+}
+
+int recomp_save_import_apply(const char *dir, const char *title_id, char *report, unsigned size)
+{
+    char folder[RS_PATH], stamp[32], src[RS_PATH], dst[RS_PATH + 16];
+    char text[RS_PATH * 3], why[RS_PATH + 128] = "";
+    int k, ok = 1, staged, state;
+    CopyFail fail;
+    SioImport m;
+
+    if (report && size)
+        report[0] = 0;
+    staged = recomp_save_import_staged(dir, folder, sizeof folder);
+    state = sio_marked(dir, &m);
+    if (state && staged && !strcmp(folder, m.folder)) {
+        recomp_save_import_cancel(dir);     /* the one that was under way */
+        staged = 0;
+    }
+    if (state == 2) {
+        int done = sio_finish(dir, &m, 1, report, size);
+        if (!staged || done < 0)
+            return done;
+    }
+    /* What an import that ended early left beside the save. */
+    for (k = 0; k < 2; k++) {
+        int there = sio_live(dir, k, title_id, m.live[k], sizeof m.live[k]);
+        snprintf(dst, sizeof dst, "%s%s", m.live[k], SIO_OLD);
+        if (state == 1 && !there && is_dir(dst))        /* a marker that cannot be read */
+            replace_file(dst, m.live[k], NULL);
+        sio_drop(m.live[k], SIO_NEW);
+        sio_drop(m.live[k], SIO_OLD);
+    }
+    if (state == 1) {
+        sio_unmark(dir);
+        if (!staged)
+            return sio_end(dir, -1, "The save was not imported: the program ended before it was copied. "
+                           "The save in use is unchanged.", report, size);
+    }
+    if (!staged) {
+        /* Nothing asked for: the last import's message was for the start
+         * that did it. */
+        snprintf(src, sizeof src, "%s/%s", dir, SIO_RESULT);
+        rs_unlink(src);
+        return 0;
+    }
+    snprintf(m.folder, sizeof m.folder, "%s", folder);
+    if (!recomp_save_export_check(folder, title_id, why, sizeof why)) {
+        recomp_save_import_cancel(dir);
+        snprintf(text, sizeof text, "The save was not imported: %s The save in use is unchanged.", why);
+        return sio_end(dir, -1, text, report, size);
+    }
+    /* Whatever happens next, it is tried once: the marker is there first. */
+    sio_stamp(stamp, sizeof stamp);
+    snprintf(m.before, sizeof m.before, "%s/%s/%s", dir, SIO_BEFORE, stamp);
+    ok = sio_mark(dir, "copy", &m);
+    recomp_save_import_cancel(dir);
+    if (!ok) {
+        snprintf(text, sizeof text, "The save was not imported: nothing can be written in %s. The save in "
+                 "use is unchanged.", dir);
+        return sio_end(dir, -1, text, report, size);
+    }
+
+    /* The save in use, aside first; every copy flushed file by file. */
+    fail.path[0] = 0;
+    fail.code = 0;
+    fail.waits = COPY_WAITS;
+    for (k = 0; k < 2 && ok; k++) {
+        m.had[k] = sio_live(dir, k, title_id, m.live[k], sizeof m.live[k]);
+        if (!m.had[k])
+            continue;
+        snprintf(dst, sizeof dst, "%s/%s/%s", m.before, k_sio_parts[k], title_id);
+        ok = copy_tree_a(m.live[k], dst, 0, 1, &fail) && sio_count_files(dst) == sio_count_files(m.live[k]);
+    }
+    if (!ok) {
+        rm_tree(m.before);
+        sio_unmark(dir);
+        snprintf(text, sizeof text, "The save was not imported: the save in use could not be copied "
+                 "aside first (to %s/%s). It is unchanged.", dir, SIO_BEFORE);
+        return sio_end(dir, -1, text, report, size);
+    }
+    sio_step(1);
+
+    /* The import, beside it. */
+    for (k = 0; k < 2 && ok; k++) {
+        m.has[k] = sio_part(folder, k, title_id, src, sizeof src);
+        if (!m.has[k])
+            continue;
+        snprintf(dst, sizeof dst, "%s%s", m.live[k], SIO_NEW);
+        ok = copy_tree_a(src, dst, 0, 1, &fail) && sio_count_files(dst) == sio_count_files(src);
+    }
+    if (ok)
+        ok = sio_mark(dir, "swap", &m);
+    if (!ok) {
+        for (k = 0; k < 2; k++)
+            sio_drop(m.live[k], SIO_NEW);
+        rm_tree(m.before);
+        sio_unmark(dir);
+        snprintf(text, sizeof text, "The save was not imported: %s could not be copied. The save in use is "
+                 "unchanged.", folder);
+        return sio_end(dir, -1, text, report, size);
+    }
+    sio_step(2);
+    return sio_finish(dir, &m, 0, report, size);
 }
 
 /* ── the save history (recomp_save_dir.h) ──────────────────────────── */

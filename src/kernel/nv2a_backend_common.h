@@ -85,6 +85,19 @@ static inline uint32_t nv2a_tex_texel_bytes(uint32_t lin)
     }
 }
 
+/* The 32-bit formats that name the bytes of A8R8G8B8 in another order, for a
+ * texture over a drawn target: 1 LIN_A8B8G8R8, 2 LIN_B8G8R8A8, 3
+ * LIN_R8G8B8A8, 0 any other. from[order - 1] is where the texture's r, g, b, a
+ * are in the target's (0 r .. 3 a), as nv2a_tex_decode_texel reads them. */
+static inline int nv2a_tex_order(uint32_t lin, const uint8_t **from)
+{
+    static const uint8_t f[3][4] = { {2, 1, 0, 3}, {1, 0, 3, 2}, {3, 0, 1, 2} };
+    if (lin < 0x3F || lin > 0x41)
+        return 0;
+    *from = f[lin - 0x3F];
+    return (int)(lin - 0x3F) + 1;
+}
+
 /* A depth format sampled as a texture: the NV2A's shadow buffer. Sampling
  * one compares the texel's depth with the texture coordinate's (r / q, in
  * the depth buffer's units) under SET_SHADOW_COMPARE_FUNC and returns 0 or 1
@@ -353,6 +366,7 @@ uint64_t nv2a_tex_hash(const uint8_t *p, uint32_t n, uint64_t h);
 #define NV2A_RT_CONTIG_SIZE 0x04000000u
 struct nv2a_rt_own {
     uint64_t mem_hash;
+    uint64_t mem_sample;     /* of the same bytes, at the same instant */
     uint32_t draw_flip;      /* the flip of the last draw or clear into it */
     uint32_t checked_flip;   /* the flip of the last hash */
 };
@@ -371,6 +385,30 @@ static inline void nv2a_rt_own_drawn(struct nv2a_rt_own *o, uint32_t flip)
 int nv2a_rt_own_stale(struct nv2a_rt_own *o, const uint8_t *mem, uint32_t addr,
                       uint32_t pitch, uint32_t h, uint32_t flip);
 
+/* All of the target was cleared: what its bytes held until now is nobody's, so
+ * a rewrite from before is not to be taken for one after it. The hash is taken
+ * again only if a sample of the bytes (128 words spread over them) says they
+ * changed since the last one: a whole depth buffer is cleared every frame, and
+ * its hash is not free. A rewrite between the samples is missed, and is then
+ * taken for a later one, as every one was before. */
+void nv2a_rt_own_cleared(struct nv2a_rt_own *o, const uint8_t *mem, uint32_t addr,
+                         uint32_t pitch, uint32_t h, uint32_t flip);
+
+/* What a backend is about to write back over one range: `at` numbers the
+ * clear or draw that last wrote it, `kind` and `i` are the backend's own.
+ * Sorted oldest first, so where two lie over the same bytes the later one's
+ * stay, as on the console; those of one draw keep the order given. */
+struct nv2a_owed {
+    uint64_t at;
+    int      kind, i;
+};
+void nv2a_owed_sort(struct nv2a_owed *o, int n);
+
+/* sync_guest writes back one colour target. Said once a run, when another that
+ * is owed to guest memory lies in the bytes read: the first title to need both. */
+#define NV2A_SYNC_TWO "the CPU reads %ux%u at 0x%08X; a second drawn target there," \
+                      " %ux%u at 0x%08X, is not written back\n"
+
 /* Hashes taken so far by the two above (tests and the profile). */
 uint64_t nv2a_rt_own_hashes(void);
 
@@ -381,6 +419,61 @@ static inline int nv2a_rt_overlap(uint32_t a, uint32_t an, uint32_t b, uint32_t 
     a &= NV2A_RT_WINDOW - 1u;
     b &= NV2A_RT_WINDOW - 1u;
     return an && bn && a < b + bn && b < a + an;
+}
+
+/* RECOMP_DEBUG=mem_alias (xbox_memory_layout.c): one byte per 64 KB of the
+ * contiguous window, non-zero where the window (and the tiled aperture) show
+ * RAM's own bytes at the same offset. NULL when the window is separate
+ * storage throughout (the default). Set by the memory layout. */
+extern const uint8_t *nv2a_mem_alias_map;
+
+/* Whether guest address addr in the window or the tiled aperture is the same
+ * memory as RAM at its low 26 bits. */
+static inline int nv2a_mem_aliased(uint32_t addr)
+{
+    return nv2a_mem_alias_map && addr >= 0x80000000u
+        && nv2a_mem_alias_map[(addr & (NV2A_RT_CONTIG_SIZE - 1u)) >> 16] != 0;
+}
+
+/* surfsync: whether a colour target at guest address addr writes back into
+ * the bytes a depth buffer is seeded from. A zeta's bytes are read at its
+ * address's low 27 bits, in RAM (dt_seed_upload, both GPU backends); RAM and
+ * its mirrors sit below the contiguous window, which this runtime keeps as
+ * separate storage by default (xbox_memory_layout.c: not a view of RAM, as it
+ * is on the console). So a target in that window, or in the tiled aperture (a
+ * view of it), writes elsewhere: syncing it before a seed waits on the GPU
+ * and leaves the seed's bytes as they were (Wreckless's mission: a 256x256
+ * target at 0x809B8000 drawn and then bound as zeta 0x009B8000 every
+ * flip, ~8 ms on the Steam Deck). With mem_alias the window shows RAM in
+ * most places, and there the write-back is the seed's bytes again. */
+static inline int nv2a_rt_seeds_zeta(uint32_t addr, uint32_t zeta_base)
+{
+    return (addr < 0x80000000u) == (zeta_base < 0x80000000u)
+        || nv2a_mem_aliased(addr < 0x80000000u ? zeta_base : addr);
+}
+
+/* Where a zeta's bytes are, from its resolved offset (nv2a_pb_dma_resolve):
+ * in the contiguous window when the offset resolves there, as a colour target
+ * drawn at the same offset is. Before (RECOMP_DEBUG=zeta_window=0) the GPU
+ * renderers took its low 27 bits, in RAM, so a zeta the arena handed out was
+ * read from RAM bytes nothing drew: Wreckless's mission. Now the window's
+ * bytes are the zeta's, as the colour's are: the NV2A reads one physical
+ * page through one DMA offset [verified: xemu nv_dma_map]. 0 when the bytes
+ * are in neither RAM's 128 MB nor the window (no seed, no write-back). */
+int nv2a_zeta_window_on(void);
+static inline uint32_t nv2a_zeta_base(uint32_t resolved)
+{
+    if (nv2a_zeta_window_on() && resolved >= NV2A_RT_CONTIG_BASE
+            && resolved - NV2A_RT_CONTIG_BASE < NV2A_RT_CONTIG_SIZE)
+        return resolved;
+    return resolved & (NV2A_RT_WINDOW - 1u);
+}
+/* Whether [base, base + bytes) lies in RAM's 128 MB or in the window. */
+static inline int nv2a_zeta_span_ok(uint32_t base, uint32_t bytes)
+{
+    if (base >= NV2A_RT_CONTIG_BASE)
+        return (uint64_t)base + bytes <= (uint64_t)NV2A_RT_CONTIG_BASE + NV2A_RT_CONTIG_SIZE;
+    return (uint64_t)base + bytes <= NV2A_RT_WINDOW;
 }
 
 /* SET_SURFACE_FORMAT's anti-aliasing mode (bits 15:12) as the factors the
@@ -483,6 +576,29 @@ static inline int nv2a_win_clip_pass(const struct nv2a_win_clip *w, uint32_t x, 
         if (x >= w->r[k][0] && x < w->r[k][2] && y >= w->r[k][1] && y < w->r[k][3])
             return w->mode == 1u;
     return w->mode != 1u;
+}
+
+/* The colour surface's size in guest pixels, what a backend makes its
+ * target at: a pitch surface's clip extent (clip_x + clip_w by clip_y +
+ * clip_h); a swizzled one's SET_SURFACE_FORMAT log2 width and height (bits
+ * 16-19, 24-27), whatever clip is left from before -- pbkit and the XDK set
+ * no clip for a swizzled surface, so a 640x480 one left from the frame
+ * buffer would make a 64x64 target ten times its size and its write-back
+ * would swizzle at the wrong size over the bytes after it (xemu's
+ * surface shape, Xermu 2557332c: the same rule; nxdk_pgraph_tests
+ * Surface_as_vertex_array SwizzledDiffuseArray). Draws are still scissored
+ * to the clip. A swizzled format with both logs 0 keeps the clip [guess:
+ * no title draws a 1x1 swizzled target]. */
+static inline void nv2a_surface_size(const struct nv2a_pb_gpu *g, uint32_t *w, uint32_t *h)
+{
+    uint32_t lw = (g->format >> 16) & 0xFu, lh = (g->format >> 24) & 0xFu;
+    if (((g->format >> 8) & 0xFu) == 2u && (lw || lh)) {
+        *w = 1u << lw;
+        *h = 1u << lh;
+        return;
+    }
+    *w = g->clip_x + g->clip_w;
+    *h = g->clip_y + g->clip_h;
 }
 
 /* What a draw may touch, in guest pixels at the surface's stored size,
@@ -662,6 +778,51 @@ static inline uint32_t nv2a_clear_pixel_mask(uint32_t surface_format, uint32_t p
          | ((param & 0x40u) ? b : 0) | ((param & 0x80u) ? a : 0);
 }
 
+/* A 32-bit colour surface's alpha byte in memory, SET_SURFACE_FORMAT
+ * colour format cfmt (nxdk_pgraph_tests Blend_surface DstAlpha_* /
+ * 1-DstAlpha_*, #395 [verified: the goldens' swatches fit these to the
+ * pixel: e.g. O1A7 under a written alpha 0x22 shows 0x91 = 0x80 | 0x22 >> 1]):
+ * X8R8G8B8_Z8 stores 0 and _O8 0xFF; X1A7R8G8B8 stores the alpha's top 7
+ * bits under a top bit of 0 (Z1) or 1 (O1); A8R8G8B8 the alpha. Read back
+ * (the blender's destination), the X8 forms are opaque and X1A7 gives its 7
+ * bits widened to 8 (0x40 reads 0x81). Other formats pass unchanged. */
+static inline uint32_t nv2a_px32_store(uint32_t cfmt, uint32_t argb)
+{
+    switch (cfmt & 0xFu) {
+    case 0x4: return argb & 0x00FFFFFFu;
+    case 0x5: return argb | 0xFF000000u;
+    case 0x6: return (argb & 0x00FFFFFFu) | ((argb >> 25) << 24);
+    case 0x7: return (argb & 0x00FFFFFFu) | ((argb >> 25) << 24) | 0x80000000u;
+    default:  return argb;
+    }
+}
+
+/* The GPU backends' colour keep mask (SET_COLOR_MASK as kept bits) on a
+ * surface of colour format cfmt: an X8R8G8B8 target (Z 4, O 5) keeps its
+ * alpha as cleared or seeded (0 or 0xFF, nv2a_clear_rgba / nv2a_px32_store),
+ * so a texture read of it sees the stored byte (Blend_surface DstAlpha_X_*
+ * [verified: the goldens' composites show alpha 0 for Z, 0xFF for O]).
+ * X1A7 is not done there: its image would need the stored 7 bits for a
+ * texture read and the widened alpha for blending [known failures]. */
+static inline uint32_t nv2a_color_keep_for_surface(uint32_t keep, uint32_t cfmt)
+{
+    return (cfmt & 0xFu) == 0x4 || (cfmt & 0xFu) == 0x5 ? keep | 0xFF000000u : keep;
+}
+
+static inline uint32_t nv2a_px32_load(uint32_t cfmt, uint32_t v)
+{
+    uint32_t a7;
+    switch (cfmt & 0xFu) {
+    case 0x4: case 0x5:
+        return v | 0xFF000000u;
+    case 0x6: case 0x7:
+        a7 = (v >> 24) & 0x7Fu;
+        return (v & 0x00FFFFFFu) | (((a7 << 1) | (a7 >> 6)) << 24);
+    default:
+        return v;
+    }
+}
+
 /* A host pixel (A8R8G8B8) as a 16-bit surface of colour code `cfmt` keeps it,
  * and back: G8B8 (0xA) its green and blue bytes, G high; X1R5G5B5 (1, 2)
  * 1:5:5:5, the X bit 0 for the Z1 code and 1 for the O1 one [guess: by their
@@ -698,6 +859,29 @@ static inline uint32_t nv2a_px16_unpack(uint32_t cfmt, uint16_t v)
     }
     b = ((v & 0x1Fu) * 527u + 23u) >> 6;
     return 0xFF000000u | (r << 16) | (g << 8) | b;
+}
+
+/* A 16-bit surface pixel as 0x00RRGGBB with each channel's bits shifted to
+ * the top of its byte and the low bits zero: the CPU rasteriser's blend
+ * reads and the frame dumps (RECOMP_FB_DUMP), which have always read R5G6B5
+ * this way. X1R5G5B5 (1, 2) as 1:5:5:5 and G8B8 (0xA) as its two bytes, as
+ * nv2a_px16_pack writes them; before, every 16-bit surface was read as
+ * R5G6B5, so Double-S.T.E.A.L 2's X1R5G5B5 back buffers dumped green and
+ * banded (red's low bit landed in green's top bit) [verified: DS2 film dump
+ * flip 180 re-read as 1:5:5:5 matches its window shot]. R5G6B5 and unknown
+ * codes are bit for bit what they were. */
+static inline uint32_t nv2a_px16_rgb(uint32_t cfmt, uint16_t v)
+{
+    switch (cfmt & 0xFu) {
+    case 0xA:
+        return ((uint32_t)(v >> 8) << 8) | (v & 0xFFu);
+    case 0x1: case 0x2:
+        return (((uint32_t)(v >> 10) & 0x1Fu) << 19) | (((uint32_t)(v >> 5) & 0x1Fu) << 11)
+             | ((uint32_t)(v & 0x1Fu) << 3);
+    default:
+        return (((uint32_t)(v >> 11) & 0x1Fu) << 19) | (((uint32_t)(v >> 5) & 0x3Fu) << 10)
+             | ((uint32_t)(v & 0x1Fu) << 3);
+    }
 }
 
 /* A CLEAR_SURFACE that clears every colour channel: one plain clear does.
@@ -848,18 +1032,20 @@ static inline int nv2a_tex_decode_texel(uint32_t fmt, const uint8_t *p,
     /* 4:2:2 packed YUV, two texels per four bytes: how a title hands over a
      * decoded video frame. The chroma pair is shared between an even texel
      * and the one after it, so the group is found by masking the bottom bit
-     * of the index. BT.601, the coefficients the D3D8 upload path uses. */
-    case 0x24:                                      /* YUY2 */
-    case 0x25: {                                    /* UYVY */
+     * of the index. Decoded raw, as the hardware samples it: red Y, green
+     * Cb, blue Cr, alpha 1 [verified: nxdk_pgraph_tests d1206d2
+     * color_space_convert_tests.cpp YUY2_OffVsOn / UYVY_OffVsOn, "R=Y, G=Cb,
+     * B=Cr ... not converted on fetch"; xemu ea019931cc texture.c]. The
+     * conversion to RGB is SET_CONTROL0's, after the final combiner
+     * (nv2a_csc_apply8); filtering and the combiners see YCbCr. */
+    case 0x24:                                      /* YUY2: Y0 Cb Y1 Cr */
+    case 0x25: {                                    /* UYVY: Cb Y0 Cr Y1 */
         uint32_t yoff = (fmt == 0x24) ? 0u : 1u;
         const uint8_t *g = p + (size_t)(u & ~1u) * 2;
-        int c  = (int)g[(u & 1u) ? 2 + yoff : yoff] - 16;
-        int cu = (int)g[1 - yoff] - 128;
-        int cv = (int)g[3 - yoff] - 128;
-        *argb = 0xFF000000u
-              | ((uint32_t)nv2a_clamp255((298 * c + 409 * cv + 128) >> 8) << 16)
-              | ((uint32_t)nv2a_clamp255((298 * c - 100 * cu - 208 * cv + 128) >> 8) << 8)
-              |  (uint32_t)nv2a_clamp255((298 * c + 516 * cu + 128) >> 8);
+        uint32_t y  = g[(u & 1u) ? 2 + yoff : yoff];
+        uint32_t cb = g[1 - yoff];
+        uint32_t cr = g[3 - yoff];
+        *argb = 0xFF000000u | (y << 16) | (cb << 8) | cr;
         return 1;
     }
 
@@ -944,6 +1130,7 @@ struct nv2a_stage {
      * width, height and depth are then the image in memory, the logical
      * texture at texel (4, 4, 4) of it. 0: no such border. */
     uint32_t inset_w, inset_h, inset_d;
+    uint32_t aniso;     /* CONTROL0 MAX_ANISOTROPY: 1, 2, 4 or 8 (nv2a_stage_aniso) */
 };
 
 /* A texture with its own border (FORMAT BORDER_SOURCE 0, swizzled or DXT)
@@ -1202,6 +1389,17 @@ void nv2a_vtx_gather(const struct nv2a_pb_draw *d, const int *slot, int nf4,
                      uint32_t lo, uint32_t count, const float (*inl)[4],
                      const uint8_t *mem, float *out);
 
+/* The guest bytes nv2a_vtx_gather reads for vertices lo .. lo + count - 1:
+ * the array inputs' ranges, those that meet as one (start in rlo[], length
+ * in rn[], at most nf4),
+ * physical (& 0x07FFFFFF); inline payloads and inputs that are off read no
+ * guest memory. A backend writes back what it holds over these first: a
+ * title may render into memory and draw from it as a vertex array
+ * (Splashdown's water grid; nxdk_pgraph_tests Surface_as_vertex_array).
+ * Returns the number of ranges. */
+int nv2a_vtx_ranges(const struct nv2a_pb_draw *d, const int *slot, int nf4,
+                    uint32_t lo, uint32_t count, uint32_t *rlo, uint32_t *rn);
+
 /* ------------------------------------------------------------------------ */
 /* Primitives and programs                                                   */
 /* ------------------------------------------------------------------------ */
@@ -1412,6 +1610,12 @@ uint32_t nv2a_prim_to_outline(uint32_t prim, const uint16_t *v, uint32_t n,
                               uint32_t base, const uint8_t *edge, int edge_all,
                               int points, const struct nv2a_outline_face *f, uint32_t *out);
 
+/* RECOMP_GPU_CPU_READS, a comma list: the WxH sizes in it (at most max; the
+ * renderers write such targets back at every flip), and whether "release" is
+ * in it (the executor writes a small target back before a semaphore release). */
+int nv2a_cpu_read_sizes(uint32_t (*size)[2], int max);
+int nv2a_cpu_reads_release(void);
+
 /* How a GPU renderer draws a batch under the polygon modes. cull is the
  * draw's culling (0 none, 1 back faces, 2 front faces), non_solid whether
  * the device draws polygons as lines and points (Vulkan fillModeNonSolid).
@@ -1586,6 +1790,37 @@ static inline uint32_t nv2a_stencil_op_from_gl(uint32_t gl)
     }
 }
 
+/* Whether a draw's stencil test can do anything: the test enabled with a
+ * function other than ALWAYS, or an op other than KEEP under a nonzero
+ * write mask. A test that is on but ALWAYS / KEEP, KEEP, KEEP neither
+ * rejects a fragment nor writes the buffer, so the draw does not touch the
+ * zeta at all: colour written into its bytes (Ed, Edd n Eddy's shadow-volume
+ * count, xemu #1010) survives (nxdk_pgraph_tests #412, Color_zeta_overlap
+ * ColorWriteIntoStencil). The backends bind the depth buffer for a draw
+ * only when this or the depth test says so. */
+static inline int nv2a_stencil_used(int enable, uint32_t func, uint32_t wmask,
+                                    const uint32_t op[3])
+{
+    if (!enable)
+        return 0;
+    if ((func & 7u) != NV2A_CMP_ALWAYS)
+        return 1;
+    return (wmask & 0xFFu)
+        && (nv2a_stencil_op_from_gl(op[0]) != NV2A_SOP_KEEP
+            || nv2a_stencil_op_from_gl(op[1]) != NV2A_SOP_KEEP
+            || nv2a_stencil_op_from_gl(op[2]) != NV2A_SOP_KEEP);
+}
+
+/* Whether a draw with that test can change the buffer. One that is used and
+ * keeps everything only reads it: the buffer is no newer than it was. */
+static inline int nv2a_stencil_writes(int used, uint32_t wmask, const uint32_t op[3])
+{
+    return used && (wmask & 0xFFu)
+        && (nv2a_stencil_op_from_gl(op[0]) != NV2A_SOP_KEEP
+            || nv2a_stencil_op_from_gl(op[1]) != NV2A_SOP_KEEP
+            || nv2a_stencil_op_from_gl(op[2]) != NV2A_SOP_KEEP);
+}
+
 /* The stencil value op makes of v (before the write mask). */
 static inline uint32_t nv2a_stencil_op_apply(uint32_t op, uint32_t v,
                                              uint32_t ref)
@@ -1642,6 +1877,101 @@ static inline int nv2a_tex_perspective(uint32_t control0)
 {
     return (control0 & NV2A_CONTROL0_TEX_PERSPECTIVE) != 0;
 }
+/* SET_CONTROL0 bits 31:28, COLOR_SPACE_CONVERT: 0 none, 1 CrYCb to RGB
+ * (BT.601 studio swing), 2 the full-range form [verified: xemu ea019931cc
+ * nv2a_regs.h NV097_SET_CONTROL0_COLOR_SPACE_CONVERT 0xF0000000, values 0..2,
+ * which it asserts; a title sets it through
+ * the D3DRS_YUVENABLE render state when it draws
+ * a film from a YUV surface]. It converts the pixel the final combiner
+ * (fog included) made, red Y, green Cb, blue Cr, into RGB, before the alpha
+ * test and blending, alpha untouched, textured or not [verified:
+ * nxdk_pgraph_tests d1206d2 Diffuse_OffVsOn, PipelineOrder_FogBlendAlpha].
+ * 3..15 are not known (xemu asserts): taken as none [guess]. */
+#define NV2A_CONTROL0_CSC_SHIFT 28
+static inline int nv2a_csc_mode(uint32_t control0)
+{
+    uint32_t m = control0 >> NV2A_CONTROL0_CSC_SHIFT;
+    return m == 1u || m == 2u ? (int)m : 0;
+}
+
+/* The conversion of one 8-bit pixel, in place: c[0] Y, c[1] Cb, c[2] Cr in,
+ * R, G, B out. Fixed point in 1/256, fitted to the hardware frames
+ * (tests/hw_goldens/golden/Color_space_convert, nxdk_pgraph_tests_golden_results
+ * 91ff0b66): each channel a minimax fit, exact on the neutral (grey) swatches,
+ * over the swatches of Diffuse_OffVsOn, FullRangeCrYCb and the test's stated
+ * values [verified: R and B of mode 1 exact on all 11 points, G within 1;
+ * mode 2 within 1, G within 2; the hardware's internal form is not known, a
+ * linear 8-bit model fits no channel's G exactly]. BT.601's 298/409/100/
+ * 208/516 is 3-4 off in green. The GLSL (D3D8_GLSL_CSC) is the same integer
+ * sums. A negative sum is 0 (no shift of a negative number). */
+static inline void nv2a_csc_apply8(int mode, uint8_t c[3])
+{
+    int y = c[0], cb = (int)c[1] - 128, cr = (int)c[2] - 128, v[3], k;
+    if (mode == 1) {
+        int l = 298 * (y - 16);
+        v[0] = l - 3 * cb + 408 * cr - 176;
+        v[1] = l - 96 * cb - 205 * cr + 208;
+        v[2] = l + 516 * cb + cr - 226;
+    } else if (mode == 2) {
+        int l = y << 8;
+        v[0] = l - cb + 358 * cr;
+        v[1] = l - 88 * cb - 182 * cr + 188;
+        v[2] = l + 455 * cb + cr;
+    } else {
+        return;
+    }
+    for (k = 0; k < 3; k++)
+        c[k] = v[k] <= 0 ? 0u : v[k] >= 255 * 256 ? 255u : (uint8_t)(v[k] >> 8);
+}
+
+/* nv2a_csc_apply8 on a float pixel (red, green, blue in 0..1, alpha kept):
+ * each channel first to 8 bits, as the combiner hands it on. */
+static inline void nv2a_csc_apply(int mode, float col[4])
+{
+    uint8_t c[3];
+    int k;
+    if (!mode)
+        return;
+    for (k = 0; k < 3; k++) {
+        float f = col[k] < 0.0f ? 0.0f : col[k] > 1.0f ? 1.0f : col[k];
+        c[k] = (uint8_t)(f * 255.0f + 0.5f);
+    }
+    nv2a_csc_apply8(mode, c);
+    for (k = 0; k < 3; k++)
+        col[k] = (float)c[k] / 255.0f;
+}
+
+/* nv2a_csc_apply8 on an A8R8G8B8 pixel. */
+static inline uint32_t nv2a_csc_argb(int mode, uint32_t argb)
+{
+    uint8_t c[3];
+    if (!mode)
+        return argb;
+    c[0] = (uint8_t)(argb >> 16); c[1] = (uint8_t)(argb >> 8); c[2] = (uint8_t)argb;
+    nv2a_csc_apply8(mode, c);
+    return (argb & 0xFF000000u) | ((uint32_t)c[0] << 16) | ((uint32_t)c[1] << 8) | c[2];
+}
+
+/* The frozen renderers (D3D11, Metal; ANTBOX.md "Renderer: Vulkan only")
+ * keep the conversion at decode they had before CONTROL0's was modelled: a
+ * decoded YUY2 / UYVY texel (raw, nv2a_tex_decode_texel) to RGB, BT.601
+ * studio swing, as the D3D8 upload path does. n texels in place. */
+static inline void nv2a_tex_yuv_legacy_rgb(uint32_t fmt, uint32_t *argb, size_t n)
+{
+    size_t i;
+    if (fmt != 0x24 && fmt != 0x25)
+        return;
+    for (i = 0; i < n; i++) {
+        int c  = (int)((argb[i] >> 16) & 0xFFu) - 16;
+        int cu = (int)((argb[i] >> 8) & 0xFFu) - 128;
+        int cv = (int)(argb[i] & 0xFFu) - 128;
+        argb[i] = 0xFF000000u
+                | ((uint32_t)nv2a_clamp255((298 * c + 409 * cv + 128) >> 8) << 16)
+                | ((uint32_t)nv2a_clamp255((298 * c - 100 * cu - 208 * cv + 128) >> 8) << 8)
+                |  (uint32_t)nv2a_clamp255((298 * c + 516 * cu + 128) >> 8);
+    }
+}
+
 #define NV2A_ZMAX_F16 511.9375f
 #define NV2A_ZMAX_F24 1.0e30f
 
@@ -1671,6 +2001,15 @@ static inline float nv2a_zmax_c0(uint32_t surface_format, uint32_t control0)
     if (!(control0 & NV2A_CONTROL0_Z_FLOAT))
         return nv2a_zmax(surface_format);
     return ((surface_format >> 4) & 0xF) == 1 ? NV2A_ZMAX_F16 : NV2A_ZMAX_F24;
+}
+
+/* A depth in [0, 1] as a 24-bit word. In float, as ever, but for the far
+ * plane: 16777215.0f + 0.5f is 2^24, which was stored as depth 0
+ * (hw_goldens wbuf_* on cpu). */
+static inline uint32_t nv2a_depth_d24(float f)
+{
+    const uint32_t v = (uint32_t)(f * 16777215.0f + 0.5f);
+    return v > 0xFFFFFFu ? 0xFFFFFFu : v;
 }
 
 static inline float nv2a_zclear_depth_c0(uint32_t surface_format, uint32_t control0,
@@ -1703,6 +2042,22 @@ void nv2a_zeta_encode(uint8_t *mem, uint32_t format, uint32_t control0, uint32_t
  * (a fresh allocation), which a new depth buffer does not take as its
  * depths (nv2a_zeta_seed_wanted) [guess]. */
 int nv2a_zeta_blank(const uint8_t *mem, uint32_t n);
+
+/* Whether a depth buffer kept as (format, control0, pitch) is another one to
+ * the title now: Z16 against Z24S8, float against fixed depths, or, linear,
+ * the pitch. The rest of SET_SURFACE_FORMAT is the colour's. Ask it only of a
+ * clear or a draw that uses depth or stencil: without, the zeta field follows
+ * the colour format. Said, the first few times. RECOMP_DEBUG=zeta_relayout=0:
+ * never, the buffer keeps the layout it was made with, as before 2026-12-23. */
+int nv2a_zeta_relayout(uint32_t zeta, uint32_t format, uint32_t control0, uint32_t pitch,
+                       uint32_t format_now, uint32_t control0_now, uint32_t pitch_now);
+
+/* Whether a CLEAR_SURFACE (param) clears all a zeta of SET_SURFACE_FORMAT
+ * `format` holds: depth and stencil, or Z16's depth, which has no stencil. */
+static inline int nv2a_zclear_whole(uint32_t format, uint32_t param)
+{
+    return (param & 3u) == 3u || ((param & 1u) && ((format >> 4) & 0xFu) == 1u);
+}
 
 /* RECOMP_DEBUG=wbuf_earlyz=1 (branch surfsync; maxiumpro ac7a552's idea,
  * MIT): the W-buffer with early-Z kept on, Vulkan and native. Today a
@@ -1800,6 +2155,43 @@ static inline int nv2a_stipple_pass(const uint32_t pat[32], uint32_t x, uint32_t
     return (int)((w >> ((x & ~7u) | (7u - (x & 7u)))) & 1u);
 }
 
+/* SET_LOGIC_OP's 16 operations on a source and destination word, bit by
+ * bit (op: the GL code's low nibble, 0 CLEAR .. 15 SET, GL's and VkLogicOp's
+ * order). The Logic_op hardware goldens give every one on A8R8G8B8 with
+ * src F0CCAA over 000000, FFFFFF, 3C0F55, 9933CC and 202020. */
+static inline uint32_t nv2a_logic_op(uint32_t op, uint32_t s, uint32_t d)
+{
+    switch (op & 0xFu) {
+    case 0x0: return 0;
+    case 0x1: return s & d;
+    case 0x2: return s & ~d;
+    case 0x3: return s;
+    case 0x4: return ~s & d;
+    case 0x5: return d;
+    case 0x6: return s ^ d;
+    case 0x7: return s | d;
+    case 0x8: return ~(s | d);
+    case 0x9: return ~(s ^ d);
+    case 0xA: return ~d;
+    case 0xB: return s | ~d;
+    case 0xC: return ~s;
+    case 0xD: return ~s | d;
+    case 0xE: return ~(s & d);
+    default:  return 0xFFFFFFFFu;
+    }
+}
+
+/* Word 0 of a GPU backend's pipeline key's blend state: bit 0 blending on,
+ * bit 1 a logic op on (which replaces blending, so bit 0 is then clear),
+ * bits 4-7 the op. One word, so a pipeline cache on disk keeps its layout. */
+static inline uint32_t nv2a_blend_key0(uint32_t blend_enable, uint32_t logic_enable,
+                                       uint32_t logic_op)
+{
+    if (logic_enable)
+        return 2u | (logic_op & 0xFu) << 4;
+    return blend_enable ? 1u : 0u;
+}
+
 /* Blend factors (SET_BLEND_FUNC_SFACTOR / DFACTOR take GL's codes). */
 enum nv2a_blend {
     NV2A_BF_ZERO = 0, NV2A_BF_ONE,
@@ -1833,6 +2225,38 @@ static inline uint32_t nv2a_blend_from_gl(uint32_t gl)
     case 0x8004: return NV2A_BF_INV_CONST_ALPHA;
     default:     return NV2A_BF_UNKNOWN;
     }
+}
+
+/* A GL blend factor as the blender sees it on a surface of SET_SURFACE_FORMAT
+ * colour format `surface_format`: a surface with no alpha of its own --
+ * X1R5G5B5 (Z, O), R5G6B5, X8R8G8B8 (Z, O), B8, G8B8 -- reads a
+ * destination alpha of 1, whatever its top byte holds, so DST_ALPHA is ONE
+ * and ONE_MINUS_DST_ALPHA is ZERO there; X1A7R8G8B8 and A8R8G8B8 read the
+ * alpha drawn (nxdk_pgraph_tests Blend_surface DstAlpha_* / 1-DstAlpha_*,
+ * #395 [verified: the goldens: the X and R5G6B5 swatches all white under
+ * DstAlpha, the X1A7 ones scale with the background's alpha]). The GPU
+ * targets are BGRA8 whatever the format, and blended against the image's
+ * own alpha before. */
+static inline uint32_t nv2a_blend_gl_for_surface(uint32_t gl, uint32_t surface_format)
+{
+    switch (surface_format & 0xFu) {
+    case 0x6: case 0x7: case 0x8:
+        return gl;
+    default:
+        return gl == 0x0304u ? 0x0001u : gl == 0x0305u ? 0x0000u : gl;
+    }
+}
+
+/* The factor the GPU backends blend with for equation eq: ONE for the
+ * signed equations (0xF005 / 0xF006), which ignore the factors (as
+ * nv2a_pb_exec.c blend_eq); there the source is added or subtracted as an
+ * unsigned byte, right for source bytes below 0x80 only: a UNORM blender
+ * has no signed source [guess: no extension for it on Vulkan]. */
+static inline uint32_t nv2a_blend_gl_for_draw(uint32_t gl, uint32_t surface_format, uint32_t eq)
+{
+    if (eq == 0xF005u || eq == 0xF006u)
+        return 0x0001u;
+    return nv2a_blend_gl_for_surface(gl, surface_format);
 }
 
 /* The factor as used on the alpha channel: a _COLOR factor reads alpha. */
@@ -2103,6 +2527,7 @@ struct nv2a_occ {
      * is samples, N*N of them per guest pixel, so it is divided back. */
     unsigned scale;
     unsigned scale_x2;          /* in halves when set (nv2a_occ_set_scale_x2), else `scale` */
+    double   area;              /* host samples per guest pixel when not 0: an exact size's */
 };
 
 void nv2a_occ_init(struct nv2a_occ *o, const struct nv2a_occ_ops *ops,
@@ -2153,15 +2578,103 @@ struct nv2a_host_opts {
      * is 1.5 (render_scale is 1 then), for a backend that sizes in halves
      * (Vulkan). */
     unsigned render_scale_half;
+    /* render.scale as a size ("1080p", "1920x1080", "screen"), for a backend
+     * that sizes by nv2a_host_size_x2 (Vulkan); render_scale is then the
+     * whole step for the others. render_h lines, render_w 0: the width the
+     * picture's shape gives. render_screen: the display's size. */
+    unsigned render_w, render_h;
+    int      render_screen;
 };
 
-/* RECOMP_GFX_ANISO: the anisotropic filtering level the Metal and Vulkan
- * samplers ask for, 1 (off), 2, 4, 8 or 16. Only a mipmapped sampler with a
- * linear minification filter gets it, never a point-filtered one or a
- * render-target read (the backends' sampler()), and the sampler caches key on
- * the level, so a change while running reaches the next draw. */
+/* render.scale's text as a size: 1 and the fields above set, 0 when it is
+ * none (a factor, or not understood). */
+int nv2a_host_parse_size(const char *s, struct nv2a_host_opts *o);
+/* The size the title draws its picture at on the console, which an exact
+ * size is a multiple of (640x480 until told), and the display's, for
+ * "screen". Taken into account until the first render target is made. */
+void nv2a_host_base_size(unsigned w, unsigned h);
+/* A title's own answer wins over the fixed size: asked by the settings rows
+ * each time, and once by the renderer, at its first target. */
+void nv2a_host_base_size_fn(void (*fn)(int *w, int *h));
+void nv2a_host_base(unsigned *w, unsigned *h);
+/* The part of that frame the title draws in, for one that keeps to the TV's
+ * safe area and is shown with present.crop = "clip": the frame is made larger
+ * so that this part has the size asked for. The overscan crop is allowed for
+ * without it. Asked once, with the base size. */
+void nv2a_host_shown_size_fn(void (*fn)(int *w, int *h));
+void nv2a_host_screen_size(unsigned w, unsigned h);
+/* Host pixels per guest pixel across and down, not whole at an exact size.
+ * They differ for a widescreen picture in a 640x480 frame: 1920x1080 is
+ * 3 across and 2.25 down. A square surface (a cube's face, a shadow map) is
+ * no picture and stays square: nv2a_host_size_x2 gives it the scale down
+ * both ways. */
+void nv2a_host_scale_xy(double *x, double *y);
+/* Where guest edge a of a surface b across falls in its f host pixels: the
+ * first pixel whose centre is at or past it, as the card draws a shape that
+ * ends there. The scissor, the clears and the present's crop all use it: each
+ * rounded its own way, a frame showed a line at its edge that nothing drew
+ * (1280 at 1422: 1216 is 1350.9). Whole and half steps are as rounded down. */
+static inline uint32_t nv2a_host_edge(uint32_t a, uint32_t f, uint32_t b)
+{
+    return (uint32_t)((2u * (uint64_t)a * f + b - 1u) / (2u * (uint64_t)b));
+}
+/* The picture size `scale_text` (render.scale's text) gives at an enum
+ * nv2a_present_aspect, -1 this session's, for a menu: 0 when it is not a size. */
+int nv2a_host_size_of(const char *scale_text, int aspect, unsigned *w, unsigned *h);
+
+/* RECOMP_GFX_ANISO: the anisotropic filtering level asked for in place of the
+ * title's, 2, 4, 8 or 16; 1 (off, the default): none asked for, the title's
+ * own stands (nv2a_stage_aniso). Only a mipmapped sampler with a linear
+ * minification filter gets it, never a point-filtered one or a render-target
+ * read (the backends' sampler()), and the sampler caches key on the level, so
+ * a change while running reaches the next draw. */
 int  nv2a_host_aniso(void);
 void nv2a_host_set_aniso(int level);
+
+/* The anisotropy a stage is sampled with, 1 for none: RECOMP_GFX_ANISO's when
+ * it asks for one and the stage is `eligible` (mipmapped, minified linearly),
+ * else the title's own (SET_TEXTURE_CONTROL0's MAX_ANISOTROPY), which the
+ * console applies whatever the filter, with one level or many [verified:
+ * hw_goldens aniso_Anisotropy-2/4/8, a point-sampled one-level floor].
+ * RECOMP_GFX_ANISO=none: neither. */
+uint32_t nv2a_stage_aniso(const struct nv2a_stage *t, int eligible);
+
+/* The console cuts a tent filter's weights to 1/256ths, floor(256 f) / 256
+ * [verified: hw_goldens csc_YUY2_FilterPreConvert, a ramp of 146 pixels; the
+ * filtered value itself is rounded to nearest]. The 1/64 keeps a coordinate
+ * that is a texel centre but for its rounding on it. */
+static inline float nv2a_tent_weight(float f)
+{
+    return floorf(f * 256.0f + 1.0f / 64.0f) * (1.0f / 256.0f);
+}
+
+/* The same for a host sampler, which rounds to the nearest 1/256th: how far
+ * to move a normalised coordinate of a texture `size` texels wide, just under
+ * half a step down (exact texel centres and midpoints stay). Only for a stage
+ * linear both ways (nv2a_stage_tent): a point sample must not move. A
+ * smaller mip level gets less of it (`size` is level 0's), so its weights
+ * stay nearer the host's rounding. */
+static inline float nv2a_tent_shift(uint32_t size)
+{
+    return size ? -0.48f / 256.0f / (float)size : 0.0f;
+}
+int nv2a_stage_tent(const struct nv2a_stage *t);
+
+/* A W-buffered triangle's polygon offset slope, |dw| from one pixel to the
+ * next along the steeper axis, for SET_POLYGON_OFFSET_SCALE_FACTOR to
+ * multiply. w is not linear on the screen, so the slope depends on where it is
+ * taken; the console takes it once a triangle, in the first 4x4 block it
+ * covers inside the clip (the top one, then the leftmost), between its last
+ * two rows (columns), or its first two rows where the block's left half is
+ * outside [measured: nxdk_pgraph_tests_golden_results W_buffering
+ * WBuf24D_{FloorQuad,RoofQuad,TriH}_V1_ZB{0,1}_ZS1, to 2 units in 113383.
+ * Some vertex orders take it further along: WallQuad's second triangle and
+ * TriV are 9-10% off, not modelled]. x, y are screen pixels and w the
+ * perspective w of its corners (w may be negative: x w, y w, w is the
+ * homogeneous corner); clip (x0, y0, x1, y1), end exclusive. 0 when nothing is
+ * covered. */
+float nv2a_wbuf_slope(const float x[3], const float y[3], const float w[3],
+                      const uint32_t clip[4]);
 
 /* RECOMP_GFX_LOD_BIAS: an extra mip LOD bias for mipmapped textures, added
  * to the title's own (the per-draw texture-bias constant both backends hand
@@ -2189,6 +2702,10 @@ void  nv2a_host_set_lod_bias(int mode, float value);
 #define NV2A_HDR_PAPER_DEFAULT 200.0
 int   nv2a_host_hdr(void);                 /* asked for (setting or debug) */
 int   nv2a_host_hdr_active(void);          /* asked for and possible */
+/* The renderer that draws has no HDR (the native one): nv2a_host_hdr_active
+ * and nv2a_host_hdr_potential say no from here on, so the window stays SDR
+ * and the settings do not offer it. The saved setting is kept. */
+void  nv2a_host_hdr_unavailable(void);
 void  nv2a_host_set_hdr(int on);
 void  nv2a_host_set_hdr_levels(int which, float peak, float paper, float hud);
 void  nv2a_host_hdr_levels(float *peak_nits, float *paper_nits, float *hud_nits);
@@ -2264,13 +2781,22 @@ void nv2a_resample_nearest32(const uint8_t *src, uint32_t src_pitch, uint32_t sw
  * a few host texels of each title texel and skip the rest, so the result
  * is coarser than 1x and flickers as the picture moves. A draw that reads
  * a scaled target (host size above guest size) into a target smaller than
- * it in guest pixels (not larger on either side, smaller on one) reads
+ * it in guest pixels (not larger on either side, well smaller on one) reads
  * instead an area-averaged copy of it at its guest size: the 1x texels,
  * sampled at host-pixel positions. Same-size passes (a blur in place, a
  * self copy) and enlargements keep the host-size texture. At 1x nothing is
- * scaled and nothing changes. */
-int nv2a_rt_reduce_draw(uint32_t src_w, uint32_t src_h, uint32_t src_hw, uint32_t src_hh,
-                        uint32_t dst_w, uint32_t dst_h);
+ * scaled and nothing changes.
+ *
+ * An anti-aliased source (src_format, its SET_SURFACE_FORMAT) counts at its
+ * 1x size: the title's own resolve, 1280x480 into 640x480, is a same-size
+ * pass. Taken as a reduction it cut the whole 3D scene back to the console's
+ * size at every render scale (Test Drive: Eve of Destruction).
+ *
+ * And it takes a third off at least one side: a scene fitted to the frame
+ * (Double-S.T.E.A.L. 2's 640x576 into 640x480) skips no texels, and as a
+ * reduction it lost its resolution the same way. */
+int nv2a_rt_reduce_draw(uint32_t src_format, uint32_t src_w, uint32_t src_h,
+                        uint32_t src_hw, uint32_t src_hh, uint32_t dst_w, uint32_t dst_h);
 /* RECOMP_DEBUG=rt_reduce=0 turns it off; rt_reduce_ab=n on for n flips,
  * off for n (one line on each change). `flips`: the backend's flip count. */
 int nv2a_rt_reduce_on(uint32_t flips);
@@ -2384,6 +2910,11 @@ uint32_t nv2a_present_width(uint32_t src_w, uint32_t src_h);
  * into dst (w x h). */
 void nv2a_upscale_nearest32(const uint8_t *src, uint32_t src_pitch, uint32_t w, uint32_t h,
                             unsigned n, uint8_t *dst, uint32_t dst_pitch);
+/* hw x hh BGRA8 to w x h, each pixel the rounded average of the host pixels
+ * [x * hw / w, (x + 1) * hw / w) by the same down: nv2a_downscale_box32 where
+ * the scale is whole. */
+void nv2a_downscale_area32(const uint8_t *src, uint32_t src_pitch, uint32_t hw, uint32_t hh,
+                           uint8_t *dst, uint32_t dst_pitch, uint32_t w, uint32_t h);
 void nv2a_downscale_box32(const uint8_t *src, uint32_t src_pitch, uint32_t w, uint32_t h,
                           unsigned n, uint8_t *dst, uint32_t dst_pitch);
 

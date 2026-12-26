@@ -1,6 +1,6 @@
 # The lockstep gate: does the game's core still do the same thing?
 
-Ant's rule: a game's core (logic, physics, timing) must always match exactly;
+The maintainer's rule: a game's core (logic, physics, timing) must always match exactly;
 only the visuals change. Frame dumps show what the screen did, not what the
 game did. This gate checks the game itself, tick by tick: a run under a fixed
 clock and a scripted pad writes a hash of the title's state at every vblank,

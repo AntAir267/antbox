@@ -642,6 +642,7 @@ VOID __stdcall xbox_RtlLeaveCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
         InterlockedIncrement(&g_cs_leaves);
         crt_lock_trace("drop", CriticalSection);
         xbox_cs_clear_owner(cs);
+        xbox_CpuSignalBegin((HANDLE)cs);
         LeaveCriticalSection(cs);
         xbox_cs_done(cs);
         xbox_CpuSignalled((HANDLE)cs, 1, 1);   /* cpu=one; EVENT_INCREMENT, assumed */

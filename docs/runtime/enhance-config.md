@@ -115,7 +115,7 @@ the stock settings.
 | `present.crop` | string | `"off"`, `"clip"`: the window shows only the part of each frame the title's draws are clipped to (an HD picture kept inside the TV-safe area) | `"off"` | `RECOMP_PRESENT_CROP` |
 | `system.language` | string | the dashboard's language the title reads: `"english"`, `"japanese"`, `"german"`, `"french"`, `"spanish"`, `"italian"`, `"korean"`, `"chinese"`, `"portuguese"` | `"english"` | `RECOMP_LANGUAGE` |
 | `present.filter` | string | `"nearest"`, `"linear"`, `"integer"` | `"nearest"` | `RECOMP_PRESENT_FILTER` |
-| `graphics.aniso` | string | anisotropic filtering of mipmapped, linearly minified textures: `"off"`, `"2"`, `"4"`, `"8"`, `"16"` (clamped to the device's limit; Metal, Vulkan) | `"off"` | `RECOMP_GFX_ANISO` |
+| `graphics.aniso` | string | anisotropic filtering of mipmapped, linearly minified textures: `"off"` (the game's own setting, which the console applies whatever the filter), `"2"`, `"4"`, `"8"`, `"16"` in its place, `"none"` (not the game's either) (clamped to the device's limit; Metal without the game's own) | `"off"` | `RECOMP_GFX_ANISO` |
 | `graphics.aa` | string | post-process anti-aliasing at the game's resolution, before the scale to the window: `"off"`, `"fxaa"`, `"smaa"` (Metal, Vulkan windows) | `"off"` | `RECOMP_GFX_AA` |
 | `present.aspect` | string | the window's frame shape: `"auto"`, `"frame"`, `"4:3"`, `"16:9"` | `"auto"` | `RECOMP_PRESENT_ASPECT` |
 | `present.fullscreen` | bool | borderless fullscreen at start | `false` | `RECOMP_PRESENT_FULLSCREEN` |

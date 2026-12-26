@@ -79,6 +79,7 @@ enum {
 #define NV_PAPU_SECTL                                       0x2000
 #define NV_PAPU_SECTL_XCNTMODE                              0x18
 #define NV_PAPU_SECTL_XCNTMODE_OFF                          0x00
+#define NV_PAPU_SECTL_XCNTMODE_ON                           0x08
 #define NV_PAPU_TVL2D                                       0x2054
 #define NV_PAPU_TVL3D                                       0x2060
 #define NV_PAPU_TVLMP                                       0x206C
@@ -90,6 +91,9 @@ enum {
 /* ---- Front-end methods (offsets in the PIO window) -------------------- */
 #define NV1BA0_NOTIFICATION_STATUS_DONE_SUCCESS             0x01
 #define NV1BA0_PIO_FREE                                     0x10
+#define NV1BA0_PIO_SYNC                                     0x0104
+#define NV1BA0_PIO_SYNC_NOTIFY                              2
+#define NV1BA0_PIO_LIST_PROCESSING                          0x010C
 #define NV1BA0_PIO_SET_ANTECEDENT_VOICE                     0x0120
 #define NV1BA0_PIO_SET_ANTECEDENT_VOICE_LIST_INHERIT        0x00
 #define NV1BA0_PIO_SET_CURRENT_HRTF_ENTRY                   0x0160

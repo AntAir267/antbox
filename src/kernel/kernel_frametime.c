@@ -67,6 +67,21 @@
  *                      through from one it sat out, blocked or descheduled
  *                      (Windows: QueryThreadCycleTime over the TSC's rate,
  *                      GetThreadTimes there moves in 15.6 ms steps)
+ *   steps, idle_gwait, idle_grun, wait_va
+ *                      picture steps, the executor's idle split and the
+ *                      guest address it waited at
+ *   dump               frame dumps written in the frame (RECOMP_FB_DUMP's
+ *                      report and fb_dump_flips dumps, fb_dump_at): each
+ *                      is a GPU sync and a readback (~27 ms on the Deck),
+ *                      so a frame with dump > 0 is not the title's own
+ *                      time; analyses skip it. Last, so readers by column
+ *                      name (csv.DictReader) and by position both still
+ *                      work.
+ *
+ * Timing runs want dumps off: with frametime on and any dump setting set
+ * (RECOMP_FB_DUMP, RECOMP_FB_DUMP_AT, RECOMP_FB_DUMP_FLIPS; RECOMP_PB_REPORT_MS
+ * makes the report's dumps more often; RECOMP_WINDOW_SHOT reads the window
+ * back), one [FRAMETIME] WARNING line at startup names them.
  *
  * RECOMP_TRACE=frametime_us=0 starts no sampler: the executor's columns
  * only (ex_*, cpu_proc), with no thread stopped 2000 times a second, for a
@@ -136,6 +151,7 @@ typedef struct {
 } FtFunc;
 
 static int s_state = -1;            /* -1 unread, 0 off, 1 on */
+static volatile LONG s_dumps;        /* dumps since the last line */
 static FILE *s_out;
 static uint32_t *s_fcount;          /* samples a lifted function (func_count) */
 static uint64_t  s_fsamples;
@@ -422,13 +438,43 @@ static int bucket_of_pc(uintptr_t pc)
 
 /* From a sampled thread's signal handler on Linux, so atomics and no allocation:
  * the table is made with the function table (build_table). */
+/* And by host pc, every running sample of a guest thread (lifted code and the
+ * host code it calls alike; not through func_of_pc, so a function table built
+ * short costs nothing here), for a line-level profile where perf is not
+ * allowed (perf_event_paranoid > 2, as on Ubuntu): <file>.pcs at
+ * the exit, each pc as module+offset with its samples, for `addr2line -i -f
+ * -e BIN` (tools/perf/pcs_lines.py). A fixed open-addressed table filled with
+ * compare-and-swap, so a signal handler can use it; a pc that finds the table
+ * full is counted as dropped. */
+#define FT_PCS 32768
+typedef struct { uintptr_t pc; uint32_t n; } FtPc;
+static FtPc s_pcs[FT_PCS];
+static uint32_t s_pcs_dropped;
+
+static void pc_count(uintptr_t pc)
+{
+    size_t h = (size_t)((pc * 0x9E3779B97F4A7C15ull) >> 49) & (FT_PCS - 1), k;
+    for (k = 0; k < 64; k++, h = (h + 1) & (FT_PCS - 1)) {
+        uintptr_t cur = __atomic_load_n(&s_pcs[h].pc, __ATOMIC_RELAXED), zero = 0;
+        if (cur == pc || (cur == 0 && (__atomic_compare_exchange_n(&s_pcs[h].pc, &zero, pc,
+                0, __ATOMIC_RELAXED, __ATOMIC_RELAXED) || zero == pc))) {
+            __atomic_add_fetch(&s_pcs[h].n, 1, __ATOMIC_RELAXED);
+            return;
+        }
+    }
+    __atomic_add_fetch(&s_pcs_dropped, 1, __ATOMIC_RELAXED);
+}
+
 static void func_count(uintptr_t pc)
 {
     long i;
     __atomic_add_fetch(&s_fsamples, 1, __ATOMIC_RELAXED);
+    pc_count(pc);
     if (s_fcount && (i = func_of_pc(pc)) >= 0)
         __atomic_add_fetch(&s_fcount[i], 1, __ATOMIC_RELAXED);
 }
+
+static void pcs_write(void);
 
 static char s_funcs_path[1100];
 
@@ -438,14 +484,26 @@ static int cmp_count_desc(const void *a, const void *b)
     return x < y ? 1 : x > y ? -1 : 0;
 }
 
-static void funcs_write(void)
+static void funcs_write_(int last)
 {
     static const char *const bn[] = { "game", "d3d", "xdk", "spin", "host", "wait", "io" };
     size_t *ord, i, n = 0;
     FILE *f;
 
+#if !defined(_WIN32)
+    /* At exit the profile thread may be writing, or about to: one at a time,
+     * and nothing after the exit's own write (it would be cut off half done). */
+    static pthread_mutex_t mx = PTHREAD_MUTEX_INITIALIZER;
+    static int done;
+    pthread_mutex_lock(&mx);
+    if (done)
+        goto out;
+    done = last;
+#else
+    (void)last;
+#endif
     if (!s_fcount || !s_fsamples || !s_funcs_path[0] || !(f = fopen(s_funcs_path, "w")))
-        return;
+        goto out;
     ord = (size_t *)malloc(s_nfuncs * sizeof *ord);
     if (ord) {
         for (i = 0; i < s_nfuncs; i++)
@@ -461,7 +519,75 @@ static void funcs_write(void)
         free(ord);
     }
     fclose(f);
+    pcs_write();
+out:;
+#if !defined(_WIN32)
+    pthread_mutex_unlock(&mx);
+#endif
 }
+
+static void funcs_write(void) { funcs_write_(0); }
+static void funcs_exit(void)  { funcs_write_(1); }
+
+/* The rewrite every 1024 flips (xbox_FrametimeFlip) is asked for by the
+ * executor and done by a thread of its own. Done on the executor it was a
+ * stall of the frame being timed: 170-690 ms on the Steam Deck in Maximum
+ * Chase, growing with the pcs seen [verified: 2026-12-22, every stall
+ * at flip % 1024 == 1, all of it ex_cpu outside the draws]. */
+#if !defined(_WIN32)
+static pthread_mutex_t s_prof_mx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  s_prof_cv = PTHREAD_COND_INITIALIZER;
+static int s_prof_up, s_prof_want;
+
+static void *prof_writer(void *p)
+{
+    (void)p;
+#if defined(__linux__)
+    {
+        /* Made by a guest thread it would inherit the guest core's pin. */
+        cpu_set_t all;
+        int c;
+        CPU_ZERO(&all);
+        for (c = 0; c < CPU_SETSIZE; c++)
+            CPU_SET(c, &all);
+        sched_setaffinity(0, sizeof all, &all);
+    }
+#endif
+    for (;;) {
+        pthread_mutex_lock(&s_prof_mx);
+        while (!s_prof_want)
+            pthread_cond_wait(&s_prof_cv, &s_prof_mx);
+        s_prof_want = 0;
+        pthread_mutex_unlock(&s_prof_mx);
+        funcs_write();
+    }
+    return NULL;
+}
+
+static void prof_start(void)
+{
+    pthread_t th;
+    if (pthread_create(&th, NULL, prof_writer, NULL) != 0)
+        return;                 /* prof_ask writes itself, then */
+    pthread_detach(th);
+    s_prof_up = 1;
+}
+
+static void prof_ask(void)
+{
+    if (!s_prof_up) {
+        funcs_write();
+        return;
+    }
+    pthread_mutex_lock(&s_prof_mx);
+    s_prof_want = 1;
+    pthread_cond_signal(&s_prof_cv);
+    pthread_mutex_unlock(&s_prof_mx);
+}
+#else
+static void prof_start(void) { }
+static void prof_ask(void) { funcs_write(); }   /* no .pcs lookups there: cheap */
+#endif
 
 static void sample_once(void)
 {
@@ -655,6 +781,45 @@ static void *sampler_main(void *p)
 }
 #endif
 
+/* Frame dumps cost a GPU sync and a readback each: say so once when a
+ * frametime run has them on. */
+static void dump_warning(void)
+{
+    static const struct { int id; const char *name; } knobs[] = {
+        { RENV_FB_DUMP, "RECOMP_FB_DUMP" },
+        { RENV_FB_DUMP_AT, "RECOMP_FB_DUMP_AT" },
+        { RENV_FB_DUMP_FLIPS, "RECOMP_FB_DUMP_FLIPS" },
+        { RENV_PB_REPORT_MS, "RECOMP_PB_REPORT_MS" },
+        { RENV_WINDOW_SHOT, "RECOMP_WINDOW_SHOT" },
+    };
+    char set[160];
+    size_t n = 0, i;
+
+    set[0] = 0;
+    for (i = 0; i < sizeof knobs / sizeof knobs[0]; i++) {
+        const char *v = recomp_env(knobs[i].id);
+        if (!v || !*v || !strcmp(v, "0"))
+            continue;
+        /* The report interval alone dumps nothing (no RECOMP_FB_DUMP). */
+        if (knobs[i].id == RENV_PB_REPORT_MS && !n)
+            continue;
+        n += (size_t)snprintf(set + n, sizeof set - n, "%s%s", n ? ", " : "",
+                              knobs[i].name);
+        if (n >= sizeof set)
+            break;
+    }
+    if (set[0])
+        fprintf(stderr, "  [FRAMETIME] WARNING: frame dumps are on (%s): each costs a"
+                " GPU sync and readback (~27 ms on the Deck); timing runs want them off."
+                " Frames that had one have dump > 0 in the CSV\n", set);
+}
+
+void xbox_FrametimeDumped(void)
+{
+    if (s_state > 0)
+        InterlockedIncrement(&s_dumps);
+}
+
 static int frametime_on(void)
 {
     if (s_state < 0) {
@@ -670,7 +835,7 @@ static int frametime_on(void)
             return 0;
         }
         snprintf(s_funcs_path, sizeof s_funcs_path, "%s.funcs", path);
-        atexit(funcs_write);
+        atexit(funcs_exit);
         while (spin && *spin && s_nspin < FT_MAX_SPIN) {
             char *end;
             unsigned long v = strtoul(spin, &end, 16);
@@ -686,10 +851,12 @@ static int frametime_on(void)
         fprintf(s_out, "flip,t_ms,frame_ms,iv,late,ex_hold,ex_busy,ex_draw,ex_present,"
                 "ex_idle,g_game,g_d3d,g_xdk,g_spin,g_host,g_wait,g_threads,cpu_proc,"
                 "g_io,g_runq,m_game,m_d3d,m_xdk,m_spin,m_host,m_wait,m_io,m_runq,ex_cpu,"
-                "gpu_ms,tu_ms,tu_pred,steps,idle_gwait,idle_grun,wait_va\n");
+                "gpu_ms,tu_ms,tu_pred,steps,idle_gwait,idle_grun,wait_va,dump\n");
         fflush(s_out);
+        dump_warning();
         ring_start();
         build_table();
+        prof_start();
         {
             const char *hp = recomp_env(RENV_FRAMETIME_HOST);
             const char *hm = recomp_env(RENV_FRAMETIME_HOST_MS);
@@ -804,6 +971,47 @@ static void host_addr(FILE *f, uintptr_t pc)
     }
 #endif
     fprintf(f, " 0x%llx", (unsigned long long)pc);
+}
+
+static int cmp_pc_desc(const void *a, const void *b)
+{
+    uint32_t x = ((const FtPc *)a)->n, y = ((const FtPc *)b)->n;
+    return x < y ? 1 : x > y ? -1 : 0;
+}
+
+/* <file>.pcs: "module+0xOFFSET count", most samples first (func_count above). */
+static void pcs_write(void)
+{
+    static FtPc snap[FT_PCS];
+    char path[1110];
+    size_t i, n = 0;
+    FILE *f;
+    for (i = 0; i < FT_PCS; i++)
+        if (s_pcs[i].pc && s_pcs[i].n)
+            snap[n++] = s_pcs[i];
+    if (!n)
+        return;
+    snprintf(path, sizeof path, "%s", s_funcs_path);
+    if (strlen(path) > 6 && !strcmp(path + strlen(path) - 6, ".funcs"))
+        strcpy(path + strlen(path) - 6, ".pcs");
+    if (!(f = fopen(path, "w")))
+        return;
+    qsort(snap, n, sizeof *snap, cmp_pc_desc);
+    fprintf(f, "# pcs sampled on guest threads: %zu, dropped samples %u\n", n, s_pcs_dropped);
+    for (i = 0; i < n; i++) {
+#if !defined(_WIN32)
+        Dl_info info;
+        memset(&info, 0, sizeof info);
+        if (dladdr((void *)snap[i].pc, &info) && info.dli_fbase) {
+            const char *base = info.dli_fname ? strrchr(info.dli_fname, '/') : NULL;
+            fprintf(f, "%s+0x%lx %u\n", base ? base + 1 : (info.dli_fname ? info.dli_fname : "?"),
+                    (unsigned long)(snap[i].pc - (uintptr_t)info.dli_fbase), snap[i].n);
+            continue;
+        }
+#endif
+        fprintf(f, "0x%llx %u\n", (unsigned long long)snap[i].pc, snap[i].n);
+    }
+    fclose(f);
 }
 
 /* frametime_host: this frame's stacks, identical ones counted together. */
@@ -936,7 +1144,7 @@ void xbox_FrametimeFlip(uint32_t flip, uint32_t iv, int late, uint64_t hold,
     n = snprintf(row, sizeof row, "%u,%.3f,%.3f,%u,%d,%.3f,%.3f,%.3f,%.3f,%.3f,"
             "%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%ld,%.3f,"
             "%.2f,%.3f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.3f,%.3f,%.3f,%.3f,%.3f,"
-            "%d,%.3f,%.3f,%08x\n",
+            "%d,%.3f,%.3f,%08x,%ld\n",
             flip, (now - t0) / 1e6, frame / 1e6, iv, late,
             d_hold / 1e6, (double)(int64_t)(d_scan - d_hold) / 1e6,
             (draw - p_draw) / 1e6, (present - p_pres) / 1e6,
@@ -949,12 +1157,18 @@ void xbox_FrametimeFlip(uint32_t flip, uint32_t iv, int late, uint64_t hold,
             m[B_HOST] * per, m[B_WAIT] * per, m[B_IO] * per, mrq / 1e6,
             self > p_self && p_self ? (self - p_self) / 1e6 : 0.0,
             b2d(s_gpu_bits), b2d(s_tu_bits), b2d(s_tup_bits),
-            xbox_PictureStepsCur(), ig / 1e6, ir / 1e6, iva);
+            xbox_PictureStepsCur(), ig / 1e6, ir / 1e6, iva,
+            (long)InterlockedExchange(&s_dumps, 0));
     if (n > 0 && (size_t)n < sizeof row && !ring_put(row, (size_t)n, (flip & 63) == 0)) {
         fputs(row, s_out);
         if ((flip & 63) == 0)
             fflush(s_out);
     }
+    /* The per-function profile is written at exit, which a SIGINT (the
+     * bench's end, tools/bench/run.py) or a SIGTERM (timeout) never reaches:
+     * rewrite it every 1024 flips too, off this thread. */
+    if ((flip & 1023) == 0)
+        prof_ask();
     last = now;
     p_hold = hold; p_scan = scan; p_draw = draw; p_pres = present; p_cpu = cpu;
     p_self = self;

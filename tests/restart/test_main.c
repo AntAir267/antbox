@@ -1,4 +1,7 @@
 /* restart: recomp_restart.h. */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "recomp_restart.h"
 #include "recomp_instance.h"
 
@@ -14,6 +17,28 @@ static void set_env(const char *k, const char *v) { _putenv_s(k, v); }
 #else
 #include <unistd.h>
 static void set_env(const char *k, const char *v) { setenv(k, v, 1); }
+#endif
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+
+/* A title's own launch: the thread that calls exit() is a guest thread,
+ * pinned to one core. The status is seen only if no second life comes. */
+static void *pinned_exit(void *arg)
+{
+    cpu_set_t one;
+    int c = 0;
+    (void)arg;
+    sched_getaffinity(0, sizeof one, &one);
+    while (!CPU_ISSET(c, &one))
+        c++;
+    CPU_ZERO(&one);
+    CPU_SET(c, &one);
+    if (sched_setaffinity(0, sizeof one, &one) != 0)
+        exit(6);
+    recomp_restart_request("the pinned test's first life");
+    exit(5);
+}
 #endif
 
 static int failures;
@@ -171,6 +196,116 @@ int main(int argc, char **argv)
         CHECK("second life: started as the program named", !strcmp(argv[0], argv[3]));
         printf(failures ? "%d FAILED\n" : "ok (program, restarted once)\n", failures);
         return failures ? 1 : 0;
+    }
+#endif
+
+#if defined(__linux__)
+    /* The next run has all the CPUs the first had, not the one core of the
+     * thread that exited. */
+    if (argc == 3 && !strcmp(argv[1], "pinned")) {
+        FILE *f = fopen(argv[2], "r");
+        cpu_set_t set;
+        int first = 0;
+        sched_getaffinity(0, sizeof set, &set);
+        if (!f) {
+            pthread_t t;
+            if (CPU_COUNT(&set) < 2) {
+                printf("skipped: one CPU allowed\n");
+                return 0;
+            }
+            f = fopen(argv[2], "w");
+            if (!f)
+                return 2;
+            fprintf(f, "%d\n", CPU_COUNT(&set));
+            fclose(f);
+            if (pthread_create(&t, NULL, pinned_exit, NULL) != 0)
+                return 3;
+            pthread_join(t, NULL);
+            return 4;
+        }
+        if (fscanf(f, "%d", &first) != 1)
+            first = -1;
+        fclose(f);
+        remove(argv[2]);
+        printf("CPUs: first life %d, second life %d\n", first, CPU_COUNT(&set));
+        CHECK("second life: every CPU of the first", CPU_COUNT(&set) == first);
+        printf(failures ? "%d FAILED\n" : "ok (pinned, restarted once)\n", failures);
+        return failures ? 1 : 0;
+    }
+
+    /* The program's file replaced ("new") or removed ("gone") while it runs.
+     * Run on a copy (CMakeLists.txt). A failed exec ends with status 5. */
+    if (argc == 4 && !strcmp(argv[1], "replaced")) {
+        FILE *f = fopen(argv[2], "r");
+        if (!f) {
+            char cmd[2400], tmp[1100];
+            f = fopen(argv[2], "w");
+            if (!f)
+                return 2;
+            fclose(f);
+            if (!strcmp(argv[3], "new")) {
+                snprintf(tmp, sizeof tmp, "%s.new", argv[0]);
+                snprintf(cmd, sizeof cmd, "cp '%s' '%s'", argv[0], tmp);
+                if (system(cmd) != 0 || rename(tmp, argv[0]) != 0)
+                    return 3;
+            } else if (remove(argv[0]) != 0) {
+                return 3;
+            }
+            recomp_restart_request("the replaced program's first life");
+            return 5;
+        }
+        fclose(f);
+        remove(argv[2]);
+        printf("ok (%s, restarted once)\n", argv[3]);
+        return 0;
+    }
+#endif
+
+#if defined(_WIN32)
+    /* ExitProcess, the kernel's way out, runs no atexit handler. The parent
+     * starts the first life and waits for the second's line in the file. */
+    if (argc == 3 && !strcmp(argv[1], "exitprocess")) {
+        FILE *f;
+        int i, lives = 0, ch;
+        remove(argv[2]);
+        if (_spawnl(_P_WAIT, argv[0], argv[0], "exitprocess-life", argv[2], NULL) != 0)
+            return 2;
+        for (i = 0; i < 300 && lives < 2; i++) {
+            Sleep(100);
+            lives = 0;
+            if ((f = fopen(argv[2], "r")) != NULL) {
+                while ((ch = fgetc(f)) != EOF)
+                    lives += ch == '\n';
+                fclose(f);
+            }
+        }
+        Sleep(1000);                    /* a third would show by now */
+        lives = 0;
+        if ((f = fopen(argv[2], "r")) != NULL) {
+            while ((ch = fgetc(f)) != EOF)
+                lives += ch == '\n';
+            fclose(f);
+        }
+        CHECK("one restart, and only one", lives == 2);
+        printf(failures ? "%d FAILED\n" : "ok (ExitProcess, restarted once)\n", failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 3 && !strcmp(argv[1], "exitprocess-life")) {
+        FILE *f = fopen(argv[2], "r");
+        int second = f != NULL;
+        if (f)
+            fclose(f);
+        f = fopen(argv[2], "a");
+        if (!f)
+            return 2;
+        fputs("life\n", f);
+        fclose(f);
+        if (second)
+            return 0;
+        recomp_restart_request("the ExitProcess test's first life");
+        recomp_restart_before_exit_process();
+        recomp_restart_before_exit_process();   /* a second exit path */
+        ExitProcess(0);
     }
 #endif
 

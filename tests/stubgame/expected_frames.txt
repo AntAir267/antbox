@@ -1,0 +1,6 @@
+# SHA-256 (first 16 hex digits) of the pixels of the stub game's frames on the cpu backend, in
+# order: the same bits on every host (check.py --frame-sha). clang 20 on Linux and Zig 0.17's
+# clang 22 for Windows agree. A change to the cpu backend that is meant to move pixels changes them
+# here too: take the new ones from check.py's output on Linux.
+5239709352eb6c93
+41da0725f906b086

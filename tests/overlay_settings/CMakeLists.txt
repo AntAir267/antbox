@@ -1,4 +1,5 @@
 # overlay_settings - settings.toml and the precedence (src/overlay/xbox_settings.c)
+# and the rows' words and steps (xbox_settings_rows.c)
 # against stubs of the runtime it applies to. Pure C, no device:
 #   cmake -S tests/overlay_settings -B build/overlay_settings
 #   cmake --build build/overlay_settings && ctest --test-dir build/overlay_settings
@@ -9,13 +10,16 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
 set(XR_SRC ${CMAKE_CURRENT_LIST_DIR}/../../src)
+find_package(Threads REQUIRED)
 add_executable(overlay_settings_test
     test_main.c
     ${XR_SRC}/overlay/xbox_settings.c
+    ${XR_SRC}/overlay/xbox_settings_rows.c
     ${XR_SRC}/enhance/recomp_cfg.c
     ${XR_SRC}/platform/recomp_env.c
     ${XR_SRC}/platform/recomp_save_dir.c
     ${XR_SRC}/platform/recomp_exe_dir.c
+    ${XR_SRC}/platform/recomp_exit_hook.c
     ${XR_SRC}/platform/xr_log.c)
 target_include_directories(overlay_settings_test PRIVATE ${XR_SRC}/overlay ${XR_SRC}/enhance
     ${XR_SRC}/platform ${XR_SRC}/input ${XR_SRC}/kernel ${XR_SRC}/apu ${XR_SRC}/d3d ${XR_SRC})
@@ -24,8 +28,13 @@ if(NOT MSVC)
     target_compile_options(overlay_settings_test PRIVATE -Wall -Wextra)
 endif()
 if(NOT WIN32)
-    target_link_libraries(overlay_settings_test PRIVATE m)
+    target_link_libraries(overlay_settings_test PRIVATE m Threads::Threads)
 endif()
 enable_testing()
 add_test(NAME overlay_settings COMMAND overlay_settings_test
          WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+foreach(_m without folder kept damaged unread full slow)
+    file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/${_m})
+    add_test(NAME overlay_settings_${_m} COMMAND overlay_settings_test ${_m}
+             WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/${_m})
+endforeach()

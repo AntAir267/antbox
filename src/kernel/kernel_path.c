@@ -6,7 +6,9 @@
  *   D:\               -> <game_dir>/
  *   T:\               -> <save_dir>/TitleData/
  *   U:\               -> <save_dir>/UserData/
- *   Z:\               -> <save_dir>/Cache/
+ *   Z:\               -> <save_dir>/Cache/ (the cache partition Z: is on)
+ *   \Device\Harddisk0\Partition3-5\ -> <save_dir>/Cache/ or /PartitionN/
+ *                       (see "Volumes" at the end)
  *
  * The Win32 build emits UTF-16 paths (for CreateFileW); the Linux build
  * emits UTF-8 paths with '/' separators (for open()).
@@ -43,7 +45,9 @@ typedef struct {
     const char* prefix;     /* Xbox path prefix (backslash form)         */
     int         to_save;    /* 1 = under save_dir, 0 = under game_dir,
                                2 = under the user-data root (save_dir, or
-                               RECOMP_SAVE_DIR when set)                  */
+                               RECOMP_SAVE_DIR when set), 3 = a cache
+                               partition's folder under save_dir (the
+                               prefix's last character is its number) */
     const char* sub_win;    /* sub-directory, Win32 backslash form       */
     const char* sub_posix;  /* sub-directory, POSIX slash form           */
 } path_rule;
@@ -65,7 +69,7 @@ static const path_rule s_rules[] = {
      * opens CACHE\LocalCache00.bin with FILE_OPEN_IF, so every run wrote into
      * the extracted game files and every save dir shared one cache (upstream
      * c18d741b). It goes beside UDATA and TDATA instead. Not "Cache": Z: and
-     * Partition3-5 already map to <save_dir>/Cache, and on a case-insensitive
+     * a cache partition already map to <save_dir>/Cache, and on a case-insensitive
      * host the two names are one folder. The rest of Partition1 stays in the
      * game dir: a title may read its assets through it (Wreckless links Z: to
      * Partition1\). */
@@ -89,9 +93,12 @@ static const path_rule s_rules[] = {
     { "C:\\",                                 0, NULL,         NULL          },
     { "\\??\\C:\\",                           0, NULL,         NULL          },
     { "\\Device\\Harddisk0\\Partition2",     1, "\\SystemData", "/SystemData" },
-    { "\\Device\\Harddisk0\\Partition3",     1, "\\Cache",   "/Cache"      },
-    { "\\Device\\Harddisk0\\Partition4",     1, "\\Cache",   "/Cache"      },
-    { "\\Device\\Harddisk0\\Partition5",     1, "\\Cache",   "/Cache"      },
+    /* The cache partitions: each its own folder in the save dir, named by
+     * the volume table below (xbox_volume_dir): Cache for the one Z: is
+     * mounted on, PartitionN for the other two. */
+    { "\\Device\\Harddisk0\\Partition3",     3, NULL,         NULL          },
+    { "\\Device\\Harddisk0\\Partition4",     3, NULL,         NULL          },
+    { "\\Device\\Harddisk0\\Partition5",     3, NULL,         NULL          },
     { "D:\\",                                 0, NULL,         NULL          },
     { "d:\\",                                 0, NULL,         NULL          },
     /* Y: is the Xbox dashboard partition; the dashboard opens its assets
@@ -303,9 +310,19 @@ static int xbox_partition_device_digit(const char *xbox_path)
         return 0;
 
     rest = xbox_path + len + 1;
-    /* Nothing below it, allowing for a single trailing separator. */
-    if (*rest == '\\' || *rest == '/')
+    /* "PartitionN\" with the separator names the root directory of the
+     * volume on it, not the device (NT's rule: the device's name with
+     * nothing after it opens the device, a path on it the file system).
+     * The cache partitions are volumes in their own folders, so for them
+     * that is the folder (the rules table). Partition0-2 keep the single
+     * trailing separator as the device: Partition1\ and Partition2\ are
+     * what titles probe for free space, and those opens are answered from
+     * the image's folder already (kernel_file.c). */
+    if (*rest == '\\' || *rest == '/') {
+        if (digit >= '3' && digit <= '5')
+            return 0;
         rest++;
+    }
     return *rest == '\0' ? digit : 0;
 }
 
@@ -361,8 +378,233 @@ int xbox_path_tree(const char *xbox_path)
     return XBOX_TREE_UNKNOWN;
 }
 
+/*
+ * 1 when a guest path is on the title media: \Device\CdRom0 or D:, after the
+ * redirect hook and the title's links, as xbox_translate_path reads them.
+ * The rest of the game folder (Partition1, C:, Y:) is hard disk on a console
+ * and is not media. kernel_file.c asks, for the file system name a volume
+ * query answers (GDFX for the disc, FATX for the rest) and for the media's
+ * read-only rule.
+ */
+int xbox_path_is_media(const char *xbox_path)
+{
+    char linked[2][512];
+    const char *p = xbox_path, *d;
+    int hop, n;
+
+    if (!p || !p[0])
+        return 0;
+    if (xbox_PathRedirectHook) {
+        const char *to = xbox_PathRedirectHook(p);
+        if (to)
+            p = to;
+    }
+    for (hop = 0; hop < 8; hop++) {
+        if (!resolve_symlink(p, linked[hop & 1], sizeof linked[0]))
+            break;
+        p = linked[hop & 1];
+    }
+    d = p;
+    if (match_prefix(d, "\\??\\"))
+        d += 4;
+    n = match_prefix(d, "\\Device\\CdRom0");
+    if (n && (d[n] == '\\' || d[n] == '\0'))
+        return 1;
+    return (d[0] == 'D' || d[0] == 'd') && d[1] == ':' && (d[2] == '\\' || d[2] == '\0');
+}
+
+/*
+ * A ".." component anywhere in a guest path (either separator).
+ *
+ * FATX and the Xbox object manager have no "..". Joined to a host directory
+ * as it was, "T:\..\..\x" named a host file outside the game and save
+ * trees, which a title, or a name read from a damaged or crafted save, could
+ * then create, truncate or delete. xbox_translate_path and kernel_file.c's
+ * relative joins and renames refuse such a path (MisterAlex95/Xrecomp
+ * f413dba4, MIT). "a..b" and "..x" are names, not "..".
+ */
+int xbox_path_has_dot_dot(const char *p)
+{
+    const char *c = p;
+
+    if (!p)
+        return 0;
+    for (;; p++) {
+        if (*p == '\\' || *p == '/' || *p == '\0') {
+            if (p - c == 2 && c[0] == '.' && c[1] == '.')
+                return 1;
+            if (*p == '\0')
+                return 0;
+            c = p + 1;
+        }
+    }
+}
+
+/* Links a title chains are followed this far, as xbox_path_tree does. The
+ * translation recursed once per link with no bound, so a link to itself
+ * ("\??\Z:" -> "Z:\") recursed until the host stack was gone (Xrecomp
+ * f413dba4, MIT). */
+#define XBOX_LINK_HOPS 8
+
+/*
+ * Names FATX holds and a Windows host cannot: a name that ends in a space or
+ * a dot (Windows drops them, so " " and "x." name another file or none),
+ * and the DOS device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9, with any
+ * extension: "con.dat" opens the console). RalliSport Challenge's profile
+ * creation made a file named " " (xbased ee0d85ad, GPL, idea only; this
+ * scheme is AntBox's own). Such a name is kept on the host spelled with
+ * =XX escapes, hex of the byte: each trailing space or dot, the first
+ * letter of a device name, and any '=' in the name, so "CON.x" is
+ * "=43ON.x" and " " is "=20"; only names that need it change. A
+ * listing turns a host name back only when it is exactly the escape of a
+ * name that needs one, so a file someone named "=41" stays "=41".
+ * Win32 backend only (the POSIX host holds every FATX name); shared so it
+ * is tested on every host.
+ */
+static int esc_is_dev(const xbox_host_char *c, size_t n)
+{
+    static const char *const dev3[] = { "CON", "PRN", "AUX", "NUL" };
+    size_t base = 0, i;
+    char up[5];
+    while (base < n && c[base] != '.')
+        base++;
+    if (base != 3 && base != 4)
+        return 0;
+    for (i = 0; i < base; i++) {
+        unsigned ch = (unsigned)c[i];
+        if (ch > 0x7F) return 0;
+        up[i] = (char)toupper((int)ch);
+    }
+    up[base] = 0;
+    if (base == 3) {
+        for (i = 0; i < 4; i++)
+            if (!strcmp(up, dev3[i])) return 1;
+        return 0;
+    }
+    return (!strncmp(up, "COM", 3) || !strncmp(up, "LPT", 3)) && up[3] >= '1' && up[3] <= '9';
+}
+
+/* 1 when a name of n characters needs the escape. "." and ".." do not. */
+static int esc_needed(const xbox_host_char *c, size_t n)
+{
+    if (!n || (n == 1 && c[0] == '.') || (n == 2 && c[0] == '.' && c[1] == '.'))
+        return 0;
+    return c[n - 1] == ' ' || c[n - 1] == '.' || esc_is_dev(c, n);
+}
+
+/* Escape one name of n characters into out (room characters, NUL included).
+ * Returns the length written, or -1 when it does not fit. */
+static int esc_one(const xbox_host_char *c, size_t n, xbox_host_char *out, size_t room)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    size_t trail = n, i, o = 0;
+    int dev = esc_is_dev(c, n);
+    while (trail > 0 && (c[trail - 1] == ' ' || c[trail - 1] == '.'))
+        trail--;
+    for (i = 0; i < n; i++) {
+        unsigned ch = (unsigned)c[i];
+        int e = ch == '=' || i >= trail || (dev && i == 0);
+        if (e && ch <= 0xFF) {
+            if (o + 3 >= room) return -1;
+            out[o++] = '=';
+            out[o++] = (xbox_host_char)hex[(ch >> 4) & 15];
+            out[o++] = (xbox_host_char)hex[ch & 15];
+        } else {
+            if (o + 1 >= room) return -1;
+            out[o++] = c[i];
+        }
+    }
+    out[o] = 0;
+    return (int)o;
+}
+
+/* A path's names escaped where they need it ('\\' or '/' between them).
+ * FALSE when the result does not fit. */
+BOOL xbox_host_path_escape(const xbox_host_char *in, xbox_host_char *out, size_t room)
+{
+    size_t o = 0;
+    while (*in) {
+        size_t n = 0;
+        while (in[n] && in[n] != '\\' && in[n] != '/')
+            n++;
+        if (esc_needed(in, n)) {
+            int w = esc_one(in, n, out + o, room - o);
+            if (w < 0) return FALSE;
+            o += (size_t)w;
+        } else {
+            if (o + n >= room) return FALSE;
+            memcpy(out + o, in, n * sizeof *in);
+            o += n;
+        }
+        in += n;
+        if (*in) {
+            if (o + 1 >= room) return FALSE;
+            out[o++] = *in++;
+        }
+    }
+    if (o >= room) return FALSE;
+    out[o] = 0;
+    return TRUE;
+}
+
+static int hexval(unsigned ch)
+{
+    return ch >= '0' && ch <= '9' ? (int)(ch - '0')
+         : ch >= 'A' && ch <= 'F' ? (int)(ch - 'A' + 10) : -1;
+}
+
+/* A host name (one, no separators) as the title named it: the escape undone
+ * when the host name is exactly the escape of a name that needs one, else
+ * the name as it is. out has room characters. */
+void xbox_host_name_unescape(const xbox_host_char *in, xbox_host_char *out, size_t room)
+{
+    xbox_host_char dec[256], re[256 * 3 + 1];
+    size_t n = 0, i = 0, inlen = 0;
+    int ok = 0;
+    while (in[inlen]) inlen++;
+    for (i = 0; i < inlen && n + 1 < sizeof dec / sizeof dec[0]; ) {
+        if (in[i] == '=' && i + 2 < inlen
+                && hexval((unsigned)in[i + 1]) >= 0 && hexval((unsigned)in[i + 2]) >= 0) {
+            dec[n++] = (xbox_host_char)(hexval((unsigned)in[i + 1]) * 16 + hexval((unsigned)in[i + 2]));
+            i += 3;
+            ok = 1;
+        } else {
+            dec[n++] = in[i++];
+        }
+    }
+    dec[n] = 0;
+    if (ok && i == inlen && esc_needed(dec, n)
+            && esc_one(dec, n, re, sizeof re / sizeof re[0]) >= 0) {
+        size_t k = 0;
+        while (re[k] && re[k] == in[k]) k++;
+        if (!re[k] && !in[k]) {
+            if (n + 1 > room) n = room - 1;
+            memcpy(out, dec, n * sizeof *dec);
+            out[n] = 0;
+            return;
+        }
+    }
+    if (inlen + 1 > room) inlen = room - 1;
+    memcpy(out, in, inlen * sizeof *in);
+    out[inlen] = 0;
+}
+
 /* See kernel.h. */
 const char *(*xbox_PathRedirectHook)(const char *xbox_path);
+
+/* The cache partitions' volume table (shared code at the end of the file):
+ * the partition whose folder is <save_dir>/Cache (0: none yet), the folder
+ * a rule of to_save 3 lands in, and the backend's side of it. */
+static LONG vol_owner(void);
+static const char *vol_sub(const path_rule *r, int posix);
+static void vol_init(void);
+static int  vol_host_read(const char *name, char *buf, size_t n);
+static int  vol_host_write(const char *name, const char *buf, size_t n);
+/* 1: the image's first 16 bytes; 0: no image or a shorter one; -1: it is
+ * there but could not be opened. */
+static int  vol_image_head(int part, unsigned char head[16]);
+static void vol_empty_folder(const char *name);
+static int  vol_folder_empty(const char *name);
 
 #if defined(_WIN32)
 /* ======================================================================== */
@@ -641,6 +883,7 @@ void xbox_path_init(const char* game_dir, const char* save_dir)
     }
 
     s_initialized = TRUE;
+    vol_init();
     xbox_log(XBOX_LOG_INFO, XBOX_LOG_PATH, "Path init: game=%S, save=%S, udata/tdata=%S",
              s_game_dir, s_save_dir, s_user_dir);
 }
@@ -661,7 +904,21 @@ static void xbox_remember_host_path(const wchar_t *p)
 
 
 
+static BOOL translate_hops(const char* xbox_path, xbox_host_char* host_path_buf,
+                           DWORD buf_size, int hops);
+
 BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, DWORD buf_size)
+{
+    if (xbox_path_has_dot_dot(xbox_path)) {
+        xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH, "Refused Xbox path with a '..' component: %s",
+                 xbox_path);
+        return FALSE;
+    }
+    return translate_hops(xbox_path, host_path_buf, buf_size, 0);
+}
+
+static BOOL translate_hops(const char* xbox_path, xbox_host_char* host_path_buf,
+                           DWORD buf_size, int hops)
 {
     const char*  remainder = NULL;
     const WCHAR* base_dir  = NULL;
@@ -681,8 +938,15 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
 
     {
         char linked[512];
-        if (resolve_symlink(xbox_path, linked, sizeof(linked)))
-            return xbox_translate_path(linked, host_path_buf, buf_size);
+        if (resolve_symlink(xbox_path, linked, sizeof(linked))) {
+            if (hops >= XBOX_LINK_HOPS) {
+                xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH,
+                         "Symbolic links nested deeper than %d (a loop?): %s",
+                         XBOX_LINK_HOPS, xbox_path);
+                return FALSE;
+            }
+            return translate_hops(linked, host_path_buf, buf_size, hops + 1);
+        }
     }
 
     if (xbox_partition_device_path(xbox_path, host_path_buf, buf_size)) {
@@ -697,7 +961,7 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
             remainder = xbox_path + skip;
             base_dir  = s_rules[i].to_save == 2 ? (s_user_alt[0] ? s_user_alt : s_user_dir)
                       : s_rules[i].to_save     ? s_save_dir : s_game_dir;
-            sub_dir   = s_rules[i].sub_win;
+            sub_dir   = s_rules[i].to_save == 3 ? vol_sub(&s_rules[i], 0) : s_rules[i].sub_win;
             goto translate;
         }
     }
@@ -710,11 +974,16 @@ translate:
     fprintf(stderr, "  [PATH] %s\n", xbox_path);
     fflush(stderr);
     {
-        WCHAR remainder_wide[MAX_PATH];
-        MultiByteToWideChar(XBOX_GUEST_CP, 0, remainder, -1, remainder_wide, MAX_PATH);
+        WCHAR remainder_raw[MAX_PATH], remainder_wide[MAX_PATH];
+        MultiByteToWideChar(XBOX_GUEST_CP, 0, remainder, -1, remainder_raw, MAX_PATH);
 
-        for (WCHAR* p = remainder_wide; *p; p++) {
+        for (WCHAR* p = remainder_raw; *p; p++) {
             if (*p == L'/') *p = L'\\';
+        }
+        /* FATX names Windows cannot hold, escaped (xbox_host_path_escape). */
+        if (!xbox_host_path_escape(remainder_raw, remainder_wide, MAX_PATH)) {
+            xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH, "Host path too long: %s", xbox_path);
+            return FALSE;
         }
 
         if (sub_dir) {
@@ -793,15 +1062,106 @@ static void empty_dir_w(const WCHAR *dir)
     FindClose(f);
 }
 
-void xbox_PathCacheFormatted(int part)
+/* <save_dir>\name (an ASCII name), or FALSE when there is no save dir. */
+static BOOL vol_path_w(WCHAR *out, const char *name, const char *suffix)
+{
+    WCHAR w[64], x[16];
+    if (!s_save_dir[0] || !MultiByteToWideChar(CP_UTF8, 0, name, -1, w, 64)
+            || !MultiByteToWideChar(CP_UTF8, 0, suffix, -1, x, 16)
+            || wcslen(s_save_dir) + 1 + wcslen(w) + wcslen(x) >= MAX_PATH)
+        return FALSE;              /* refused, never cut: a cut path names another */
+    swprintf_s(out, MAX_PATH, L"%s\\%s%s", s_save_dir, w, x);
+    return TRUE;
+}
+
+/* The volume table's file and image access (see "Volumes" at the end). */
+static int vol_host_read(const char *name, char *buf, size_t n)
+{
+    WCHAR path[MAX_PATH];
+    HANDLE h;
+    DWORD got = 0;
+
+    if (n > 0x7FFFFFFF || !vol_path_w(path, name, ""))
+        return -1;
+    h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE)
+        return -1;
+    if (!ReadFile(h, buf, (DWORD)n, &got, NULL))
+        got = 0;
+    CloseHandle(h);
+    return (int)got;
+}
+
+static int vol_host_write(const char *name, const char *buf, size_t n)
+{
+    WCHAR path[MAX_PATH], tmp[MAX_PATH];
+    HANDLE h;
+    DWORD put = 0;
+    BOOL ok;
+
+    if (!vol_path_w(path, name, "") || !vol_path_w(tmp, name, ".tmp"))
+        return 0;
+    h = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE)
+        return 0;
+    ok = WriteFile(h, buf, (DWORD)n, &put, NULL) && put == (DWORD)n;
+    ok = FlushFileBuffers(h) && ok;
+    CloseHandle(h);
+    if (!ok || !MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmp);
+        return 0;
+    }
+    return 1;
+}
+
+static int vol_image_head(int part, unsigned char head[16])
+{
+    WCHAR path[MAX_PATH];
+    HANDLE h;
+    DWORD got = 0;
+
+    if (!s_save_dir[0] || wcslen(s_save_dir) + 16 >= MAX_PATH)
+        return 0;
+    swprintf_s(path, MAX_PATH, L"%s\\Partition%d.img", s_save_dir, part);
+    h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE)
+        return GetLastError() == ERROR_FILE_NOT_FOUND ? 0 : -1;
+    if (!ReadFile(h, head, 16, &got, NULL))
+        got = 0;
+    CloseHandle(h);
+    return got == 16;
+}
+
+static int vol_folder_empty(const char *name)
+{
+    WCHAR pat[MAX_PATH];
+    WIN32_FIND_DATAW fd;
+    HANDLE f;
+    int empty = 1;
+
+    if (!vol_path_w(pat, name, "\\*"))
+        return 0;
+    f = FindFirstFileW(pat, &fd);
+    if (f == INVALID_HANDLE_VALUE)
+        return 1;
+    do {
+        if (wcscmp(fd.cFileName, L".") && wcscmp(fd.cFileName, L".."))
+            empty = 0;
+    } while (empty && FindNextFileW(f, &fd));
+    FindClose(f);
+    return empty;
+}
+
+static void vol_empty_folder(const char *name)
 {
     WCHAR dir[MAX_PATH];
 
-    if (!s_save_dir[0] || part < 3 || part > 5)
+    if (!vol_path_w(dir, name, ""))
         return;
-    swprintf_s(dir, MAX_PATH, L"%s\\Cache", s_save_dir);
     empty_dir_w(dir);
-    fprintf(stderr, "  [PATH] cache partition %d formatted: %ls emptied\n", part, dir);
+    fprintf(stderr, "  [PATH] %ls emptied\n", dir);
 }
 
 #else /* !_WIN32  -- POSIX / Linux */
@@ -865,9 +1225,15 @@ static void mkdir_p(const char* path)
  * host lstat succeeds for any spelling, so macOS handed back whatever the
  * title asked for while Linux handed back what the disc holds, and two hosts
  * disagreeing about a translated path is worse than the readdir. */
-static void fold_case(char *path, size_t keep)
+void xbox_path_fold_case(char *path, size_t keep)
 {
-    char *comp = path + keep;
+    char *comp;
+
+    /* A buffer shorter than the root cut the root itself: nothing of the
+     * title's name is left to fold (fuzz_path: keep past the NUL read on). */
+    if (keep >= strlen(path))
+        return;
+    comp = path + keep;
 
     while (*comp == '/')
         comp++;
@@ -1075,7 +1441,7 @@ void xbox_path_init(const char* game_dir, const char* save_dir)
          * title has written to it; the partition's size comes from the table
          * and a read past the image's end returns zeros (kernel_file.c). They
          * used to be ftruncated to the full size: a hole here, but ~5 GB
-         * written out by every copy of the folder (t7 --back crawled on
+         * written out by every copy of the folder (a remote copy crawled on
          * them) and by any drive without sparse files. Images from then are
          * cut back. (cdetv/xboxrecomp 702aea61, MIT; the Win32 side is
          * theirs, this side follows it.) */
@@ -1108,12 +1474,27 @@ void xbox_path_init(const char* game_dir, const char* save_dir)
     }
 
     s_initialized = TRUE;
+    vol_init();
     xbox_log(XBOX_LOG_INFO, XBOX_LOG_PATH, "Path init: game=%s, save=%s, udata/tdata=%s",
              s_game_dir, s_save_dir, s_user_dir);
 }
 
 
+static BOOL translate_hops(const char* xbox_path, xbox_host_char* host_path_buf,
+                           DWORD buf_size, int hops);
+
 BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, DWORD buf_size)
+{
+    if (xbox_path_has_dot_dot(xbox_path)) {
+        xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH, "Refused Xbox path with a '..' component: %s",
+                 xbox_path);
+        return FALSE;
+    }
+    return translate_hops(xbox_path, host_path_buf, buf_size, 0);
+}
+
+static BOOL translate_hops(const char* xbox_path, xbox_host_char* host_path_buf,
+                           DWORD buf_size, int hops)
 {
     const char* remainder = NULL;
     const char* base_dir  = NULL;
@@ -1133,8 +1514,15 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
 
     {
         char linked[512];
-        if (resolve_symlink(xbox_path, linked, sizeof(linked)))
-            return xbox_translate_path(linked, host_path_buf, buf_size);
+        if (resolve_symlink(xbox_path, linked, sizeof(linked))) {
+            if (hops >= XBOX_LINK_HOPS) {
+                xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH,
+                         "Symbolic links nested deeper than %d (a loop?): %s",
+                         XBOX_LINK_HOPS, xbox_path);
+                return FALSE;
+            }
+            return translate_hops(linked, host_path_buf, buf_size, hops + 1);
+        }
     }
 
     {
@@ -1154,7 +1542,7 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
             remainder = xbox_path + skip;
             base_dir  = s_rules[i].to_save == 2 ? (s_user_alt[0] ? s_user_alt : s_user_dir)
                       : s_rules[i].to_save     ? s_save_dir : s_game_dir;
-            sub_dir   = s_rules[i].sub_posix;
+            sub_dir   = s_rules[i].to_save == 3 ? vol_sub(&s_rules[i], 1) : s_rules[i].sub_posix;
             goto translate;
         }
     }
@@ -1169,22 +1557,30 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
 translate:
     {
         char remainder_posix[MAX_PATH];
+        int len;
         snprintf(remainder_posix, sizeof(remainder_posix), "%s", remainder);
 
         /* Xbox paths use backslashes -> POSIX slashes. */
         for (char* p = remainder_posix; *p; p++)
             if (*p == '\\') *p = '/';
 
-        if (sub_dir) {
-            snprintf(host_path_buf, buf_size, "%s%s/%s",
-                     base_dir, sub_dir, remainder_posix);
+        /* A host path that does not fit is refused, never cut: a cut one
+         * names a parent folder or another file (Xrecomp 76a620a7, MIT). */
+        len = sub_dir ? snprintf(host_path_buf, buf_size, "%s%s/%s",
+                                 base_dir, sub_dir, remainder_posix)
+                      : snprintf(host_path_buf, buf_size, "%s/%s", base_dir, remainder_posix);
+        if (len < 0 || (DWORD)len >= buf_size || strlen(remainder) >= sizeof(remainder_posix)) {
+            xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH, "Host path too long (%d bytes, %u at most): %s",
+                     len, (unsigned)buf_size - 1, xbox_path);
+            host_path_buf[0] = '\0';
+            return FALSE;
+        }
 
+        if (sub_dir) {
             /* Ensure the save directory tree exists. */
             char dir_path[MAX_PATH];
             snprintf(dir_path, sizeof(dir_path), "%s%s", base_dir, sub_dir);
             mkdir_p(dir_path);
-        } else {
-            snprintf(host_path_buf, buf_size, "%s/%s", base_dir, remainder_posix);
         }
 
         {
@@ -1195,7 +1591,7 @@ translate:
         /* Every host, macOS too (upstream f75bc52): a case-insensitive
          * volume opens any spelling, but the name handed back has to be the
          * disc's, the same on every host. */
-        fold_case(host_path_buf, strlen(base_dir) + (sub_dir ? strlen(sub_dir) : 0));
+        xbox_path_fold_case(host_path_buf, strlen(base_dir) + (sub_dir ? strlen(sub_dir) : 0));
 
         XBOX_TRACE(XBOX_LOG_PATH, "%s -> %s", xbox_path, host_path_buf);
         /* As the Win32 backend does: the bridge reads back the host path
@@ -1251,15 +1647,386 @@ static void empty_dir(const char *dir)
     closedir(d);
 }
 
-void xbox_PathCacheFormatted(int part)
+/* The volume table's file and image access (see "Volumes" at the end). */
+static int vol_host_read(const char *name, char *buf, size_t n)
+{
+    char path[MAX_PATH];
+    int fd;
+    ssize_t got;
+
+    if (!s_save_dir[0] || snprintf(path, sizeof path, "%s/%s", s_save_dir, name) >= (int)sizeof path)
+        return -1;
+    fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return -1;
+    got = read(fd, buf, n);
+    close(fd);
+    return got < 0 ? -1 : (int)got;
+}
+
+static int vol_host_write(const char *name, const char *buf, size_t n)
+{
+    char path[MAX_PATH], tmp[MAX_PATH];
+    int fd, ok;
+
+    if (!s_save_dir[0] || snprintf(tmp, sizeof tmp, "%s/%s.tmp", s_save_dir, name) >= (int)sizeof tmp)
+        return 0;                  /* refused, never cut */
+    snprintf(path, sizeof path, "%s/%s", s_save_dir, name);
+    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0)
+        return 0;
+    ok = write(fd, buf, n) == (ssize_t)n;
+    ok = fsync(fd) == 0 && ok;
+    close(fd);
+    if (!ok || rename(tmp, path) != 0) {
+        unlink(tmp);
+        return 0;
+    }
+    return 1;
+}
+
+static int vol_image_head(int part, unsigned char head[16])
+{
+    char path[MAX_PATH];
+    int fd;
+    ssize_t got;
+
+    if (!s_save_dir[0]
+            || snprintf(path, sizeof path, "%s/Partition%d.img", s_save_dir, part) >= (int)sizeof path)
+        return 0;
+    fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return errno == ENOENT ? 0 : -1;
+    got = pread(fd, head, 16, 0);
+    close(fd);
+    return got == 16;
+}
+
+static int vol_folder_empty(const char *name)
+{
+    char dir[MAX_PATH];
+    DIR *d;
+    struct dirent *e;
+    int empty = 1;
+
+    if (!s_save_dir[0] || snprintf(dir, sizeof dir, "%s/%s", s_save_dir, name) >= (int)sizeof dir)
+        return 0;
+    d = opendir(dir);
+    if (!d)
+        return 1;
+    while (empty && (e = readdir(d)) != NULL)
+        if (strcmp(e->d_name, ".") && strcmp(e->d_name, ".."))
+            empty = 0;
+    closedir(d);
+    return empty;
+}
+
+static void vol_empty_folder(const char *name)
 {
     char dir[MAX_PATH];
 
-    if (!s_save_dir[0] || part < 3 || part > 5)
+    /* Refused, never cut: a cut path is another folder, and this empties it. */
+    if (!s_save_dir[0] || snprintf(dir, sizeof dir, "%s/%s", s_save_dir, name) >= (int)sizeof dir)
         return;
-    snprintf(dir, sizeof dir, "%s/Cache", s_save_dir);
     empty_dir(dir);
-    fprintf(stderr, "  [PATH] cache partition %d formatted: %s emptied\n", part, dir);
+    fprintf(stderr, "  [PATH] %s emptied\n", dir);
 }
 
 #endif /* _WIN32 */
+
+/* ======================================================================== */
+/*
+ * Volumes: the cache partitions as three volumes (D3, 2026-12-21).
+ *
+ * On the console the hard disk's Partition3, 4 and 5 are three FATX volumes,
+ * each with its own root directory and its own cluster size (the FATX
+ * header's sectors-per-cluster, offset 8 [verified: xboxdevwiki "FATX"]),
+ * and a title's Z: is the one XAPI's cache table in Partition0's sector 4
+ * gives it. AntBox backed all three, and Z:, with one <save_dir>/Cache.
+ *
+ * Now each has its own folder. The one Z: is mounted on keeps Cache, so an
+ * existing install moves nothing; the other two are PartitionN, made on
+ * first use. Which partition owns Cache is decided once and kept in
+ * <save_dir>/volumes.json, so Cache stays with its partition if Z: later
+ * moves (a mapping per volume):
+ *   - volumes.json, when there is a valid one;
+ *   - else an existing install: exactly one cache image carries a FATX
+ *     header (every AntBox game's save dir has Partition5.img formatted and
+ *     its files in Cache, 2026-12-21 survey of 55 save dirs [verified]);
+ *   - else the first of: a format of a cache partition (XAPI formats only
+ *     the utility drive it is about to mount: XFormatUtilityDrive and
+ *     XMountUtilityDrive, kernel_bridge.c), or \??\Z: linked to one.
+ * Until then a cache partition reached by its device path uses its own
+ * PartitionN folder, and an unlinked Z:\ the Cache folder, as before.
+ * Nothing is moved, merged or deleted to get there. [guess] A title that
+ * formats a second cache partition before mounting its own Z: (Forza's N:
+ * is the one known title with a second drive; not an AntBox game) would
+ * give that one Cache on a new install.
+ */
+static volatile LONG s_cache_owner;   /* 3..5, or 0: none yet */
+
+/* Atomics of its own: the fuzz harness links this file alone, without the
+ * POSIX shim's Interlocked functions. */
+#if defined(_MSC_VER)
+#define vol_cas(p, x, c) InterlockedCompareExchange((p), (x), (c))
+#define vol_set(p, x)    InterlockedExchange((p), (x))
+#else
+#define vol_cas(p, x, c) __sync_val_compare_and_swap((p), (c), (x))
+#define vol_set(p, x)    __sync_lock_test_and_set((p), (x))
+#endif
+
+static LONG vol_owner(void)
+{
+    return vol_cas(&s_cache_owner, 0, 0);
+}
+
+static const char *vol_name(int part)
+{
+    static const char *const names[] = { "Partition3", "Partition4", "Partition5" };
+    if (part < 3 || part > 5)
+        return NULL;
+    return vol_owner() == part ? "Cache" : names[part - 3];
+}
+
+static const char *vol_sub(const path_rule *r, int posix)
+{
+    static const char *const win[]  = { "\\Cache", "\\Partition3", "\\Partition4", "\\Partition5" };
+    static const char *const unix_[] = { "/Cache", "/Partition3", "/Partition4", "/Partition5" };
+    int part = r->prefix[strlen(r->prefix) - 1] - '0';
+    int k = (part < 3 || part > 5 || vol_owner() == part) ? 0 : part - 2;
+    return posix ? unix_[k] : win[k];
+}
+
+/* A FATX header's sectors per cluster, or 0 when the image has none (an
+ * unformatted partition) or an implausible one. */
+static volatile LONG s_vol_spc_seen[6];   /* the last header read, per partition */
+
+static uint32_t vol_cluster_sectors(int part)
+{
+    unsigned char h[16];
+    uint32_t spc;
+
+    if (part < 1 || part > 5)
+        return 0;
+    /* An image that cannot be opened now (a title's raw handle on it shares
+     * no reading, on Win32) answers what its header said last time. */
+    switch (vol_image_head(part, h)) {
+    case -1: return (uint32_t)vol_cas(&s_vol_spc_seen[part], 0, 0);
+    case 0:  vol_set(&s_vol_spc_seen[part], 0); return 0;
+    default: break;
+    }
+    spc = memcmp(h, "FATX", 4) ? 0
+        : (uint32_t)h[8] | (uint32_t)h[9] << 8 | (uint32_t)h[10] << 16 | (uint32_t)h[11] << 24;
+    if (!(spc && spc <= 1024 && !(spc & (spc - 1))))
+        spc = 0;
+    vol_set(&s_vol_spc_seen[part], (LONG)spc);
+    return spc;
+}
+
+static void vol_save(void)
+{
+    char buf[1024];
+    int n, p;
+
+    n = snprintf(buf, sizeof buf,
+                 "{\n"
+                 "  \"version\": 1,\n"
+                 "  \"about\": \"AntBox: the folder behind each cache partition. Cache is the one the"
+                 " title's Z: was first mounted on. Change it only while the game is closed.\",\n"
+                 "  \"volumes\": [\n");
+    for (p = 3; p <= 5; p++)
+        n += snprintf(buf + n, sizeof buf - (size_t)n,
+                      "    { \"partition\": %d, \"dir\": \"%s\", \"bytes\": %llu }%s\n",
+                      p, vol_name(p), (unsigned long long)xbox_partition_image_bytes(p),
+                      p < 5 ? "," : "");
+    n += snprintf(buf + n, sizeof buf - (size_t)n, "  ]\n}\n");
+    if (!vol_host_write("volumes.json", buf, (size_t)n))
+        xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH, "volumes.json could not be written");
+}
+
+/* Partition `part` takes Cache if nothing has yet. 1 when it did. */
+static int vol_claim(int part, const char *why)
+{
+    if (part < 3 || part > 5
+            || vol_cas(&s_cache_owner, part, 0) != 0)
+        return 0;
+    xbox_log(XBOX_LOG_INFO, XBOX_LOG_PATH,
+             "cache partition %d is the Cache folder (%s)", part, why);
+    vol_save();
+    return 1;
+}
+
+/* volumes.json, as vol_save writes it. Only the names vol_name can give are
+ * taken ("Cache", or PartitionN for partition N): the file names folders
+ * under the save dir and nothing else. 1 when it was valid. */
+static int vol_load(void)
+{
+    char buf[4096];
+    const char *c = buf;
+    int n = vol_host_read("volumes.json", buf, sizeof buf - 1);
+    int owner = 0, seen = 0, bad = 0;
+
+    if (n <= 0)
+        return 0;
+    buf[n] = '\0';
+    while (!bad && (c = strstr(c, "\"partition\"")) != NULL) {
+        const char *d, *q, *e;
+        char want[16];
+        int part;
+
+        c += 11;
+        while (*c == ' ' || *c == '\t' || *c == ':')
+            c++;
+        part = (*c >= '0' && *c <= '9' && !(c[1] >= '0' && c[1] <= '9')) ? *c - '0' : -1;
+        d = strstr(c, "\"dir\"");
+        q = d ? strchr(d + 5, '"') : NULL;
+        e = q ? strchr(q + 1, '"') : NULL;
+        if (part < 3 || part > 5 || !e || (seen & (1 << part))) {
+            bad = 1;
+            break;
+        }
+        snprintf(want, sizeof want, "Partition%d", part);
+        if ((size_t)(e - q - 1) == 5 && !memcmp(q + 1, "Cache", 5)) {
+            if (owner)
+                bad = 1;
+            owner = part;
+        } else if ((size_t)(e - q - 1) != strlen(want) || memcmp(q + 1, want, strlen(want))) {
+            bad = 1;
+        }
+        seen |= 1 << part;
+        c = e + 1;
+    }
+    if (bad || seen != 0x38 || !owner) {
+        xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH,
+                 "volumes.json is not one AntBox wrote (or was edited wrongly): ignored,"
+                 " and written again once Cache's partition is known");
+        return 0;
+    }
+    vol_set(&s_cache_owner, owner);
+    return 1;
+}
+
+static void vol_init(void)
+{
+    int p, formatted = 0, count = 0;
+
+    vol_set(&s_cache_owner, 0);
+    for (p = 0; p < 6; p++)
+        vol_set(&s_vol_spc_seen[p], 0);
+    if (vol_load())
+        return;
+    for (p = 3; p <= 5; p++)
+        if (vol_cluster_sectors(p)) {
+            formatted = p;
+            count++;
+        }
+    if (count == 1)
+        vol_claim(formatted, "the only formatted cache partition: an existing install");
+    else if (count > 1)
+        xbox_log(XBOX_LOG_INFO, XBOX_LOG_PATH,
+                 "%d cache partitions are formatted: Cache goes to the one Z: is mounted on",
+                 count);
+}
+
+/* "\Device\Harddisk0\PartitionN", N 3..5, with at most a trailing
+ * separator after it, or followed by `more` when more is set: N, else 0. */
+static int vol_device_number(const char *p, int more)
+{
+    int n = match_prefix(p, "\\Device\\Harddisk0\\Partition");
+    char d;
+
+    if (!n)
+        return 0;
+    d = p[n];
+    if (d < '3' || d > '5')
+        return 0;
+    p += n + 1;
+    if (*p == '\0')
+        return d - '0';
+    if (*p != '\\' && *p != '/')
+        return 0;
+    return (more || p[1] == '\0') ? d - '0' : 0;
+}
+
+void xbox_PathDriveLinked(const char *link, const char *target)
+{
+    int part;
+
+    if (!link || !target)
+        return;
+    if (match_prefix(link, "\\??\\"))
+        link += 4;
+    if (!((link[0] == 'Z' || link[0] == 'z') && link[1] == ':' && link[2] == '\0'))
+        return;
+    part = vol_device_number(target, 0);
+    if (part)
+        vol_claim(part, "the title mounted Z: on it");
+}
+
+void xbox_PathCacheFormatted(int part)
+{
+    if (part < 3 || part > 5)
+        return;
+    /* A format claims Cache only while Cache is empty (a new install). One
+     * holding files belongs to a partition not known yet (several images
+     * formatted, no volumes.json): it is left for Z:'s mount to claim, and
+     * this format empties only PartitionN, never files of unknown owner. */
+    if (!vol_owner()) {
+        if (vol_folder_empty("Cache"))
+            vol_claim(part, "the title formatted it first, on a new install");
+        else
+            xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH,
+                     "cache partition %d formatted while Cache holds files of a partition"
+                     " not known yet: Cache is left alone until Z: is mounted", part);
+    }
+    fprintf(stderr, "  [PATH] cache partition %d formatted\n", part);
+    vol_empty_folder(vol_name(part));
+}
+
+int xbox_path_cache_partition(const char *xbox_path)
+{
+    char linked[2][512];
+    const char *p = xbox_path, *d;
+    int hop, part;
+
+    if (!p || !p[0])
+        return 0;
+    if (xbox_PathRedirectHook) {
+        const char *to = xbox_PathRedirectHook(p);
+        if (to)
+            p = to;
+    }
+    for (hop = 0; hop < 8; hop++) {
+        if (!resolve_symlink(p, linked[hop & 1], sizeof linked[0]))
+            break;
+        p = linked[hop & 1];
+    }
+    if (xbox_partition_device_digit(p))
+        return 0;                       /* the raw device: its image */
+    part = vol_device_number(p, 1);
+    if (part)
+        return part;
+    d = match_prefix(p, "\\??\\") ? p + 4 : p;
+    if ((d[0] == 'Z' || d[0] == 'z') && d[1] == ':'
+            && (d[2] == '\\' || d[2] == '/' || d[2] == '\0')) {
+        LONG owner = vol_owner();
+        return owner ? (int)owner : XBOX_VOL_UTILITY;
+    }
+    return 0;
+}
+
+int xbox_volume_describe(int part, xbox_volume_desc *out)
+{
+    const char *name;
+
+    if (!out || part < 1 || part > 5)
+        return 0;
+    memset(out, 0, sizeof *out);
+    out->partition = part;
+    name = part >= 3 ? vol_name(part) : "";      /* 1 and 2: not folders of their own */
+    snprintf(out->dir, sizeof out->dir, "%s", name ? name : "");
+    out->bytes = xbox_partition_image_bytes(part);
+    out->sectors_per_cluster = vol_cluster_sectors(part);
+    out->holds_cache = part >= 3 && vol_owner() == part;
+    return 1;
+}

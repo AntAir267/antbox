@@ -13,7 +13,10 @@
  * The title writes there. When its last handle closes, a thread of the
  * guard's own flushes the new file to the disk and renames it over the old
  * name. The old file is whole until that rename and the new one is whole
- * after it; there is no moment with half of each.
+ * after it; there is no moment with half of each. When the disk refused a
+ * part of the new file (full, or an error) and the title did not write that
+ * part again, the new file is dropped and the old one stays, or what the
+ * title last flushed before that (xbox_saveguard_flushed).
  *
  * Off unless the port turns it on; with it off, the file layer does
  * exactly what it did.
@@ -42,7 +45,8 @@ void xbox_SaveGuardEnable(const char *title_id);
 
 /* Called on the guard's thread right before a changed file takes the old
  * one's place: the port's moment to keep the save as it still is. Not
- * called when the new file has the same bytes as the old. */
+ * called when the new file has the same bytes as the old. It must not wait
+ * for a thread of the title: an open of the same save waits for it. */
 void xbox_SaveGuardSetHook(void (*before_replace)(void));
 
 /* How many files are written but not yet in place (0: a quit loses
@@ -83,18 +87,34 @@ void xbox_SaveGuardFaultAt(int step);
 
 /* ── the file layer (kernel_file.c) ────────────────────────────────── */
 
-/* Before a file is opened. `host_path` is the translated path; when the
- * file is guarded and the open writes, it is rewritten to the new file's
+/* Before a file is opened. `host_path` is the translated path; `mode` is
+ * what the open can do. When the file is guarded and the open writes, the
+ * path is rewritten to the new file's
  * path and a token comes back for xbox_saveguard_opened. NULL: open as
  * always. An open of a file whose new version is still on its way to the
  * disk waits for it here. */
-void *xbox_saveguard_open(xbox_host_char *host_path, unsigned n, int write_access, int directory);
+#define XBOX_SAVE_OPEN_READ    0
+#define XBOX_SAVE_OPEN_WRITE   1
+#define XBOX_SAVE_OPEN_DELETE  2    /* no writing, but a delete or a rename */
+void *xbox_saveguard_open(xbox_host_char *host_path, unsigned n, int mode, int directory);
 
 /* After that open: the handle it gave, or ok = 0 when it failed. */
 void xbox_saveguard_opened(void *token, HANDLE h, int ok);
 
-/* The title wrote to, or set the size of, this handle. */
-void xbox_saveguard_wrote(HANDLE h, unsigned bytes);
+/* The title wrote `bytes` to this handle at `at` (-1: they end at the
+ * position now). */
+void xbox_saveguard_wrote(HANDLE h, unsigned bytes, long long at);
+/* The title set the file's size. */
+void xbox_saveguard_resized(HANDLE h, long long size);
+/* The system refused a write of `len` bytes at `at` (-1: at the position),
+ * or, with `size_set`, to grow the file by them; `code` is its error (errno,
+ * GetLastError). Only an error of the disk counts, one of the call does
+ * not. */
+void xbox_saveguard_failed(HANDLE h, long long at, long long len, unsigned code, int size_set);
+
+/* The title flushed this handle: what the file holds now is put in place
+ * even if the title never closes it, on the way out or by the next start. */
+void xbox_saveguard_flushed(HANDLE h);
 
 /* The title deleted the file through this handle (delete on close): the
  * file of the real name goes with it. */
@@ -106,8 +126,19 @@ void xbox_saveguard_undeleted(HANDLE h);
  * the new file to the guard's thread and returns at once. */
 void xbox_saveguard_close(HANDLE h);
 
+/* Before a delete by name, and after it (or after the name was not found):
+ * a newer save that waits beside the file goes too. 1 when there was one. */
+void xbox_saveguard_deleting(const xbox_host_char *host_path);
+int xbox_saveguard_name_deleted(const xbox_host_char *host_path);
+
+/* Before the file of this handle is renamed to `to`, and after: a newer save
+ * that waits beside it is the new name's, and one of the new name's is
+ * overtaken. */
+void xbox_saveguard_renaming(const xbox_host_char *to);
+void xbox_saveguard_renamed(HANDLE h, const xbox_host_char *to);
+
 /* Before a look at a guarded path or folder by name (attributes, a
- * listing, a delete): waits until nothing is on its way to the disk, so
+ * listing): waits until nothing is on its way to the disk, so
  * the answer is the one after the save. */
 void xbox_saveguard_settle(const xbox_host_char *host_path);
 

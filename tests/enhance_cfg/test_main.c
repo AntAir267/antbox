@@ -414,6 +414,21 @@ static void test_layers(void)
     recomp_env_reload();
     CHECK(enhance_cfg_int("render.scale", 1) == 2);
 
+    /* what the code set outlives a reload; the environment still wins, and
+     * the code's value is back when it goes */
+    recomp_env_set(RENV_RENDER_SCALE, "4");
+    recomp_env_reload();
+    CHECK(enhance_cfg_int("render.scale", 1) == 4);
+    set_env("RECOMP_RENDER_SCALE", "5");
+    recomp_env_reload();
+    CHECK(enhance_cfg_int("render.scale", 1) == 5);
+    set_env("RECOMP_RENDER_SCALE", NULL);
+    recomp_env_reload();
+    CHECK(enhance_cfg_int("render.scale", 1) == 4);
+    recomp_env_set(RENV_RENDER_SCALE, NULL);
+    recomp_env_reload();
+    CHECK(enhance_cfg_int("render.scale", 1) == 2);
+
     /* RECOMP_ENHANCE_CONFIG: one file, or none */
     recomp_env_set(RENV_ENHANCE_CONFIG, "ecfg_root/enhance.toml");
     CHECK(enhance_cfg_init("ecfg_root", "TITLE") == 1);
@@ -527,12 +542,17 @@ static void test_enhance_init(void)
     recomp_env_set(RENV_DISPLAY_ASPECT, "16:9");
     CHECK(xbox_enhance_init(".", NULL) == 0 && o->render_scale == 1);
 
-    /* present.pacing: spin by default, from the file, env over file, and a
+    /* present.pacing: the host's default (enhance.c: sleep where the overlay
+     * offers Balanced, spin on macOS; it was spin everywhere), from the file, env over file, and a
      * bad value reported with the file answering. */
     recomp_env_set(RENV_DISPLAY_ASPECT, NULL);
     recomp_env_set(RENV_ENHANCE_CONFIG, "none");
     s_pacing_mode = -1;
+#if defined(__APPLE__)
     CHECK(xbox_enhance_init(".", NULL) == 0 && s_pacing_mode == 0);
+#else
+    CHECK(xbox_enhance_init(".", NULL) == 0 && s_pacing_mode == 1);
+#endif
     write_file("ecfg_pacing.toml", "[present]\npacing = \"sleep\"\n");
     recomp_env_set(RENV_ENHANCE_CONFIG, "ecfg_pacing.toml");
     CHECK(xbox_enhance_init(".", NULL) == 0 && s_pacing_mode == 1);

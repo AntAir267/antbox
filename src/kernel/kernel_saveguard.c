@@ -23,6 +23,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -36,6 +37,7 @@
 #define hlen           wcslen
 #define hcpy(d, n, s)  _snwprintf((d), (n), L"%ls", (s))
 #define hcmp           _wcsicmp
+#define hicmp          _wcsicmp
 #define hncmp          _wcsnicmp
 #define HSEP(c)        ((c) == L'\\' || (c) == L'/')
 #else
@@ -43,6 +45,7 @@
 #define hlen           strlen
 #define hcpy(d, n, s)  snprintf((d), (n), "%s", (s))
 #define hcmp           strcmp
+#define hicmp          strcasecmp
 #define hncmp          strncmp
 #define HSEP(c)        ((c) == '/')
 #endif
@@ -60,6 +63,7 @@ static const xbox_host_char k_pend[] = HC(".~pend");
 #define ROOTS    4
 #define ENTRIES  16
 #define HANDLES  4
+#define BADS     8
 
 typedef enum { E_FREE, E_OPEN, E_QUEUED, E_COMMITTING } entry_state;
 
@@ -73,6 +77,14 @@ typedef struct {
     int            deleted;           /* the title deleted it by handle */
     unsigned       writes;            /* the title's calls, for the log */
     unsigned long long bytes;
+    struct {
+        long long  lo, hi;
+        int        size_set;          /* by a size set, not a write */
+    }              bad[BADS];         /* what the disk refused, not written since */
+    int            n_bad;
+    unsigned       bad_code;
+    unsigned       flushed;           /* `writes` at the last flush */
+    int            flushing;
 #if defined(_WIN32)
     HANDLE         flush;             /* a duplicate, to flush and close */
 #else
@@ -88,8 +100,9 @@ static void         (*s_hook)(void);
 static volatile int   s_fault_at;
 static int            s_fail_replace;     /* tests: replaces made to fail */
 
-/* Pending: a save whose rename over the old file failed. Its new file is
- * kept as <name>.~pend; reads of the name see it, the next open for writing
+/* Pending: a save whose rename over the old file failed, or what the title
+ * last flushed of a file it has open (`flushed`: xbox_saveguard_flushed). The
+ * file is <name>.~pend; reads of the name see it, the next open for writing
  * starts from it, and the rename is tried again at the next save's close
  * and on the way out. After SG_TRIES failed tries the overlay is told
  * (xbox_SaveGuardProblem). What is still pending at the end stays on the
@@ -98,14 +111,18 @@ static int            s_fail_replace;     /* tests: replaces made to fail */
 typedef struct {
     int            used;
     int            tries;
+    int            flushed;               /* no rename failed: see saveguard_flushed */
+    HANDLE         del_h;                 /* open on `real` to delete or rename it */
+    int            del_mark;
     unsigned       code;                  /* the system's error of the last try */
     xbox_host_char real[MAX_PATH];
     xbox_host_char pend[MAX_PATH];
 } pend_entry;
 static pend_entry     s_pend[ENTRIES];
-static int            s_retry_due;
+static int            s_retry_due, s_flushed_due;
 static char           s_problem[400];
 static int            s_problem_seq, s_problem_on;
+static int            s_lost;             /* the last save was refused by the disk */
 
 #if defined(_WIN32)
 static CRITICAL_SECTION   s_mu;
@@ -176,6 +193,8 @@ static const xbox_host_char *leaf(const xbox_host_char *p)
 #endif
 
 /* ── files ─────────────────────────────────────────────────────────── */
+
+static int disk_error(unsigned code);
 
 static int h_exists(const xbox_host_char *p)
 {
@@ -253,6 +272,31 @@ static int h_copy(const xbox_host_char *from, const xbox_host_char *to)
     if (!ok)
         h_unlink(to);
     return ok;
+}
+
+/* A file's bytes on the disk; 0 when the disk refused them. */
+static int h_sync(const xbox_host_char *p)
+{
+    unsigned bad = 0;
+#if defined(_WIN32)
+    HANDLE h = CreateFileW(p, GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE)
+        return 0;
+    if (!FlushFileBuffers(h))
+        bad = (unsigned)GetLastError();
+    CloseHandle(h);
+#else
+    int fd = open(p, O_RDONLY);
+    if (fd < 0)
+        return 0;
+#if defined(__APPLE__) && defined(F_FULLFSYNC)
+    if (fcntl(fd, F_FULLFSYNC) != 0)
+#endif
+        if (fsync(fd) != 0)
+            bad = (unsigned)errno;
+    close(fd);
+#endif
+    return !disk_error(bad);
 }
 
 /* 1 when both are there with the same bytes. */
@@ -348,6 +392,39 @@ static long long h_mtime(const xbox_host_char *p)
 #endif
 }
 
+/* An error of the disk, not of the call: the file is short of what the
+ * title wrote. (FlushFileBuffers says ERROR_ACCESS_DENIED for a handle
+ * without write access, fsync EINVAL where there is no sync.) */
+static int disk_error(unsigned code)
+{
+    switch (code) {
+#if defined(_WIN32)
+    case ERROR_DISK_FULL:
+    case ERROR_HANDLE_DISK_FULL:
+    case ERROR_DISK_QUOTA_EXCEEDED:
+    case ERROR_WRITE_PROTECT:
+    case ERROR_WRITE_FAULT:
+    case ERROR_IO_DEVICE:
+    case ERROR_CRC:
+    case ERROR_SECTOR_NOT_FOUND:
+    case ERROR_NOT_READY:
+    case ERROR_DEV_NOT_EXIST:
+    case ERROR_NETNAME_DELETED:
+#else
+    case ENOSPC:
+    case EDQUOT:
+    case EFBIG:
+    case EIO:
+    case EROFS:
+    case ENXIO:
+    case ENODEV:
+#endif
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 /* The system's reason, in words a player can act on. */
 static void reason_text(unsigned code, char *out, size_t n)
 {
@@ -419,18 +496,25 @@ static void problem_set(const pend_entry *p)
     fprintf(stderr, LOGP LEAF_FMT ": %s\n", leaf(p->real), s_problem);
 }
 
-/* A pending save is done with (put in place, or overtaken by a newer one
- * that was); with the lock held. */
-static void pend_drop(pend_entry *p, int remove_file)
+/* Is there still something to tell the player? With the lock held. */
+static void problem_check(void)
 {
-    int i, left = 0;
-    if (remove_file && hcmp(p->pend, p->real))
-        h_unlink(p->pend);
-    p->used = 0;
+    int i, left = s_lost;
     for (i = 0; i < ENTRIES; i++)
         left |= s_pend[i].used && s_pend[i].tries >= SG_TRIES;
     if (!left)
         s_problem_on = 0;
+}
+
+/* A pending save is done with (put in place, or overtaken by a newer one
+ * that was); with the lock held. */
+static void pend_drop(pend_entry *p, int remove_file)
+{
+    if (remove_file && hcmp(p->pend, p->real))
+        h_unlink(p->pend);
+    p->used = 0;
+    p->del_h = NULL;
+    problem_check();
 }
 
 /* The rename of `shadow` over `real` failed (code): the new file is kept as
@@ -462,6 +546,7 @@ static void pend_add(const xbox_host_char *real, const xbox_host_char *shadow, u
         if (p->used && hcmp(p->pend, pend) && hcmp(p->pend, p->real))
             h_unlink(p->pend);        /* an older pending one: this is newer */
         p->used = 1;
+        p->flushed = 0;
         hcpy(p->real, MAX_PATH, real);
         hcpy(p->pend, MAX_PATH, pend);
         p->tries++;
@@ -480,16 +565,17 @@ static void pend_add(const xbox_host_char *real, const xbox_host_char *shadow, u
     }
 }
 
-/* Try the pending renames again: those under SG_TRIES tries, or all of them
- * (the way out). With the lock held; a rename can take half a second on
- * Windows (h_replace), and only a save that failed pays it. */
+/* Try the pending renames again: those under SG_TRIES tries whose rename has
+ * failed, or all of them (the way out). With the lock held; a rename can
+ * take half a second on Windows (h_replace), and only a save that failed
+ * pays it. */
 static void pend_retry(int all)
 {
     int i;
     for (i = 0; i < ENTRIES; i++) {
         pend_entry *p = &s_pend[i];
         unsigned code = 0;
-        if (!p->used || (!all && p->tries >= SG_TRIES))
+        if (!p->used || (!all && (p->tries >= SG_TRIES || p->flushed)))
             continue;
         if (!h_exists(p->pend)) {
             pend_drop(p, 0);
@@ -532,8 +618,6 @@ static guard_entry *entry_of_handle(HANDLE h, int *slot)
 
 /* ── the commit, on a thread of its own ────────────────────────────── */
 
-/* Flush what the title wrote, then put it in the real file's place: the
- * rename is the one moment the save changes, and it changes whole. */
 /* A newer whole save of `real` is in place (or it was deleted): what was
  * pending for it is overtaken. Without the lock. */
 static void pend_done(const xbox_host_char *real)
@@ -546,16 +630,61 @@ static void pend_done(const xbox_host_char *real)
     UNLOCK();
 }
 
+/* The new file is short of something the title wrote: it does not take the
+ * old one's place. */
+static void refused(guard_entry *e, unsigned code)
+{
+    char why[200];
+    pend_entry *p;
+    unsigned c2 = 0;
+    int kept = h_exists(e->real), flushed;
+
+    reason_text(code, why, sizeof why);
+    h_unlink(e->shadow);
+    LOCK();
+    p = pend_of(e->real);
+    /* What the title flushed before the disk refused anything can be whole
+     * saves of this session, or the first half of this very one. It stays
+     * as if the title had not closed the file: read from now on, overtaken
+     * by the next save, and put in place (place_flushed, after the port's
+     * hook) on the way out. With no older save to keep: in place now. */
+    flushed = p && p->flushed;
+    if (flushed && !kept && put_in_place(p->pend, p->real, &c2))
+        pend_drop(p, 0);
+    s_lost = 1;
+    snprintf(s_problem, sizeof s_problem, "A save could not be written: %s%s.", why,
+             flushed ? "; the save as the game last stored it before that is kept"
+             : p || kept ? "; your previous save is kept" : "");
+    s_problem_seq++;
+    s_problem_on = 1;
+    UNLOCK();
+    fprintf(stderr, LOGP LEAF_FMT ": the disk did not take all of the new file (%s): it is dropped, "
+            "%s\n", leaf(e->real), why, flushed ? "what the title last flushed is kept"
+            : kept ? "the previous one stays" : "there was none before");
+}
+
+/* A whole save is on the disk: a refused one before it is old news. */
+static void not_refused(void)
+{
+    LOCK();
+    s_lost = 0;
+    problem_check();
+    UNLOCK();
+}
+
+/* Flush what the title wrote, then put it in the real file's place: the
+ * rename is the one moment the save changes, and it changes whole. */
 static void commit(guard_entry *e)
 {
     double t0 = now_ms(), t_flush;
-    unsigned code = 0;
+    unsigned code = 0, bad = 0;
     int changed;
 
     fault(XBOX_SAVE_FAULT_BEFORE_FLUSH);
 #if defined(_WIN32)
     if (e->flush && e->flush != INVALID_HANDLE_VALUE) {
-        FlushFileBuffers(e->flush);
+        if (!FlushFileBuffers(e->flush))
+            bad = (unsigned)GetLastError();
         CloseHandle(e->flush);
     }
 #else
@@ -564,8 +693,10 @@ static void commit(guard_entry *e)
         /* fsync on macOS stops at the drive's cache; this goes through it. */
         if (fcntl(e->flush, F_FULLFSYNC) != 0)
 #endif
-            fsync(e->flush);
-        close(e->flush);
+            if (fsync(e->flush) != 0)
+                bad = (unsigned)errno;
+        if (close(e->flush) != 0 && !disk_error(bad))
+            bad = (unsigned)errno;
     }
 #endif
     t_flush = now_ms() - t0;
@@ -583,12 +714,18 @@ static void commit(guard_entry *e)
         }
         return;
     }
+    if (e->n_bad || disk_error(bad)) {
+        refused(e, e->n_bad ? e->bad_code : bad);
+        return;
+    }
     changed = !h_exists(e->real) || !h_same(e->shadow, e->real);
     if (!changed) {
         /* The same bytes again (a title rewrites its meta file at every
          * save): nothing to replace, nothing to keep a copy of. */
         h_unlink(e->shadow);
         pend_done(e->real);
+        if (e->writes)
+            not_refused();
         if (e->writes)                /* opened for writing and not written: not worth a line */
             fprintf(stderr, LOGP LEAF_FMT ": written with the same content (%u writes, %llu bytes), left as it is\n",
                 leaf(e->real), e->writes, e->bytes);
@@ -611,9 +748,44 @@ static void commit(guard_entry *e)
     }
     /* A newer save is in place: one that waited is overtaken. */
     pend_done(e->real);
+    not_refused();
     fprintf(stderr, LOGP LEAF_FMT ": replaced (%u writes, %llu bytes; flush %.1f ms, all %.1f ms)\n",
             leaf(e->real), e->writes, e->bytes, t_flush, now_ms() - t0);
     fault(XBOX_SAVE_FAULT_AFTER_REPLACE);
+}
+
+/* What the title last flushed of a file it still has open (the way out),
+ * with the port's moment before it like any other save. With the lock held;
+ * it is let go for the hook. */
+static void place_flushed(void)
+{
+    int i, any = 0;
+    for (i = 0; i < ENTRIES; i++) {
+        pend_entry *p = &s_pend[i];
+        if (p->used && p->flushed && h_exists(p->real) && h_same(p->pend, p->real))
+            pend_drop(p, 1);
+        any |= p->used && p->flushed;
+    }
+    if (any && s_hook) {
+        UNLOCK();
+        s_hook();
+        LOCK();
+    }
+    for (i = 0; i < ENTRIES; i++) {
+        pend_entry *p = &s_pend[i];
+        unsigned code = 0;
+        if (!p->used || !p->flushed)
+            continue;
+        p->flushed = 0;
+        if (put_in_place(p->pend, p->real, &code)) {
+            fprintf(stderr, LOGP LEAF_FMT ": still open; what the title last flushed is in place\n",
+                    leaf(p->real));
+            pend_drop(p, 0);
+        } else {
+            p->tries++;
+            p->code = code;
+        }
+    }
 }
 
 #if defined(_WIN32)
@@ -634,6 +806,12 @@ static void *worker(void *arg)
              * the pending ones are tried again, after that save. */
             s_retry_due = 0;
             pend_retry(0);
+            SIGNAL();
+            continue;
+        }
+        if (!e && s_flushed_due) {
+            place_flushed();
+            s_flushed_due = 0;
             SIGNAL();
             continue;
         }
@@ -669,33 +847,90 @@ static void start_worker(void)
 #endif
 }
 
+/* pend_entry.del_h while the open it is for is under way. */
+#define DEL_OPENING ((HANDLE)(intptr_t)-1)
+
 /* ── the file layer's hooks ────────────────────────────────────────── */
 
-/* Until nothing of `real` is waiting to be put in place (a read right after
- * a save must see the save). Called with the lock held. */
-static void wait_committed(const xbox_host_char *real)
+/* A save of this name, or of a file somewhere in the folder of this name,
+ * on its way to its place. With the lock held. */
+static guard_entry *entry_in(const xbox_host_char *dir)
 {
-    int tries = 0;
+    size_t n = hlen(dir);
+    int i;
+    while (n > 1 && HSEP(dir[n - 1]))
+        n--;
+    for (i = 0; i < ENTRIES; i++)
+        if ((s_entry[i].state == E_QUEUED || s_entry[i].state == E_COMMITTING)
+                && !hncmp(s_entry[i].real, dir, n) && (!s_entry[i].real[n] || HSEP(s_entry[i].real[n])))
+            return &s_entry[i];
+    return NULL;
+}
+
+/* Until nothing of `real` is on its way to its place: a read right after a
+ * save must see the save, and a write, a delete or a rename that went ahead
+ * would be undone by the older file's rename. No limit: the worker always
+ * gets to the end of a commit, however slow the disk is. With `folder`, of
+ * anything in it too. Called with the lock held. */
+static void wait_committed(const xbox_host_char *real, int folder)
+{
+    double t0 = 0;
+    int said = 0;
     for (;;) {
-        guard_entry *e = entry_of_path(real);
-        if (!e || e->state == E_OPEN || ++tries > 50)
+        guard_entry *e = folder ? entry_in(real) : entry_of_path(real);
+        if (!e || e->state == E_OPEN)
             return;
+        if (t0 == 0)
+            t0 = now_ms();
+        if (!said && now_ms() - t0 > 5000) {
+            said = 1;
+            fprintf(stderr, LOGP LEAF_FMT ": still being written after 5 s; the title waits for it\n",
+                    leaf(real));
+        }
         WAIT(100);
     }
 }
 
-void *xbox_saveguard_open(xbox_host_char *host_path, unsigned n, int write_access, int directory)
+/* A path relative to a handle comes as \\?\C:\... on Windows; the save
+ * trees' paths are without that. */
+static const xbox_host_char *plain(const xbox_host_char *p)
+{
+#if defined(_WIN32)
+    if (!wcsncmp(p, L"\\\\?\\", 4) && p[4] && p[5] == L':')
+        return p + 4;
+#endif
+    return p;
+}
+
+void *xbox_saveguard_open(xbox_host_char *host_path, unsigned n, int mode, int directory)
 {
     guard_entry *e;
     int i;
 
-    if (!s_ready || directory || !guarded(host_path) || xbox_saveguard_hidden_name(host_path))
+    const xbox_host_char *real = mode == XBOX_SAVE_OPEN_WRITE ? host_path : plain(host_path);
+    if (!s_ready || directory || !guarded(real) || xbox_saveguard_hidden_name(real))
         return NULL;
     LOCK();
-    wait_committed(host_path);
-    if (!write_access) {
-        /* A newer save waits beside the file: a read sees that one. */
-        pend_entry *p = pend_of(host_path);
+    wait_committed(real, 0);
+    if (mode != XBOX_SAVE_OPEN_WRITE) {
+        /* A newer save waits beside the file: a read sees that one. A delete
+         * or a rename is of both: put in place first, and when that still
+         * fails the handle is the old file's and the newer one follows it
+         * (at the close, or saveguard_renamed). */
+        pend_entry *p = pend_of(real);
+        if (p && mode == XBOX_SAVE_OPEN_DELETE && h_exists(p->real)) {
+            unsigned code = 0;
+            if (!p->flushed && h_exists(p->pend) && put_in_place(p->pend, p->real, &code)) {
+                pend_drop(p, 0);
+            } else if (!p->del_h) {
+                p->del_h = DEL_OPENING;
+                p->del_mark = 0;
+                UNLOCK();
+                return p;
+            }
+            UNLOCK();
+            return NULL;
+        }
         if (p && hlen(p->pend) + 1 <= n && h_exists(p->pend))
             hcpy(host_path, n, p->pend);
         UNLOCK();
@@ -759,6 +994,13 @@ void xbox_saveguard_opened(void *token, HANDLE h, int ok)
     if (!e)
         return;
     LOCK();
+    for (k = 0; k < ENTRIES; k++)
+        if (token == (void *)&s_pend[k]) {        /* to delete or rename */
+            if (s_pend[k].del_h == DEL_OPENING)
+                s_pend[k].del_h = ok ? h : NULL;
+            UNLOCK();
+            return;
+        }
     for (k = 0; k < e->n_handles && e->h[k]; k++)
         ;
     if (ok && k < e->n_handles) {
@@ -777,16 +1019,67 @@ void xbox_saveguard_opened(void *token, HANDLE h, int ok)
     UNLOCK();
 }
 
-void xbox_saveguard_wrote(HANDLE h, unsigned bytes)
+/* An unlocked glance: is a guarded file open (usually none is)? */
+static int any_open(void)
+{
+    int i, any = 0;
+    if (!s_ready)
+        return 0;
+    for (i = 0; i < ENTRIES; i++)
+        any |= s_entry[i].state == E_OPEN;
+    return any;
+}
+
+/* lo..hi was refused. With the list full it is joined to the last one, the
+ * bytes between them too. */
+static void bad_add(guard_entry *e, long long lo, long long hi, int size_set)
+{
+    int i;
+    for (i = 0; i < e->n_bad; i++)    /* tried again and refused again: the same one */
+        if (e->bad[i].size_set == size_set && lo <= e->bad[i].hi && hi >= e->bad[i].lo)
+            break;
+    if (i == e->n_bad && e->n_bad < BADS) {
+        e->bad[i].lo = lo;
+        e->bad[i].hi = hi;
+        e->bad[i].size_set = size_set;
+        e->n_bad++;
+        return;
+    }
+    if (i == e->n_bad)
+        i--;
+    if (lo < e->bad[i].lo) e->bad[i].lo = lo;
+    if (hi > e->bad[i].hi) e->bad[i].hi = hi;
+    e->bad[i].size_set &= size_set;
+}
+
+/* lo..hi was written: no longer missing. */
+static void bad_cut(guard_entry *e, long long lo, long long hi)
+{
+    int i;
+    for (i = e->n_bad - 1; i >= 0; i--) {
+        long long end = e->bad[i].hi;
+        if (lo >= hi || lo >= end || hi <= e->bad[i].lo)
+            continue;
+        if (lo > e->bad[i].lo && hi < end) {      /* out of its middle */
+            if (e->n_bad == BADS)
+                continue;             /* no room for two: all of it stays */
+            e->bad[i].hi = lo;
+            bad_add(e, hi, end, e->bad[i].size_set);
+        } else if (lo > e->bad[i].lo) {
+            e->bad[i].hi = lo;
+        } else if (hi < end) {
+            e->bad[i].lo = hi;
+        } else {
+            e->bad[i] = e->bad[--e->n_bad];
+        }
+    }
+}
+
+void xbox_saveguard_wrote(HANDLE h, unsigned bytes, long long at)
 {
     guard_entry *e;
-    int i, any = 0;
 
-    if (!s_ready)
-        return;
-    for (i = 0; i < ENTRIES; i++)       /* unlocked glance: usually nothing is open */
-        any |= s_entry[i].state == E_OPEN;
-    if (!any)
+    if (!any_open())
         return;
     LOCK();
     e = entry_of_handle(h, NULL);
@@ -794,41 +1087,229 @@ void xbox_saveguard_wrote(HANDLE h, unsigned bytes)
         e->dirty = 1;
         e->writes++;
         e->bytes += bytes;
+        if (e->n_bad) {               /* maybe what was refused, written again */
+            long long lo = at >= 0 ? at : xbox_FileHandleTell(h) - (long long)bytes;
+            bad_cut(e, lo, lo + (long long)bytes);
+        }
     }
     UNLOCK();
     if (e)
         fault(XBOX_SAVE_FAULT_AFTER_WRITE);
 }
 
-void xbox_saveguard_deleted(HANDLE h)
+void xbox_saveguard_resized(HANDLE h, long long size)
 {
     guard_entry *e;
+    int i;
+
+    if (!any_open())
+        return;
+    LOCK();
+    e = entry_of_handle(h, NULL);
+    if (e) {
+        e->dirty = 1;
+        e->writes++;
+        /* A size that was refused: this one, larger or smaller, is what the
+         * title settled for. A write that was refused: cut off with the end. */
+        for (i = e->n_bad - 1; i >= 0; i--) {
+            if (e->bad[i].hi > size)
+                e->bad[i].hi = size;
+            if (e->bad[i].size_set || e->bad[i].hi <= e->bad[i].lo)
+                e->bad[i] = e->bad[--e->n_bad];
+        }
+    }
+    UNLOCK();
+    if (e)
+        fault(XBOX_SAVE_FAULT_AFTER_WRITE);
+}
+
+void xbox_saveguard_failed(HANDLE h, long long at, long long len, unsigned code, int size_set)
+{
+    guard_entry *e;
+
+    if (len <= 0 || !disk_error(code) || !any_open())
+        return;
+    LOCK();
+    e = entry_of_handle(h, NULL);
+    if (e) {
+        e->dirty = 1;                 /* a part of it may be there */
+        e->writes++;
+        if (at < 0)
+            at = xbox_FileHandleTell(h);
+        bad_add(e, at, at + len, size_set);
+        e->bad_code = code;
+    }
+    UNLOCK();
+}
+
+/* A title can keep its save open and only flush it. A copy as of the flush
+ * waits beside the file as a pending save does: the last close overtakes it,
+ * and when there is none it is put in place on the way out or by the next
+ * start. Not at the flush itself: a title that flushes between the parts of
+ * one save would have half of it in place meanwhile. */
+void xbox_saveguard_flushed(HANDLE h)
+{
+    xbox_host_char from[MAX_PATH], to[MAX_PATH], tmp[MAX_PATH];
+    guard_entry *e;
+    pend_entry *p;
+    unsigned at, code = 0;
+    size_t n;
+    int i, ok;
+
+    if (!any_open())
+        return;
+    LOCK();
+    e = entry_of_handle(h, NULL);
+    if (!e || e->flushing || e->deleted || e->writes == e->flushed || e->n_bad
+            || (n = hlen(e->real)) + PEND_LEN + SUFFIX_LEN + 1 > MAX_PATH) {
+        UNLOCK();
+        return;
+    }
+    e->flushing = 1;
+    at = e->writes;
+    hcpy(from, MAX_PATH, e->shadow);
+    hcpy(to, MAX_PATH, e->real);
+    memcpy(to + n, k_pend, sizeof k_pend);
+    hcpy(tmp, MAX_PATH, to);          /* a half made one is no pending save */
+    memcpy(tmp + n + PEND_LEN, k_suffix, sizeof k_suffix);
+    UNLOCK();
+    ok = h_copy(from, tmp) && h_sync(tmp);
+    LOCK();
+    e = entry_of_handle(h, NULL);
+    if (e)
+        e->flushing = 0;
+    p = e ? pend_of(e->real) : NULL;
+    if (p && !p->flushed)
+        ok = 0;                       /* a whole save waits there: it stays */
+    for (i = 0; e && !p && i < ENTRIES; i++)
+        if (!s_pend[i].used) {
+            p = &s_pend[i];
+            memset(p, 0, sizeof *p);
+        }
+    if (ok && p && h_replace(tmp, to, &code)) {
+        hcpy(p->real, MAX_PATH, e->real);
+        hcpy(p->pend, MAX_PATH, to);
+        p->used = p->flushed = 1;
+        e->flushed = at;
+    } else {
+        h_unlink(tmp);
+        if (e && !(p && !p->flushed))
+            fprintf(stderr, LOGP LEAF_FMT ": what the title flushed could not be kept beside it; it is "
+                    "safe only once the title closes the file\n", leaf(e->real));
+    }
+    UNLOCK();
+}
+
+/* The pending save whose old file this handle is to delete or rename. With
+ * the lock held. */
+static pend_entry *pend_of_handle(HANDLE h)
+{
+    int i;
+    for (i = 0; i < ENTRIES; i++)
+        if (s_pend[i].used && h && s_pend[i].del_h == h)
+            return &s_pend[i];
+    return NULL;
+}
+
+static void delete_mark(HANDLE h, int on)
+{
+    guard_entry *e;
+    pend_entry *p;
 
     if (!s_ready)
         return;
     LOCK();
     e = entry_of_handle(h, NULL);
+    p = pend_of_handle(h);
     if (e)
-        e->deleted = 1;
+        e->deleted = on;
+    if (p)
+        p->del_mark = on;
     UNLOCK();
+}
+
+void xbox_saveguard_deleted(HANDLE h)
+{
+    delete_mark(h, 1);
 }
 
 void xbox_saveguard_undeleted(HANDLE h)
 {
-    guard_entry *e;
+    delete_mark(h, 0);
+}
 
+void xbox_saveguard_deleting(const xbox_host_char *host_path)
+{
     if (!s_ready)
         return;
     LOCK();
+    wait_committed(plain(host_path), 1);  /* a folder: its files' too, or it is not empty */
+    UNLOCK();
+}
+
+int xbox_saveguard_name_deleted(const xbox_host_char *host_path)
+{
+    pend_entry *p;
+    int had = 0;
+
+    if (!s_ready || !guarded(plain(host_path)))
+        return 0;
+    LOCK();
+    p = pend_of(plain(host_path));
+    if (p) {
+        had = h_exists(p->pend);
+        pend_drop(p, 1);
+    }
+    UNLOCK();
+    return had;
+}
+
+void xbox_saveguard_renaming(const xbox_host_char *to)
+{
+    xbox_saveguard_deleting(to);
+}
+
+void xbox_saveguard_renamed(HANDLE h, const xbox_host_char *to)
+{
+    xbox_host_char pend[MAX_PATH];
+    guard_entry *e;
+    pend_entry *p, *old;
+    unsigned code = 0;
+    size_t n;
+
+    if (!s_ready)
+        return;
+    to = plain(to);
+    n = hlen(to);
+    LOCK();
     e = entry_of_handle(h, NULL);
-    if (e)
-        e->deleted = 0;
+    if (e) {
+        /* The file being written was the one renamed: nothing is left of
+         * the old name. */
+        if (hicmp(e->real, to))
+            h_unlink(e->real);
+        p = pend_of(e->real);
+        if (p)
+            pend_drop(p, 1);
+    }
+    p = pend_of_handle(h);
+    old = pend_of(to);
+    if (old && old != p)
+        pend_drop(old, 1);
+    if (p && n + PEND_LEN + 1 <= MAX_PATH) {
+        hcpy(p->real, MAX_PATH, to);
+        hcpy(pend, MAX_PATH, to);
+        memcpy(pend + n, k_pend, sizeof k_pend);
+        if (h_replace(p->pend, pend, &code))
+            hcpy(p->pend, MAX_PATH, pend);
+    }
     UNLOCK();
 }
 
 void xbox_saveguard_settle(const xbox_host_char *host_path)
 {
-    int i, tries = 0, busy;
+    double t0;
+    int i, busy;
 
     if (!s_ready)
         return;
@@ -836,11 +1317,12 @@ void xbox_saveguard_settle(const xbox_host_char *host_path)
         busy |= s_entry[i].state == E_QUEUED || s_entry[i].state == E_COMMITTING;
     if (!busy || !host_path)
         return;
+    t0 = now_ms();
     LOCK();
     for (;;) {
         for (i = 0, busy = 0; i < ENTRIES; i++)
             busy |= s_entry[i].state == E_QUEUED || s_entry[i].state == E_COMMITTING;
-        if (!busy || ++tries > 50)
+        if (!busy || now_ms() - t0 > 5000)
             break;
         WAIT(100);
     }
@@ -857,6 +1339,11 @@ void xbox_saveguard_close(HANDLE h)
     LOCK();
     e = entry_of_handle(h, &slot);
     if (!e) {
+        pend_entry *p = pend_of_handle(h);
+        if (p && p->del_mark)
+            pend_drop(p, 1);          /* the old file goes with this handle */
+        else if (p)
+            p->del_h = NULL;
         UNLOCK();
         return;
     }
@@ -908,7 +1395,8 @@ int xbox_SaveGuardBusy(void)
     LOCK();
     for (i = 0; i < ENTRIES; i++)
         if (s_entry[i].state == E_QUEUED || s_entry[i].state == E_COMMITTING
-            || (s_entry[i].state == E_OPEN && s_entry[i].dirty))
+            || (s_entry[i].state == E_OPEN && s_entry[i].dirty
+                && s_entry[i].writes != s_entry[i].flushed))
             n++;
     UNLOCK();
     return n;
@@ -955,7 +1443,7 @@ int xbox_SaveGuardPending(void)
         return 0;
     LOCK();
     for (i = 0; i < ENTRIES; i++)
-        k += s_pend[i].used;
+        k += s_pend[i].used && !s_pend[i].flushed;
     UNLOCK();
     return k;
 }
@@ -1023,6 +1511,22 @@ static void keep_aside(const xbox_host_char *pend, const xbox_host_char *real, c
         snprintf(made, made_n, "%s", out);
 }
 
+/* The save as it is now into the history, before a waiting file takes its
+ * place: one flushed in the middle of a save (saveguard_flushed) may turn
+ * out to be half of one. */
+static void keep_current(void)
+{
+    char hist[MAX_PATH * 3], out[MAX_PATH * 3], err[600];
+    const char *r = xbox_PathUserRoot();
+
+    if (!r || !*r || !s_title_id)
+        return;
+    snprintf(hist, sizeof hist, "%s/save-history", r);
+    if (!recomp_save_export(r, s_title_id, hist, "kept at the start: the save before a newer file of an "
+                            "earlier run was put in place", out, sizeof out, err, sizeof err))
+        fprintf(stderr, LOGP "the save before could not be kept in the history: %s\n", err);
+}
+
 static void sweep_pend(const xbox_host_char *pend)
 {
     xbox_host_char real[MAX_PATH];
@@ -1034,6 +1538,8 @@ static void sweep_pend(const xbox_host_char *pend)
     hcpy(real, MAX_PATH, pend);
     real[n - PEND_LEN] = 0;
     newer = !h_exists(real) || h_mtime(pend) >= h_mtime(real);
+    if (newer && h_exists(real) && !h_same(pend, real))
+        keep_current();
     if (newer && put_in_place(pend, real, &code)) {
         fprintf(stderr, LOGP LEAF_FMT ": a save an earlier run could not put in place is in place now\n",
                 leaf(real));
@@ -1145,8 +1651,19 @@ static void wait_at_exit(void)
                 now_ms() - t0, done ? "" : "; it was not done in time, the save before it stands");
         fflush(stderr);
     }
-    /* A save that could not be put in place: a last try. */
     LOCK();
+    /* What was flushed of a file still open: by the guard's thread, which is
+     * where the port's hook runs. */
+    for (i = 0; i < ENTRIES; i++)
+        s_flushed_due |= s_pend[i].used && s_pend[i].flushed;
+    if (s_flushed_due) {
+        double t0 = now_ms();
+        start_worker();
+        SIGNAL();
+        while (s_worker && s_flushed_due && now_ms() - t0 < 2000)
+            WAIT(20);
+    }
+    /* A save that could not be put in place: a last try. */
     pend_retry(1);
     for (i = 0; i < ENTRIES; i++)
         left += s_pend[i].used;
@@ -1164,6 +1681,16 @@ static void wait_exit_hook(const char *why)
     wait_at_exit();
 }
 
+static int any_flushed(void)
+{
+    int i, any = 0;
+    LOCK();
+    for (i = 0; i < ENTRIES; i++)
+        any |= s_pend[i].used && s_pend[i].flushed;
+    UNLOCK();
+    return any;
+}
+
 /* The window's way out (recomp_exit_hook.h, BO-219): the title is still
  * running when the window loop ends, so a save on its way can finish now,
  * before the title's executor is held for the teardown. The wait is the one
@@ -1171,7 +1698,7 @@ static void wait_exit_hook(const char *why)
  * guard idle. */
 static void wait_quit_hook(int stage)
 {
-    if (stage == RECOMP_QUIT_SETTLE && xbox_SaveGuardBusy())
+    if (stage == RECOMP_QUIT_SETTLE && (xbox_SaveGuardBusy() || any_flushed()))
         wait_at_exit();
 }
 

@@ -526,6 +526,39 @@ int main(void)
         CHECK_F("uncarried oFog.w", o.o[NV2A_VSH_O_FOG][3], 1.0f);
     }
 
+    /* A MAC paired with an ILU: the MAC's temp write to R1 is dropped (the
+     * ILU's goes there), one to another register stays. The instruction
+     * words are abaire/nv2a_vsh_cpu #16's tests (89315e8e, Unlicense):
+     * "MOV R1.x, v0 + MOV R1.y, v0" and "MOV R2.x, v0 + MOV R2.y, v0",
+     * measured on hardware by nxdk_vsh_tests paired_ilu_non_r1_temp_out
+     * [verified: the PR's citation]. Then mov oT0, R1 and mov oT1, R2. */
+    {
+        static const uint32_t pair_r1[4] = {0x00000000, 0x0220001B, 0x0836006C, 0x28140000};
+        static const uint32_t pair_r2[4] = {0x00000000, 0x0220001B, 0x0836006C, 0x28240000};
+        int k;
+        for (k = 0; k < 2; k++) {
+            memset(prog, 0, sizeof prog);
+            memset(in, 0, sizeof in);
+            n = 0;
+            memcpy(prog[n++], k ? pair_r2 : pair_r1, 16);
+            src(prog[n], 0, R, 1, SWZ_XYZW, 0);    /* mov oT0, R1 */
+            mac(prog[n], 1, 0, 0, 9, 0xF);
+            n++;
+            src(prog[n], 0, R, 2, SWZ_XYZW, 0);    /* mov oT1, R2 */
+            mac(prog[n], 1, 0, 0, 10, 0xF);
+            put(prog[n], 3, 0, 1, 1);
+            n++;
+            in[0][0] = 0.75f; in[0][1] = 0.5f; in[0][2] = 2.0f; in[0][3] = 3.0f;
+            nv2a_vsh_run((const uint32_t (*)[4])prog, 0, cst, 0,
+                         (const float (*)[4])in, &o);
+            printf("  pair %d: %s\n", k, nv2a_vsh_disasm(prog[0], buf, sizeof buf));
+            CHECK_F(k ? "pair R2: R1.x" : "pair R1: R1.x (MAC dropped)", o.o[NV2A_VSH_O_T0][0], 0.0f);
+            CHECK_F("pair: R1.y (ILU)", o.o[NV2A_VSH_O_T0][1], 0.5f);
+            CHECK_F(k ? "pair R2: R2.x (MAC)" : "pair R1: R2.x", o.o[NV2A_VSH_O_T0 + 1][0],
+                    k ? 0.75f : 0.0f);
+        }
+    }
+
     /* The fixed-function transform as a program (nv2a_vsh_ff_program): a
      * composite in c[0..3] with a real w row, the position divided into
      * pixels with the clip w kept, fog from w, colours and texcoords

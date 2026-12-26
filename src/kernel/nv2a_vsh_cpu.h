@@ -72,6 +72,33 @@ void nv2a_vsh_run_fog(const uint32_t prog[NV2A_VSH_SLOTS][4], uint32_t start,
                       const float v[NV2A_VSH_INPUTS][4], const float fog_in[4],
                       Nv2aVshOut *out);
 
+/* The slots of the program at `start` that its oFog depends on, in order, into
+ * slot[]: how many (0: it never writes oFog), or -1 when it has no final
+ * instruction. Running those alone (nv2a_vsh_run_fog_slice, constant writes
+ * off) takes fog[] from the carried value to the one nv2a_vsh_run_fog's whole
+ * run leaves in oFog, bit for bit (nv2a-vsh-fuzz checks it). */
+int nv2a_vsh_fog_slice(const uint32_t prog[NV2A_VSH_SLOTS][4], uint32_t start,
+                       uint8_t slot[NV2A_VSH_SLOTS]);
+void nv2a_vsh_run_fog_slice(const uint32_t prog[NV2A_VSH_SLOTS][4], const uint8_t *slot, int n,
+                            float c[NV2A_VSH_CONSTANTS][4],
+                            const float v[NV2A_VSH_INPUTS][4], float fog[4]);
+
+/* The slices of the program in memory, one a start slot, each found when first
+ * asked for after the program changed. `gen` counts the words loaded: start it
+ * at 1 and add 1 a word. 64 bits, so it does not come round to a slice's (an
+ * empty one never asked for has 0). */
+struct nv2a_vsh_fog_slices {
+    uint64_t gen;
+    struct {
+        uint64_t gen;
+        int      n;
+        uint8_t  slot[NV2A_VSH_SLOTS];
+    } at[NV2A_VSH_SLOTS];
+};
+/* nv2a_vsh_fog_slice's answer for `start` (< NV2A_VSH_SLOTS). */
+int nv2a_vsh_fog_slice_at(struct nv2a_vsh_fog_slices *s, const uint32_t prog[NV2A_VSH_SLOTS][4],
+                          uint32_t start, const uint8_t **slot);
+
 /* One instruction as text, for traces and tests. Returns `buf`. */
 char *nv2a_vsh_disasm(const uint32_t insn[4], char *buf, int size);
 
@@ -139,6 +166,8 @@ typedef struct {
     uint32_t fog_gen;              /* SET_FOG_GEN_MODE: 0 spec alpha, 1 radial, 2 planar,
                                     * 3 abs planar, 6 fog x */
     int      two_side;             /* SET_LIGHT_TWO_SIDE_ENABLE: oB0/oB1 lit too (below) */
+    int      infinite_viewer;      /* SET_TEXGEN_VIEW_MODEL 1: the sphere and reflection
+                                    * maps' eye vector is (0, 0, 1), not the position's */
 } Nv2aFfpConfig;
 /* Two-sided lighting (SET_LIGHT_TWO_SIDE_ENABLE, lit): oB0/oB1 are the same
  * lighting with the normal negated, the back light colours

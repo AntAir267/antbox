@@ -363,7 +363,15 @@ def main():
     args = ap.parse_args()
 
     if args.names_json:
-        raw = load_json(args.names_json) or {}
+        raw = load_json(args.names_json)
+        if raw is None:
+            # The toolkit has never shipped tools/ghidra_naming/xdk_names.json; older regen scripts
+            # still name it and used to load 0 names without a word. XDK names come from the
+            # signature tables now: func_id --xdk-sigs [--xdk-min-confidence medium].
+            print("merge_names: %s does not exist: 0 names loaded. For XDK library names use "
+                  "`python -m tools.func_id ... --xdk-sigs --xdk-min-confidence medium` instead "
+                  "of this step." % args.names_json, file=sys.stderr)
+            raw = {}
         final, buckets = {}, {}
         seen = {}
         for addr, name in raw.items():

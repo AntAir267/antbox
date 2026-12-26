@@ -11,7 +11,9 @@ function, `if (g_recomp_api_fast && <handler>(<data>...)) return;`.
 
 A function is hooked when the table lists it for the XBE's D3D8 build, the
 matcher names it at medium confidence or better, and every data symbol the
-handler needs was found. Anything else is reported and left alone.
+handler needs was found. Anything else is reported and left alone. The data
+name "self" passes the function's own address (a handler that checks the
+function's code and reads the addresses it needs from it).
 """
 
 import argparse
@@ -78,7 +80,7 @@ def plan(build: int, functions: Dict[int, Tuple[str, float]], data: Dict[str, in
         if len(found) != 1:
             notes.append("%s: %s" % (name, "not found" if not found else "found %d times" % len(found)))
             continue
-        missing = [d for d in e.get("data", []) if d not in data]
+        missing = [d for d in e.get("data", []) if d != "self" and d not in data]
         if missing:
             notes.append("%s: data not found: %s" % (name, ", ".join(missing)))
             continue
@@ -86,7 +88,8 @@ def plan(build: int, functions: Dict[int, Tuple[str, float]], data: Dict[str, in
         if conventions.get(va):
             notes.append("%s at 0x%08X: %s" % (name, va, describe_convention(conventions[va])))
             continue
-        hooks[va] = Hook(va, name, e["handler"], [data[d] for d in e.get("data", [])],
+        hooks[va] = Hook(va, name, e["handler"],
+                         [va if d == "self" else data[d] for d in e.get("data", [])],
                          list(e.get("data", [])))
     return hooks, notes
 

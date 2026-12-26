@@ -1623,6 +1623,8 @@ static int decode_texture(const Stage *t)
                                  + t->palette);
     nv2a_tex_decode(mem, t->color, t->width, t->height, t->pitch, t->levels,
                     pal, pal ? t->pal_len : 0, s_texels);
+    /* Frozen: YUV converted here as before CONTROL0's conversion was modelled */
+    nv2a_tex_yuv_legacy_rgb(t->color, s_texels, (size_t)t->width * t->height);
     return 1;
 }
 

@@ -27,7 +27,7 @@ from .lifter import _operand_width
 _CONSUMER = re.compile(r"\b_flags /\* (\w+)")
 
 _SETTERS = (set(_L.FLAG_SETTERS) | set(_L._EFLAGS_SETTERS)
-            | {"popfd", "sahf", "stc", "clc", "cmc", "fcomi", "fcomip",
+            | {"popfd", "popf", "aam", "aad", "sahf", "stc", "clc", "cmc", "fcomi", "fcomip",
                "fucomi", "fucomip"}
             | set(_L._BARE_STRING_COMPARES))
 

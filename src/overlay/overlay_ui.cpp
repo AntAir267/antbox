@@ -20,6 +20,7 @@
 #include "overlay_internal.h"
 #include "overlay_keys.h"
 #include "xbox_settings.h"
+#include "xbox_settings_rows.h"
 #include "nv2a_texscale.h"
 #include "nv2a_texup.h"
 #include "nv2a_filmup.h"
@@ -381,194 +382,14 @@ static volatile uint32_t s_presents;
 
 /* ── rows ──────────────────────────────────────────────────────────── */
 
-enum { FMT_PLAIN, FMT_PERCENT, FMT_PERCENT_OF_MAX, FMT_TIMES, FMT_GAIN, FMT_NITS };
-
-struct Meta {
-    xs_id id;                         /* its own index: checked below */
-    const char *label;
-    const char *hint;
-    double step;                      /* a left/right step */
-    int fmt;
-    const char *const *names;         /* the choices as shown */
-    unsigned disabled;                /* choice bits that cannot be picked */
-};
-
-static const char *const n_aspect[]    = { "4:3", "16:9", "16:10", NULL };
-static const char *const n_filter[]    = { "Nearest", "Linear", "Integer", NULL };
-static const char *const n_overscan[]  = { "Show all", "Crop (TV safe area)", "Fill height", NULL };
-static const char *const n_timing[]    = { "Legacy (when ready)", "Auto (display link)", "Aimed (0.2)", NULL };
-static const char *const n_frame_pacing[] = { "Automatic", "Low latency", "Smooth", NULL };
-static const char *const n_online[] = { "Off", "Internet", "Local network", NULL };
-static const char *const n_fit[]       = { "Letterbox", "Fill 16:10 (crops the sides)", NULL };
-static const char *const n_aniso[]     = { "Off", "2x", "4x", "8x", "16x", NULL };
-static const char *const n_lod[]       = { "Off", "Auto (from the render scale)", "-0.5", "-1.0", "-1.5", NULL };
-static const char *const n_renderer[]  = { "Standard", "Native", NULL };
-static const char *const n_aa[]        = { "Off", "FXAA", "SMAA", NULL };
-static const char *const n_speakers[]  = { "Auto", "Stereo", "5.1", NULL };
-static const char *const n_custom_level[] = { "Off", "Quieter", "Match game music", "Louder", NULL };
-static const char *const n_lfe_lowpass[] = { "Off", "80 Hz", "100 Hz", "120 Hz", NULL };
-#if defined(__ANDROID__)
-static const char *const n_vibration[] = { "Auto", "Controller", "This device", "Off", NULL };
-static const char *const n_touch[]     = { "Auto (hidden while a controller is used)", "Always", "Off", NULL };
-#endif
-#if defined(__ANDROID__)
-static const char *const n_scale[]     = { "1x (640x480)", "1.5x (960x720)", "2x (1280x960)", "3x", "4x", NULL };
-#endif
-static const char *const n_face[]      = { "Xbox layout", "Nintendo layout", NULL };
-static const char *const n_scheme[]    = { "Xbox layout", "PS2 layout", NULL };
-static const char *const n_first_pad[] = { "Player 1", "Player 2", NULL };
-static const char *const n_ui_scale[]  = { "Off", "2x", "4x", NULL };
-static const char *const n_texup[]     = { "Off", "AMD FSR 1", NULL };
-static const char *const n_filmup[]    = { "Off", "AMD FSR 1", NULL };
-static const char *const n_texup_sc[]  = { "2x", "4x", NULL };
-static const char *const n_glyphs[]    = { "Auto (the controller in use)", "Xbox (original)", "Xbox (modern: LB RB LT RT)", "PlayStation (DualShock 3, 4)", "PlayStation 5 (DualSense)", "Nintendo", "Steam (Deck, Steam Controller)", "Positional (any pad)", "Keyboard", NULL };
-static_assert(sizeof n_glyphs / sizeof n_glyphs[0] == XBOX_GLYPHS_MODE_COUNT + 1, "one name per glyph mode, in pad_glyphs.h order");
-static const char *const n_units[]     = { "mph (as shipped)", "km/h", NULL };
-static const char *const n_language[]  = { "English", "Japanese", "German", "French", "Spanish", "Italian", "Korean", "Chinese", "Portuguese", "Dutch", "Swedish", NULL };
-static const char *const n_ultrawide[] = { "Off", "21:9", "32:9", "Window", NULL };
-static const char *const n_vehicle_detail[] = { "Original", "Far (2x)", "Farthest (4x)", NULL };
-static const char *const n_scenery_detail[] = { "Original", "Far", NULL };
-static const char *const n_score_board[] = { "Original", "Smooth", NULL };
-static const char *const n_rival_marker[] = { "Original", "Farther", NULL };
-static const char *const n_crashnav_map[] = { "Full width", "4:3", NULL };
-static const char *const n_pictures[] = { "Stretched", "Blurred sides", "Black bars", NULL };
-static const char *const n_power[]     = { "Maximum (~14 W on Deck)", "Balanced (~10 W, recommended)", "Battery saver (~8 W)", "Auto (adapts)", NULL };
-/* Off the Steam Deck the watts are somebody else's: the names alone. */
-static const char *const n_power_plain[] = { "Maximum", "Balanced (recommended)", "Battery saver", "Auto (adapts)", NULL };
-static bool on_steam_deck()
+/* The rows' words, value texts and steps are xbox_settings_rows.c's: a
+ * title's own options menu reads the same ones. */
+typedef xbox_setting_row Meta;
+static Meta meta(int id)
 {
-    return recomp_host_is_steam_deck() != 0;
-}
-
-static constexpr Meta k_meta[XS_COUNT] = {
-    /* XS_DISPLAY_FULLSCREEN */ { XS_DISPLAY_FULLSCREEN, "Fullscreen", "Borderless fullscreen on the desktop.", 1, FMT_PLAIN, NULL, 0 },
-    /* XS_DISPLAY_ASPECT */     { XS_DISPLAY_ASPECT, "Aspect ratio", "16:9 draws the game in widescreen. 16:10 is the same widescreen with a little more above and below, for 16:10 screens such as the Steam Deck's.", 1, FMT_PLAIN, n_aspect, 0 },
-    /* XS_DISPLAY_FILTER */     { XS_DISPLAY_FILTER, "Filter", "How the picture is scaled to the window.", 1, FMT_PLAIN, n_filter, 0 },
-    /* XS_DISPLAY_OVERSCAN */   { XS_DISPLAY_OVERSCAN, "Overscan", "Crop cuts the TV border all round. Fill height drops the top and bottom border and stretches to the full height (about 7% taller); the sides stay.", 1, FMT_PLAIN, n_overscan, 0 },
-    /* XS_DISPLAY_FIT */        { XS_DISPLAY_FIT, "Present fit", "A 16:9 picture on this 16:10 screen: Letterbox shows it whole with bars above and below, Fill 16:10 fills the height and crops the sides. Aspect ratio 16:10 shows the whole picture with no bars.", 1, FMT_PLAIN, n_fit, 0 },
-#if defined(__ANDROID__)
-    /* XS_GRAPHICS_RENDER_SCALE */ { XS_GRAPHICS_RENDER_SCALE, "Render scale", "Internal resolution as a multiple of the Xbox's 640x480. 1.5x is 960x720.", 1, FMT_PLAIN, n_scale, 0 },
-#else
-    /* XS_GRAPHICS_RENDER_SCALE */ { XS_GRAPHICS_RENDER_SCALE, "Render scale", "Internal resolution as a multiple of the Xbox's 640x480.", 1, FMT_TIMES, NULL, 0 },
-#endif
-    /* XS_GRAPHICS_ANISO */    { XS_GRAPHICS_ANISO, "Anisotropic filtering", "Sharper textures at a slant, like the road ahead. Costs GPU time.", 1, FMT_PLAIN, n_aniso, 0 },
-    /* XS_GRAPHICS_AA */       { XS_GRAPHICS_AA, "Anti-aliasing", "Smooths jagged edges. FXAA is one cheap pass; SMAA takes three and looks cleaner.", 1, FMT_PLAIN, n_aa, 0 },
-    /* XS_GRAPHICS_SHARPEN */  { XS_GRAPHICS_SHARPEN, "Sharpening", "Contrast-adaptive sharpening (AMD CAS). Offsets the softness from anti-aliasing and scaling up.", 0.05, FMT_PERCENT, NULL, 0 },
-    /* XS_GRAPHICS_RENDERER */ { XS_GRAPHICS_RENDERER, "Renderer", "Native is the new renderer, still being tried out. Standard is the one the game has always used.", 1, FMT_PLAIN, n_renderer, 0 },
-    /* XS_AUDIO_VOLUME */       { XS_AUDIO_VOLUME, "Master volume", "The game's sound level.", 0.05, FMT_PERCENT, NULL, 0 },
-    /* XS_AUDIO_MUTE */         { XS_AUDIO_MUTE, "Mute", "Silences the game.", 1, FMT_PLAIN, NULL, 0 },
-    /* XS_AUDIO_MUTE_BG */      { XS_AUDIO_MUTE_BG, "Mute in the background", "Silences the game while its window is not in front.", 1, FMT_PLAIN, NULL, 0 },
-    /* XS_AUDIO_SPEAKERS */     { XS_AUDIO_SPEAKERS, "Speakers", "Auto uses 5.1 when the system's sound output is 5.1 or more, otherwise stereo.", 1, FMT_PLAIN, n_speakers, 0 },
-    /* XS_AUDIO_FX_LEVEL */     { XS_AUDIO_FX_LEVEL, "Surround effects (reverb) level", "5.1 only. The level of the game's reverb sends, which play dry here because no effect DSP runs.", 0.05, FMT_PERCENT, NULL, 0 },
-    /* XS_AUDIO_MIXER */        { XS_AUDIO_MIXER, "Mixer", "Gains, sends, LFE and a limiter over the game's sound buses; the Mixer page is below. Off keeps the game's own mix.", 1, FMT_PLAIN, NULL, 0 },
-    /* XS_INPUT_DEADZONE */     { XS_INPUT_DEADZONE, "Stick deadzone", "How far the stick can move before it counts as centred.", 1638.0, FMT_PERCENT_OF_MAX, NULL, 0 },
-    /* XS_INPUT_TRIGGER_DEADZONE */ { XS_INPUT_TRIGGER_DEADZONE, "Trigger deadzone", "How far a trigger can be pulled and still count as released.", 13.0, FMT_PERCENT_OF_MAX, NULL, 0 },
-    /* XS_INPUT_RUMBLE */       { XS_INPUT_RUMBLE, "Rumble strength", "1.0 is the original Xbox rumble. Higher strengthens the weaker rumbles; the strongest stays at full. 0 turns rumble off.", 0.25, FMT_GAIN, NULL, 0 },
-    /* XS_INPUT_FACE_LAYOUT */  { XS_INPUT_FACE_LAYOUT, "Face buttons", "Nintendo layout is for pads with A on the right and B below. It swaps A with B and X with Y, in the game and here.", 1, FMT_PLAIN, n_face, 0 },
-    /* XS_INPUT_CONTROL_SCHEME */ { XS_INPUT_CONTROL_SCHEME, "Driving controls", "PS2 layout uses the PlayStation 2 version's driving controls: accelerate on the bottom face button, brake on the left one, boost on the right shoulder, look back on the left shoulder. Applies only while driving.", 1, FMT_PLAIN, n_scheme, 0 },
-    /* XS_INPUT_FIRST_PAD */    { XS_INPUT_FIRST_PAD, "First controller", "Player 1: the first controller to press a button is player 1, and the keyboard drives the same player. Player 2: the keyboard is player 1 alone and controllers start at player 2, so a keyboard and a controller can play split screen. Press a button on each controller after a change.", 1, FMT_PLAIN, n_first_pad, 0 },
-    /* XS_POWER_MODE */         { XS_POWER_MODE, "Power mode", "Maximum busy-waits throughout (steadiest, hottest). Balanced sleeps, then spins for the last 8 ms of each frame (steady 60). Battery saver only sleeps (coolest, with an occasional small dip). Auto picks the spin as it goes: less while frames are steady, more when they come late.", 1, FMT_PLAIN, n_power, 0 },
-    /* XS_ADVANCED_PERF */      { XS_ADVANCED_PERF, "Performance overlay", "FPS and frame-time graph in the corner. Greetings to the DF team!", 1, FMT_PLAIN, NULL, 0 },
-    /* XS_GAME_SPEED_UNITS */   { XS_GAME_SPEED_UNITS, "Speed units", "Speed and distance in km/h and metres instead of mph and miles, using the game's own metric display. Text stays English.", 1, FMT_PLAIN, n_units, 0 },
-    /* XS_DISPLAY_HUD_FIX */    { XS_DISPLAY_HUD_FIX, "Widescreen HUD", "In 16:9 the game stretches its HUD with the picture. On keeps the HUD at its 4:3 proportions, pinned to the screen edges. Nothing changes in 4:3.", 1, FMT_PLAIN, NULL, 0 },
-    /* XS_DISPLAY_ULTRAWIDE */  { XS_DISPLAY_ULTRAWIDE, "Ultrawide", "For displays wider than 16:9, with Aspect set to 16:9. Races fill the whole width, showing more at the sides without stretching. Menus, loading screens and videos stay 16:9 in the middle. Window matches the window's or screen's own shape.", 1, FMT_PLAIN, n_ultrawide, 0 },
-    /* XS_GRAPHICS_BLOOM */     { XS_GRAPHICS_BLOOM, "Bloom", "How strong the game's own bloom is. 100% is the original.", 0.1, FMT_PERCENT, NULL, 0 },
-    /* XS_GRAPHICS_MOTION_BLUR */ { XS_GRAPHICS_MOTION_BLUR, "Motion blur", "How strong the game's own motion blur is. 100% is the original.", 0.1, FMT_PERCENT, NULL, 0 },
-    /* XS_GRAPHICS_CRASH_60FPS */ { XS_GRAPHICS_CRASH_60FPS, "60 fps crash cameras", "The game drops to 30 fps in its crash and takedown cameras. On keeps them at 60. Needs a fast machine: if 60 can't be held, the game itself slows down, not just the picture. Leave it off on a Steam Deck or other handheld.", 1, FMT_PLAIN, NULL, 0 },
-    /* XS_GRAPHICS_SPLIT_60FPS */ { XS_GRAPHICS_SPLIT_60FPS, "60 fps split screen", "Two-player split screen runs at 30 fps in the original. On runs it at 60 and draws the scene twice per frame. Needs a fast machine: if 60 can't be held, the game itself slows down. Leave it off on a Steam Deck or other handheld.", 1, FMT_PLAIN, NULL, 0 },
-    /* XS_GRAPHICS_HIGH_REFRESH */ { XS_GRAPHICS_HIGH_REFRESH, "High refresh rate", "Draws the game at your display's refresh rate instead of 60 fps, for 120, 144 Hz and faster displays. The game itself still runs at its own 60 steps a second; cars and the camera move smoothly between them. Menus, split screen, and crash cameras unless 60 fps crash cameras is on, stay at the game's own rate. Adds up to one 60 Hz step of delay. Needs a fast machine: every frame is drawn at the full render scale.", 1, FMT_PLAIN, NULL, 0 },
-    /* XS_AUDIO_SPLIT_MUSIC */  { XS_AUDIO_SPLIT_MUSIC, "Music in split screen", "The original plays no music in split screen. On plays EA GAMES TRAX or your custom music in two-player Race and Road Rage, as in one-player.", 1, FMT_PLAIN, NULL, 0 },
-    /* XS_GRAPHICS_LOD_BIAS */  { XS_GRAPHICS_LOD_BIAS, "Texture sharpness (LOD bias)", "With a render scale above 1x, picks sharper texture levels so the extra pixels show detail. Auto uses -0.5 at 2x and -1.0 at 4x.", 1, FMT_PLAIN, n_lod, 0 },
-    /* XS_GRAPHICS_DITHER */    { XS_GRAPHICS_DITHER, "Dither", "Faint noise added when scaling to the window, to hide banding in smooth gradients such as the sky. Metal only for now. Text and HUD at their exact size are unchanged.", 1, FMT_PLAIN, NULL, 0 },
-    /* XS_GRAPHICS_VEHICLE_DETAIL */ { XS_GRAPHICS_VEHICLE_DETAIL, "Vehicle detail distance", "How far away rival cars and traffic keep their detailed models before the game swaps in simpler ones. Far doubles the console's distance, Farthest quadruples it. Costs GPU time with many vehicles on screen. Scenery, the track and where traffic appears stay the same.", 1, FMT_PLAIN, n_vehicle_detail, 0 },
-    /* XS_GRAPHICS_SCENERY_DETAIL */ { XS_GRAPHICS_SCENERY_DETAIL, "Scenery detail distance", "How far away trees and other roadside objects keep their detailed models before the game swaps in simpler ones. Original is the console's distance; Far moves the swap further out, so trees no longer change shape as you come round a bend. Costs a little GPU time.", 1, FMT_PLAIN, n_scenery_detail, 0 },
-    /* XS_INPUT_GLYPHS */       { XS_INPUT_GLYPHS, "Button prompts", "The button icons in the game's menus and hints. Auto follows the controller you used last. Xbox (original) is the game's own art. Positional works with any pad: a diamond of four dots, with the button to press filled. Keyboard shows key caps. Auto picks it while you play on the keyboard. The game's text and videos still name Xbox buttons.", 1, FMT_PLAIN, n_glyphs, 0 },
-    /* XS_AUDIO_LFE_LOWPASS */  { XS_AUDIO_LFE_LOWPASS, "Subwoofer low-pass (LFE)", "120 Hz matches the console's Dolby Digital encoder. Off sends the full-range LFE feed.", 1, FMT_PLAIN, n_lfe_lowpass, 0 },
-    /* XS_DISPLAY_PRESENT_TIMING */ { XS_DISPLAY_PRESENT_TIMING, "Frame presentation", "When a finished frame goes to the display. Auto: on macOS 14 and later each frame goes out at a refresh the system names (a display link), and the game's clock follows those refreshes, on fixed, variable-refresh and ProMotion displays alike; on older macOS as Aimed. Aimed: each frame is timed for one refresh (the Auto of 0.2). Legacy: as soon as it is ready. The performance overlay's on-glass line shows the result.", 1, FMT_PLAIN, n_timing, 0 },
-    /* XS_ADVANCED_PERF_STEPS */ { XS_ADVANCED_PERF_STEPS, "Graph: simulation steps", "Marks frames where the game ran more than one simulation step on the frame-time graph. It does that when its frame rate drops.", 1, FMT_PLAIN, NULL, 0 },
-    /* XS_ADVANCED_DIAG_LOG */  { XS_ADVANCED_DIAG_LOG, "Diagnostic logging", "Off logs only errors and a few start-up facts. On writes the full log (about 830 KB a run at most, the last three runs kept), and bug reports include it. To capture a problem: switch it on, restart so the log has the start, reproduce it, then create the report.", 1, FMT_PLAIN, NULL, 0 },
-    /* XS_GRAPHICS_UI_SCALE */  { XS_GRAPHICS_UI_SCALE, "Menu and HUD upscaling", "Redraws the game's 2D art (menu text, HUD, icons, logos) at 2x or 4x with an edge-following scaler (Super-xBR), for render scales above 1x. The 3D world is untouched. Sharper versions are made in the background and kept on disk, so new art can look unscaled at first. Uses more texture memory.", 1, FMT_PLAIN, n_ui_scale, 0 },
-    /* XS_INTERFACE_MENU_ENTRY */ { XS_INTERFACE_MENU_ENTRY, "Entry in the game's menu", "Adds TAKEDAWN SETTINGS to the game's Settings menu (Driver Details > Settings). It opens this menu, like the hotkey. From the next time that menu opens.", 1, FMT_PLAIN, NULL, 0 },
-    /* XS_AUDIO_CUSTOM_LEVEL */ { XS_AUDIO_CUSTOM_LEVEL, "Custom music loudness", "Modern songs are mastered louder than the game's music, and the game plays them louder still, so they distort. Match game music brings each song to the level of EA GAMES TRAX with a slow gain that never pumps within a song. Quieter and Louder sit 4 dB below and above that. Off plays songs as the game sends them. Custom music only.", 1, FMT_PLAIN, n_custom_level, 0 },
-    /* XS_DISPLAY_SCORE_BOARD */ { XS_DISPLAY_SCORE_BOARD, "Score board", "The SCORE board at the top of the screen. Original is the console's look: the dark plate behind the score vanishes a moment after its text fades. Smooth fades the plate with the text, and fades the board back in after a crash camera.", 1, FMT_PLAIN, n_score_board, 0 },
-    /* XS_DISPLAY_RIVAL_MARKER */ { XS_DISPLAY_RIVAL_MARKER, "Rival marker switch", "The marker over a rival car is a small arrow far away and its race position (4th) near. Original is the console's: it changes at 35 metres, checked twice a second, so a rival you close on can be nearer when it changes. Farther shows the position from 60 metres and the arrow again past 75, checked every frame, so the change is earlier and does not flip back and forth.", 1, FMT_PLAIN, n_rival_marker, 0 },
-    /* XS_AUDIO_MENU_SOUNDS */  { XS_AUDIO_MENU_SOUNDS, "Menu sounds", "This menu clicks with the game's own menu sounds, read from your copy of the game.", 1, FMT_PLAIN, NULL, 0 },
-    /* XS_GRAPHICS_HDR */       { XS_GRAPHICS_HDR, "HDR", "High dynamic range output on a display that can show it (on macOS: a display with HDR or XDR brightness headroom; on Steam Deck and Linux: game mode with HDR switched on in the display settings; on Windows: Use HDR switched on for the display in Windows' display settings). The game's light keeps its strength: lamps, brake lights, sparks, the boost glow and the sun go brighter than white, while the HUD and menus stay at their own brightness. Off is the original picture.", 1, FMT_PLAIN, NULL, 0 },
-    /* XS_GRAPHICS_HDR_PEAK */  { XS_GRAPHICS_HDR_PEAK, "Peak brightness", "The brightest the display can show. Display uses what the display reports (on a Steam Deck that is right). To set it by eye: raise it until the symbol in the box disappears into the bright background, then stop.", 50.0, FMT_NITS, NULL, 0 },
-    /* XS_GRAPHICS_HDR_PAPER */ { XS_GRAPHICS_HDR_PAPER, "Paper white", "How bright the game's ordinary white is: the scene's overall brightness. Light above it uses the room up to the peak. Raise it if the whole picture looks dimmer than without HDR. The box shows paper white (left) beside the HUD's white (right).", 10.0, FMT_NITS, NULL, 0 },
-    /* XS_GRAPHICS_HDR_HUD */   { XS_GRAPHICS_HDR_HUD, "HUD and menu brightness", "How bright the HUD, the game's menus and its text are. Same as paper white unless set.", 10.0, FMT_NITS, NULL, 0 },
-    /* XS_GRAPHICS_HDR_SHADOWS */ { XS_GRAPHICS_HDR_SHADOWS, "Shadows", "Deepens the dark parts of the picture. 1.00 is the game's own, as it looks without HDR; higher makes shadows and night darker without touching the bright parts. 1.10 suits an OLED in a dark room; above 1.20 the darkest steps start to merge.", 0.05, FMT_GAIN, NULL, 0 },
-    /* XS_GRAPHICS_HDR_HIGHLIGHTS */ { XS_GRAPHICS_HDR_HIGHLIGHTS, "Highlight gain", "Strengthens the light above paper white (lamps, sparks, flames) before it rolls off to the peak. 1.00 is as the game stacks it; more helps a display with little room above paper white.", 0.1, FMT_GAIN, NULL, 0 },
-    /* XS_GRAPHICS_HDR_DECODE */ { XS_GRAPHICS_HDR_DECODE, "Gamma", "How the game's colours become light: 2.2 as a TV shows it, or the sRGB curve (lighter near black).", 1, FMT_PLAIN, NULL, 0 },
-    /* XS_DISPLAY_FRAME_PACING */ { XS_DISPLAY_FRAME_PACING, "Frame pacing", "Low latency shows each frame at the first refresh it can make. Smooth keeps one finished frame in hand, so a late frame does not show as a repeated one; it adds one refresh (16.7 ms at 60 Hz) to the delay from the pad to the screen. Automatic picks Smooth on the Steam Deck and Low latency elsewhere. On a variable-refresh display (G-Sync, FreeSync) or one well above 60 Hz there is no queue to keep, and Smooth works like Low latency.", 1, FMT_PLAIN, n_frame_pacing, 0 },
-    /* XS_GAME_RACE_CLOCK */    { XS_GAME_RACE_CLOCK, "Potato mode", "Keeps the race at real speed on a slow machine by skipping frames. Without it, a machine under 60 fps runs the race in slow motion until the first crash. Leave it off on a fast PC: at 60 fps it gains nothing, and lap times can come out a few seconds slower.", 1, FMT_PLAIN, NULL, 0 },
-    /* XS_AUDIO_CUSTOM_AT_START */ { XS_AUDIO_CUSTOM_AT_START, "Custom music at start", "With a music folder chosen, the game starts on the custom soundtrack you last picked in Driver Details > Settings > EA GAMES TRAX (the first one until you pick), so you do not have to pick it every time. Picking EA GAMES TRAX there starts it on EA GAMES TRAX from then on. Off starts on EA GAMES TRAX every time, as the original does.", 1, FMT_PLAIN, NULL, 0 },
-    /* XS_GRAPHICS_TEXUP */     { XS_GRAPHICS_TEXUP, "Texture upscale", "Sharpens the textures of the world (signs, buildings, cars) on the graphics card while you play, with AMD FSR 1: an edge-aware upscale to twice the size, then a light sharpen. A texture first shows as the game has it and turns sharp a moment later. Sharpened textures are kept on disk, so the next race has them at once. See-through parts (fences, trees) keep the game's own edges. Uses more video memory. Off shows the game's own textures.", 1, FMT_PLAIN, n_texup, 0 },
-    /* XS_GRAPHICS_TEXUP_SCALE */ { XS_GRAPHICS_TEXUP_SCALE, "Upscale scale", "How much larger the sharpened textures are. 4x looks finer up close, but it needs four times the video memory of 2x and takes longer to fill in. Textures over 256 pixels a side get 2x.", 1, FMT_PLAIN, n_texup_sc, 0 },
-    /* XS_GRAPHICS_TEXUP_ROADS */ { XS_GRAPHICS_TEXUP_ROADS, "Upscale road surfaces", "Off leaves the road surfaces as the game has them: the upscalers can make their fine grain look noisy. On upscales them too.", 1, FMT_PLAIN, NULL, 0 },
-    /* XS_DISPLAY_CRASHNAV_MAP */ { XS_DISPLAY_CRASHNAV_MAP, "Crash Nav map", "The map in Crash Nav (Select Location) with Widescreen HUD on in 16:9. Full width spreads the map, its route and its markers across the screen like the frame around it. 4:3 keeps the map the shape of the rest of the menu, with the frame beside it.", 1, FMT_PLAIN, n_crashnav_map, 0 },
-    /* XS_GRAPHICS_TEXUP_PRELOAD */ { XS_GRAPHICS_TEXUP_PRELOAD, "Upscale while loading", "Does most of the sharpening during the loading screen and the countdown, so the first race on a new track has less of it to do; a fast PC can leave it off.", 1, FMT_PLAIN, NULL, 0 },
-    /* XS_DISPLAY_PICTURES */   { XS_DISPLAY_PICTURES, "4:3 pictures", "The game's full-screen pictures (loading screens, the films behind the menus, the Crash Nav map) with Widescreen HUD on in 16:9. They are 4:3: Blurred sides (the default) keeps them 4:3 with a blurred, darker copy beside them, Black bars with dark sides. Stretched spreads them across the screen, as the original does in widescreen.", 1, FMT_PLAIN, n_pictures, 0 },
-    /* XS_GRAPHICS_FILMUP */    { XS_GRAPHICS_FILMUP, "Film upscale", "Sharpens the game's films (the intro, the menu background) on the graphics card while they play: first a light pass over the square blocks of the video compression, then an upscale to twice the size with AMD FSR 1. Off shows the films as the game has them. Races are not affected.", 1, FMT_PLAIN, n_filmup, 0 },
-    /* XS_ONLINE_MODE */ { XS_ONLINE_MODE, "Online play", "Internet: the game's Xbox Live menus play through the lobby server in the Server row below. Local network: this copy runs a lobby for the computers on your network. Off: as a console without a network cable. From the next start.", 1, FMT_PLAIN, n_online, 0 },
-    /* XS_ONLINE_REACTIONS */ { XS_ONLINE_REACTIONS, "Quick reactions", "Shows the quick reactions (GG, LET'S GO! and the like) the other players send with the d-pad in the game lobby and on the results screen. Off hides them; the reactions are still sent.", 1, FMT_PLAIN, NULL, 0 },
-    /* XS_GAME_LANGUAGE */      { XS_GAME_LANGUAGE, "Language", "The language of the game's text, speech and films, as an Xbox set to that language would show them. Only the languages on your disc are offered.", 1, FMT_PLAIN, n_language, 0 },
-    /* XS_GRAPHICS_SOFTBODY */  { XS_GRAPHICS_SOFTBODY, "Soft-body damage", "Cars crumple, tear and bend where they are hit, with the game's own sparks and debris where metal rips, instead of only losing panels. Drawn only: handling and the race are unchanged. Costs CPU in big pile-ups.", 1, FMT_PLAIN, NULL, 0 },
-    /* XS_AUDIO_HRTF */         { XS_AUDIO_HRTF, "3D audio (HRTF)", "The console's own 3D sound: sounds the game places around you are filtered as each ear would hear them, so you can tell where they come from, best on headphones. Off plays them unfiltered.", 1, FMT_PLAIN, NULL, 0 },
-#if defined(__ANDROID__)
-    /* XS_INPUT_VIBRATION */    { XS_INPUT_VIBRATION, "Vibration", "Where rumble goes. Auto uses this device's vibrator while its built-in controls are in use. External controllers don't rumble on Android; This device vibrates anyway.", 1, FMT_PLAIN, n_vibration, 0 },
-    /* XS_INPUT_TOUCH */        { XS_INPUT_TOUCH, "Touch controls", "On-screen controls. In a race: steer with the left thumb anywhere on the left half, GAS, BRAKE and BOOST on the right (BOOST keeps accelerating). In menus: a d-pad and A B X Y. Pause and this menu are at the top, left of centre. Auto hides them while a controller is used and shows them again when you touch the screen.", 1, FMT_PLAIN, n_touch, 0 },
-    /* XS_INPUT_TOUCH_OPACITY */ { XS_INPUT_TOUCH_OPACITY, "Touch controls opacity", "How solid the on-screen controls look.", 0.1, FMT_PERCENT, NULL, 0 },
-    /* XS_INPUT_TOUCH_SCALE */  { XS_INPUT_TOUCH_SCALE, "Touch controls size", "100% suits a phone or a 6-7 inch handheld held in both hands.", 0.1, FMT_PERCENT, NULL, 0 },
-    /* XS_INPUT_TOUCH_AUTO_GAS */ { XS_INPUT_TOUCH_AUTO_GAS, "Touch: accelerate automatically", "In a race the car accelerates by itself; hold BRAKE to slow down or reverse. Touch controls only.", 1, FMT_PLAIN, NULL, 0 },
-#endif
-    /* The title's own (xbox_SettingsAddTitle): label, help and names come
-     * from its table at run time (meta, below). */
-    { (xs_id)(XS_TITLE_0 + 0), NULL, NULL, 1, FMT_PLAIN, NULL, 0 },
-    { (xs_id)(XS_TITLE_0 + 1), NULL, NULL, 1, FMT_PLAIN, NULL, 0 },
-    { (xs_id)(XS_TITLE_0 + 2), NULL, NULL, 1, FMT_PLAIN, NULL, 0 },
-    { (xs_id)(XS_TITLE_0 + 3), NULL, NULL, 1, FMT_PLAIN, NULL, 0 },
-    { (xs_id)(XS_TITLE_0 + 4), NULL, NULL, 1, FMT_PLAIN, NULL, 0 },
-    { (xs_id)(XS_TITLE_0 + 5), NULL, NULL, 1, FMT_PLAIN, NULL, 0 },
-    { (xs_id)(XS_TITLE_0 + 6), NULL, NULL, 1, FMT_PLAIN, NULL, 0 },
-    { (xs_id)(XS_TITLE_0 + 7), NULL, NULL, 1, FMT_PLAIN, NULL, 0 },
-};
-static_assert(XS_TITLE_MAX == 8, "one k_meta entry per title slot");
-/* One entry per setting, in xbox_settings.h's order: a row shows its own
- * label, help and choices only while k_meta[id] is id's (BO-245: a merge
- * put Custom music at start after the texture rows, and the Graphics and
- * Audio pages showed each other's rows). A missing entry is zeros, id 0. */
-static constexpr bool meta_in_order()
-{
-    for (int i = 0; i < XS_COUNT; i++)
-        if (k_meta[i].id != i)
-            return false;
-    return true;
-}
-static_assert(meta_in_order(), "k_meta: one entry per xs_id, in xbox_settings.h order");
-
-/* A setting's row text: k_meta's, a title setting's from its own table, and
- * the menu entry's help as the title words it. */
-static const Meta &meta(int id)
-{
-    static Meta title[XS_TITLE_MAX], entry;
-    if (id >= XS_TITLE_0 && id <= XS_TITLE_LAST) {
-        const xbox_title_setting *t = xbox_SettingsTitleOf((xs_id)id);
-        Meta &m = title[id - XS_TITLE_0];
-        m = k_meta[id];
-        if (t) {
-            m.label = t->label;
-            m.hint = t->hint;
-            m.names = t->values ? t->names : NULL;
-        }
-        return m;
-    }
-    if (id == XS_INTERFACE_MENU_ENTRY && xbox_SettingsMenuEntryHint()) {
-        entry = k_meta[id];
-        entry.hint = xbox_SettingsMenuEntryHint();
-        return entry;
-    }
-    return k_meta[id];
+    Meta m;
+    xbox_SettingRow((xs_id)id, &m);
+    return m;
 }
 
 /* R_SPEAKERS: the speaker test, six buttons in a row (action: 0 through
@@ -1466,12 +1287,26 @@ static int adv_filter(int page, Row *r, int n)
     return n + 1;
 }
 
+/* xbox_settings_rows.c's question for what only this file knows. */
+extern "C" int xbox_OverlayRowUsable(xs_id id)
+{
+    switch (id) {
+    case XS_DISPLAY_FIT:            return fit_relevant();
+    case XS_DISPLAY_PRESENT_TIMING: return !s_vulkan;      /* the Metal presenter's (BO-115) */
+    case XS_DISPLAY_FRAME_PACING:   return s_vulkan;       /* the Vulkan presenter's queue (BO-110, BO-207) */
+    case XS_AUDIO_MENU_SOUNDS:      return menusnd_named();
+    case XS_AUDIO_CUSTOM_AT_START: case XS_AUDIO_CUSTOM_LEVEL:
+        return s_mf != NULL;
+    default:                        return 1;
+    }
+}
+
 static int page_rows(int page, Row *r)
 {
     int n = 0;
     bool staged = false;              /* a save import waits for the next start (System) */
-#define SET(i)  do { if (!xbox_SettingsHidden(i)) r[n++] = Row{ R_SETTING, (i), 0, NULL }; } while (0)
-#define SUB(i)  do { if (!xbox_SettingsHidden(i)) r[n++] = Row{ R_SETTING, (i), 0, NULL, true }; } while (0)    /* indented under the row above */
+#define SET(i)  do { if (xbox_SettingRowOffered(i)) r[n++] = Row{ R_SETTING, (i), 0, NULL }; } while (0)
+#define SUB(i)  do { if (xbox_SettingRowOffered(i)) r[n++] = Row{ R_SETTING, (i), 0, NULL, true }; } while (0)    /* indented under the row above */
     /* The title's own settings for a page (xbox_SettingsAddTitle). */
 #define TITLE_ROWS(xp) \
     for (int t_ = XS_TITLE_0; t_ <= XS_TITLE_LAST; t_++) { \
@@ -1485,8 +1320,8 @@ static int page_rows(int page, Row *r)
 #define HEAD(t) r[n++] = Row{ R_HEADER, XS_COUNT, 0, (t) }
 #define SPK(a, t) r[n++] = Row{ R_SPEAKERS, XS_COUNT, (a), (t) }
     /* The same for an advanced row (BO-338): hidden unless the page's switch is on. */
-#define ASET(i)  r[n++] = Row{ R_SETTING, (i), 0, NULL, false, true }
-#define ASUB(i)  r[n++] = Row{ R_SETTING, (i), 0, NULL, true, true }
+#define ASET(i)  do { if (xbox_SettingRowOffered(i)) r[n++] = Row{ R_SETTING, (i), 0, NULL, false, true }; } while (0)
+#define ASUB(i)  do { if (xbox_SettingRowOffered(i)) r[n++] = Row{ R_SETTING, (i), 0, NULL, true, true }; } while (0)
 #define AACT(a, t) r[n++] = Row{ R_ACTION, XS_COUNT, (a), (t), false, true }
 #define AINFO(t) r[n++] = Row{ R_INFO, XS_COUNT, 0, (t), false, true }
 #define AHEAD(t) r[n++] = Row{ R_HEADER, XS_COUNT, 0, (t), false, true }
@@ -1517,8 +1352,7 @@ static int page_rows(int page, Row *r)
             }
         }
         HEAD("Frame rate");
-        if (patch_on(XS_GRAPHICS_HIGH_REFRESH))
-            SET(XS_GRAPHICS_HIGH_REFRESH);
+        SET(XS_GRAPHICS_HIGH_REFRESH);
 #if defined(__APPLE__)
         if (!s_vulkan)                 /* the Metal presenter's (BO-115) */
             SET(XS_DISPLAY_PRESENT_TIMING);
@@ -1538,9 +1372,7 @@ static int page_rows(int page, Row *r)
         SET(XS_GRAPHICS_RENDER_SCALE); SET(XS_GRAPHICS_ANISO);
         SET(XS_GRAPHICS_AA); SET(XS_GRAPHICS_SHARPEN);
         {   /* The Vulkan path's two renderers; the other backends have one. */
-            const char *be = recomp_env(RENV_PB_BACKEND);
-            if (be && (!strcasecmp(be, "vulkan") || !strcasecmp(be, "vk") || !strcasecmp(be, "native")))
-                SET(XS_GRAPHICS_RENDERER);
+            SET(XS_GRAPHICS_RENDERER);
         }
         {
             const bool ui = !nv2a_texscale_held();     /* RECOMP_DEBUG=ui_scale_hold=1 (nv2a_texscale.h) */
@@ -1571,17 +1403,12 @@ static int page_rows(int page, Row *r)
                              || patch_on(XS_GRAPHICS_VEHICLE_DETAIL) || patch_on(XS_GRAPHICS_SCENERY_DETAIL);
             HEAD(any ? "Effects and detail" : "Detail");
         }
-        if (patch_on(XS_GRAPHICS_BLOOM))
-            SET(XS_GRAPHICS_BLOOM);
-        if (patch_on(XS_GRAPHICS_MOTION_BLUR))
-            SET(XS_GRAPHICS_MOTION_BLUR);
+        SET(XS_GRAPHICS_BLOOM);
+        SET(XS_GRAPHICS_MOTION_BLUR);
         /* Soft-body damage (PR #88): read at the start (RESTART tag). */
-        if (patch_on(XS_GRAPHICS_SOFTBODY))
-            SET(XS_GRAPHICS_SOFTBODY);
-        if (patch_on(XS_GRAPHICS_VEHICLE_DETAIL))
-            SET(XS_GRAPHICS_VEHICLE_DETAIL);
-        if (patch_on(XS_GRAPHICS_SCENERY_DETAIL))
-            SET(XS_GRAPHICS_SCENERY_DETAIL);
+        SET(XS_GRAPHICS_SOFTBODY);
+        SET(XS_GRAPHICS_VEHICLE_DETAIL);
+        SET(XS_GRAPHICS_SCENERY_DETAIL);
         ASET(XS_GRAPHICS_LOD_BIAS);
         if (s_sb) {
             sb_texts();
@@ -1614,12 +1441,9 @@ static int page_rows(int page, Row *r)
         /* What the game draws and does (BO-327): the title's patches; first
          * its language, where the disc has more than one (game.language). */
         {
-            unsigned langs = xbox_SettingsLanguages();
-            if (langs & (langs - 1))    /* more than one on the title's disc */
-                SET(XS_GAME_LANGUAGE);
+            SET(XS_GAME_LANGUAGE);      /* more than one on the title's disc */
         }
-        if (patch_on(XS_DISPLAY_HUD_FIX))
-            SET(XS_DISPLAY_HUD_FIX);
+        SET(XS_DISPLAY_HUD_FIX);
         /* The 4:3 pictures and the map screen's shape: only with the
          * widescreen HUD on; the map's own row only while the pictures are
          * stretched (4:3 pictures take the map with them, BO-315). */
@@ -1632,25 +1456,17 @@ static int page_rows(int page, Row *r)
             else
                 SET(XS_DISPLAY_CRASHNAV_MAP);
         }
-        if (patch_on(XS_DISPLAY_ULTRAWIDE))
-            SET(XS_DISPLAY_ULTRAWIDE);
-        if (patch_on(XS_DISPLAY_SCORE_BOARD))
-            SET(XS_DISPLAY_SCORE_BOARD);
-        if (patch_on(XS_DISPLAY_RIVAL_MARKER))
-            SET(XS_DISPLAY_RIVAL_MARKER);
-        if (patch_on(XS_GAME_SPEED_UNITS))
-            SET(XS_GAME_SPEED_UNITS);
+        SET(XS_DISPLAY_ULTRAWIDE);
+        SET(XS_DISPLAY_SCORE_BOARD);
+        SET(XS_DISPLAY_RIVAL_MARKER);
+        SET(XS_GAME_SPEED_UNITS);
         if (patch_on(XS_GRAPHICS_CRASH_60FPS) || patch_on(XS_GRAPHICS_SPLIT_60FPS)
             || patch_on(XS_AUDIO_SPLIT_MUSIC) || patch_on(XS_GAME_RACE_CLOCK))
             HEAD("Frame rate and split screen");
-        if (patch_on(XS_GRAPHICS_CRASH_60FPS))
-            SET(XS_GRAPHICS_CRASH_60FPS);
-        if (patch_on(XS_GRAPHICS_SPLIT_60FPS))
-            SET(XS_GRAPHICS_SPLIT_60FPS);
-        if (patch_on(XS_AUDIO_SPLIT_MUSIC))
-            SET(XS_AUDIO_SPLIT_MUSIC);
-        if (patch_on(XS_GAME_RACE_CLOCK))
-            SET(XS_GAME_RACE_CLOCK);
+        SET(XS_GRAPHICS_CRASH_60FPS);
+        SET(XS_GRAPHICS_SPLIT_60FPS);
+        SET(XS_AUDIO_SPLIT_MUSIC);
+        SET(XS_GAME_RACE_CLOCK);
         if (!n)
             INFO("This game has no settings of its own here.");
         ACT(A_RESET_PAGE, "Reset this page to the defaults");
@@ -1718,6 +1534,7 @@ static int page_rows(int page, Row *r)
 #if !defined(__ANDROID__)
         /* PR #7: the first controller's player (keyboard split screen). */
         SET(XS_INPUT_FIRST_PAD);
+        SET(XS_INPUT_BACKGROUND);
 #endif
         SET(XS_INPUT_GLYPHS);
         SET(XS_INPUT_RUMBLE);
@@ -1960,6 +1777,8 @@ static int page_rows(int page, Row *r)
         break;
     }
     n = adv_filter(page, r, n);
+    if (!xbox_SettingsKept())
+        WARN("Changes last until you quit: this build does not keep them.");
     /* The foot of every page, kept in view below the page's own rows (the
      * last rows; see pin_count): Quit game always, and Restart only while a
      * restart is pending (the one place for it: there is no Restart row in
@@ -1998,21 +1817,12 @@ static void value_text(xs_id id, char *out, size_t n);
  * but nothing waits for a restart. `hot`: a change is waiting for it. */
 static const char *tag_word(xs_id id, bool *hot)
 {
-    const xs_setting *s = xbox_SettingGet(id);
-    *hot = false;
-    if (s->flags & XS_RESTART) {
-        *hot = s->value != s->launch;
-        return "RESTART";
-    }
-    switch (id) {
-    case XS_GAME_SPEED_UNITS: case XS_DISPLAY_HUD_FIX: case XS_DISPLAY_ULTRAWIDE:
-    case XS_GRAPHICS_SPLIT_60FPS: case XS_AUDIO_SPLIT_MUSIC: case XS_GAME_RACE_CLOCK:
-        return "NEXT RACE";
-    case XS_AUDIO_CUSTOM_AT_START:
-        *hot = s->value != s->launch;
-        return "NEXT START";
-    default:
-        return NULL;
+    *hot = xbox_SettingRowPending(id) != 0;
+    switch (xbox_SettingRowWhen(id)) {
+    case XS_WHEN_RESTART:    return "RESTART";
+    case XS_WHEN_NEXT_RACE:  return "NEXT RACE";
+    case XS_WHEN_NEXT_START: return "NEXT START";
+    default:                 return NULL;
     }
 }
 
@@ -2172,69 +1982,7 @@ static void spk_hint(int row, char *out, size_t n)
 
 static void value_text(xs_id id, char *out, size_t n)
 {
-    const xs_setting *s = xbox_SettingGet(id);
-    const Meta &m = meta(id);
-    double v = s->value;
-
-    switch (s->type) {
-    case XS_BOOL:
-        snprintf(out, n, "%s", v != 0.0 ? "On" : "Off");
-        break;
-    case XS_CHOICE:
-        {
-            const char *const *names = m.names == n_power && !on_steam_deck() ? n_power_plain : m.names;
-            int i = (int)v, nn = 0, nc = 0;
-            while (names && names[nn])
-                nn++;
-            while (s->choices && s->choices[nc])
-                nc++;
-            /* The shown names are the table's choices, one for one; a list
-             * that is not (BO-245: the Graphics page's texture row showed
-             * "(null)" with another row's names) is said once and the
-             * setting's own key is shown. */
-            if (names && nn != nc) {
-                static bool said[XS_COUNT];
-                if (!said[id]) {
-                    said[id] = true;
-                    fprintf(stderr, "[OVERLAY] %s: %d names shown for %d choices\n", s->key, nn, nc);
-                }
-                names = NULL;
-            }
-            if (i < 0 || i >= nc)
-                snprintf(out, n, "%g", v);
-            else
-                snprintf(out, n, "%s", names ? names[i] : s->choices[i]);
-        }
-        break;
-    default:
-        switch (m.fmt) {
-        case FMT_PERCENT:        snprintf(out, n, "%d%%", (int)floor(v * 100.0 + 0.5)); break;
-        case FMT_PERCENT_OF_MAX: snprintf(out, n, "%d%%", (int)floor(v / s->max * 100.0 + 0.5)); break;
-        case FMT_TIMES:          snprintf(out, n, "%dx", (int)v); break;
-        case FMT_NITS:
-            {
-                /* BO-244: nits on every platform (macOS outputs HDR10 too). */
-                double q = v;
-                if (v <= 0.0 && id == XS_GRAPHICS_HDR_PEAK) {
-                    float pk, pw, hw;
-                    nv2a_host_hdr_levels(&pk, &pw, &hw);
-                    q = pk;
-                }
-                if (v <= 0.0 && id != XS_GRAPHICS_HDR_PEAK)
-                    snprintf(out, n, "Same as paper white");
-                else
-                    snprintf(out, n, v <= 0.0 ? "Display (%d nits)" : "%d nits", (int)(q + 0.5));
-            }
-            break;
-        case FMT_GAIN:
-            if (v <= 0.0)
-                snprintf(out, n, "Off");
-            else
-                snprintf(out, n, v == 1.0 ? "%.2f (original)" : "%.2f", v);
-            break;
-        default:                 snprintf(out, n, "%g", v); break;
-        }
-    }
+    xbox_SettingRowValue(id, out, (unsigned)n);
 }
 
 /* ── changing a row ────────────────────────────────────────────────── */
@@ -2247,74 +1995,18 @@ static void changed()
     s_save_at = now_ms() + 600;
 }
 
-/* A row that cannot be changed now: the environment sets it, or (Custom
- * music at start) there is no music folder for it to act on. */
 static bool setting_inactive(xs_id id)
 {
-    const xs_setting *s = xbox_SettingGet(id);
-    if (s->locked)
-        return true;
-    return id == XS_AUDIO_CUSTOM_AT_START && !xbox_SettingsText("audio.custom_music_dir", NULL)[0];
+    return xbox_SettingRowInactive(id) != 0;
 }
 
-/* Left/right on a setting (dir -1/+1). */
+/* Left/right on a setting (dir -1/+1): a choice goes round, the rest stop
+ * at their ends. */
 static void adjust(xs_id id, int dir)
 {
-    const xs_setting *s = xbox_SettingGet(id);
-    const Meta &m = meta(id);
-    double v = s->value;
-
-    if (setting_inactive(id))
-        return;
-    switch (s->type) {
-    case XS_BOOL:
-        v = dir > 0 ? 1 : 0;
-        break;
-    case XS_CHOICE: {
-        int n = 0, i = (int)v;
-        while (s->choices[n])
-            n++;
-        for (int k = 0; k < n; k++) {
-            i = (i + dir + n) % n;
-            unsigned off = m.disabled;
-            if (id == XS_POWER_MODE && xbox_PowerStockHidden(xbox_SettingsHost()))
-                off |= 1u;      /* Maximum: not offered here (BO-75) */
-            if (id == XS_GAME_LANGUAGE)
-                off |= ~xbox_SettingsLanguages();   /* not on the title's disc */
-            if (!(off & (1u << i)))
-                break;
-        }
-        v = i;
-        break;
-    }
-    default:
-        if (id == XS_GRAPHICS_HDR_PEAK || id == XS_GRAPHICS_HDR_HUD) {
-            /* 0 is "the display's" / "same as paper white": the first step
-             * up starts from the value in use, a step below the minimum goes
-             * back to 0. */
-            float pk, pw, hw;
-            nv2a_host_hdr_levels(&pk, &pw, &hw);
-            double lo = id == XS_GRAPHICS_HDR_PEAK ? 200.0 : 80.0;
-            if (v <= 0.0)
-                v = dir > 0 ? (id == XS_GRAPHICS_HDR_PEAK ? floor(pk / 50.0 + 0.5) * 50.0 : pw) : 0.0;
-            else {
-                v += dir * m.step;
-                if (v < lo)
-                    v = 0.0;
-            }
-            if (v > s->max)
-                v = s->max;
-            break;
-        }
-        v += dir * m.step;
-        break;
-    }
-    if (v != s->value) {
-        const double was = s->value;
-        xbox_SettingSet(id, v);
+    if (xbox_SettingRowStep(id, dir, xbox_SettingGet(id)->type == XS_CHOICE)) {
         changed();
-        if (xbox_SettingValue(id) != was)    /* not at the end of its range */
-            menusnd_play(XBOX_OVERLAY_SND_CHANGE);
+        menusnd_play(XBOX_OVERLAY_SND_CHANGE);
     }
 }
 
@@ -3261,6 +2953,7 @@ int xbox_OverlaySetWindow(SDL_Window *win)
         fprintf(stderr, LOGP "off (RECOMP_OVERLAY=0)\n");
         return 0;
     }
+    xbox_SettingsWithoutFile();      /* nothing when the host set them up */
     xbox_InputSetComboGuard(1);
     s_t0_ms = now_ms();
     if (e && !strncmp(e, "toggle=", 7)) {
@@ -3406,7 +3099,7 @@ void xbox_OverlayShutdown(void)
     std::lock_guard<std::mutex> g(s_ov_mu);
     if (s_open)
         set_open(false);
-    xbox_SettingsFlush();
+    xbox_SettingsFlushWait();
 }
 
 /* ── the colours ───────────────────────────────────────────────────── */

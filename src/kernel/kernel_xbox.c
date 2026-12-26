@@ -188,7 +188,7 @@ static int name_is(const char *v, const char *name)
  * (hw/xbox/eeprom_generation.c, xbox_eeprom_generate: video_standard
  * 0x00400100, "default North American and NTSC-M region settings"); MattSG's
  * xboxrecomp test (f966c51f, MIT) reads the same word from an image.
- * Always this: every port runs at 60 Hz (Ant, 2026-12-07), so no switch.
+ * Always this: every port runs at 60 Hz (decided 2026-12-07), so no switch.
  *
  * XAPI's XGetVideoStandard reads this, and XGetVideoFlags clears the HDTV
  * modes on PAL-I (kernel.h, XC_VIDEO). Unanswered, it came back 0, a
@@ -389,7 +389,9 @@ NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(
          * now), no password, no static network settings. */
         if (ValueLength >= 4) {
             memset(Value, 0, 4);
-            if (Type) *Type = ValueIndex <= XC_TZ_DLT_DATE ? 3 : 4;
+            /* A date is binary (REG_BINARY 3), a bias a DWORD (4). */
+            if (Type) *Type = (ValueIndex == XC_TZ_STD_DATE
+                               || ValueIndex == XC_TZ_DLT_DATE) ? 3 : 4;
             if (ResultLength) *ResultLength = 4;
         }
         break;

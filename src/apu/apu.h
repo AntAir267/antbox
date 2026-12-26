@@ -95,6 +95,23 @@ void mcpx_apu_ui_cue(const int16_t *pcm, uint32_t n, float gain);
 void mcpx_apu_set_fx_bins(uint32_t mask);
 void mcpx_apu_set_fx_level(float level);
 
+/* The effect sends (bins 10-31) of a title with no GP model and no speaker
+ * map of its own: no effect runs here, so a send either plays dry on the
+ * front pair (even bins left, odd right: LEGACY_DRY, the default) or is left
+ * out (DISCARD, as on a console whose effect never ran). The default is
+ * MCPX_APU_SENDS_DEFAULT (apu_dsp.c, one constant): dry, since some titles
+ * mix their main sound only into sends (the D6 survey, ANTBOX.md). A game
+ * whose sends only double its dry sound may set DISCARD in its wiring;
+ * RECOMP_AUDIO_DRY_SENDS (1 or legacy_dry, 0 or discard) overrides both.
+ * Live, any thread. */
+enum {
+    MCPX_APU_SENDS_DISCARD    = 0,
+    MCPX_APU_SENDS_LEGACY_DRY = 1
+};
+void mcpx_apu_set_send_policy(int policy);
+/* The policy in force: the variable, else the game's, else the default. */
+int mcpx_apu_send_policy(void);
+
 /* A title whose GP effects image has been read wires it with apu_gp.h
  * (apu_gp_direct, _eq, _drive, _export, before mcpx_apu_init_standalone):
  * the speaker feeds then come from that model of the image, in 5.1 and in

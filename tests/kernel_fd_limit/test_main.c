@@ -59,7 +59,7 @@ static NTSTATUS open_cache(int i, ULONG options, HANDLE *h, NTSTATUS *ios_status
     XBOX_OBJECT_ATTRIBUTES oa;
     XBOX_IO_STATUS_BLOCK ios;
     NTSTATUS st;
-    snprintf(path, sizeof path, "D:\\cache\\cache_%03d.rec", i);
+    snprintf(path, sizeof path, "C:\\cache\\cache_%03d.rec", i);
     name.Length = (USHORT)strlen(path);
     name.MaximumLength = (USHORT)(name.Length + 1);
     name.Buffer = path;

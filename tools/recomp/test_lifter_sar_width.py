@@ -35,8 +35,11 @@ def _sar(dst, cnt):
     lifted = Lifter().lift_instruction(insn)
     # needs_cf is off, so the statements are the write and the result
     # snapshot the condition reads -- see Lifter._result_snapshot. The sweep
-    # is about the write; the snapshot rides along harmlessly.
-    assert len(lifted) == 2, lifted
+    # is about the write; the snapshot rides along harmlessly. A memory
+    # destination wraps both in a block that loads it once (_rmw_block). A
+    # register count first records whether it is zero (_shz, sweep L243).
+    extra = 0 if cnt.type == "imm" else 1
+    assert len(lifted) == (3 if dst.type == "mem" else 2) + extra, lifted
     return " ".join(lifted)
 
 
@@ -69,6 +72,7 @@ PRELUDE = r"""
    has since overwritten. */
 static uint32_t _fa, _fb;
 static int32_t _fas, _fbs;
+static int _shz;
 static uint8_t g_ram[64];
 #define MEM8(a)  (*(volatile uint8_t *)(g_ram + (a)))
 #define MEM16(a) (*(volatile uint16_t *)(g_ram + (a)))

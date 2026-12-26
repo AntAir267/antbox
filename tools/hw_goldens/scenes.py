@@ -197,3 +197,11 @@ for _ff in ('CW', 'CCW'):
 # Scenes ported from the nxdk_pgraph_tests sources (MIT since; PROVENANCE.md): pgraph_scenes.py.
 import pgraph_scenes  # noqa: E402
 SCENES.update(pgraph_scenes.SCENES)
+
+# The renderer batch of the 2026-12-13 sweep: render_scenes.py (same source, same licence).
+import render_scenes  # noqa: E402
+SCENES.update(render_scenes.SCENES)
+
+# Texture filtering and depth, 2026-12-21: filter_scenes.py (same source, same licence).
+import filter_scenes  # noqa: E402
+SCENES.update(filter_scenes.SCENES)

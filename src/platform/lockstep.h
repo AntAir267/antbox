@@ -1,7 +1,7 @@
 /*
  * lockstep.h - the determinism gate's state trace (docs/pipeline/lockstep.md).
  *
- * Ant's rule: a game's core (logic, physics, timing) must match exactly;
+ * The rule: a game's core (logic, physics, timing) must match exactly;
  * only the visuals may change. With RECOMP_DEBUG=lockstep the guest's clock
  * moves one vblank per flip released (host_time.h), and at each release this
  * hashes the title's declared state, 4 KB at a time, into a trace file. Two

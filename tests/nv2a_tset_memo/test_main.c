@@ -39,6 +39,7 @@ static uint64_t g_sets;
 
 /* nv2a_pb_vulkan.c sampler(): the table, by the state as key. */
 static struct { int key; uint64_t s; } s_smp[SMP_MAX];
+static uint32_t s_smp_used[SMP_MAX], s_smp_draw = 1;
 static int s_smp_n;
 static TsetMemo s_tmemo;
 static uint64_t sampler(int state)
@@ -47,17 +48,20 @@ static uint64_t sampler(int state)
     uint64_t st;
     int i;
     for (i = 0; i < s_smp_n; i++)
-        if (s_smp[i].key == state)
+        if (s_smp[i].key == state) {
+            s_smp_used[i] = s_smp_draw;
             return s_smp[i].s;
+        }
     st = dev_create_sampler(state);
     if (s_smp_n < SMP_MAX) {
         i = s_smp_n++;
     } else {
-        i = smp_evict(&next, SMP_MAX, &s_tmemo);
+        i = smp_evict(&next, SMP_MAX, s_smp_used, s_smp_draw, &s_tmemo);
         dev_destroy_sampler(s_smp[i].s);
     }
     s_smp[i].key = state;
     s_smp[i].s = st;
+    s_smp_used[i] = s_smp_draw;
     return st;
 }
 
@@ -83,6 +87,7 @@ static void draw(int a, int b, int c, int d, const char *what)
     static const uint64_t views[4] = { 0x1000, 0x2000, 0x3000, 0x4000 };
     int want[4] = { a, b, c, d }, k;
     uint64_t s[4], set;
+    s_smp_draw++;
     for (k = 0; k < 4; k++)
         s[k] = sampler(want[k]);
     set = texture_set(views, s);
@@ -111,6 +116,7 @@ int main(void)
     /* State 200: created as handle 129, evicts slot 0, handle 1 destroyed.
      * State 201: created as handle 1 again (the value came back), evicts
      * slot 1, handle 2 destroyed. */
+    s_smp_draw++;               /* another draw */
     (void)sampler(200);
     CHECK(sampler(201) == 1, "the fake device did not reuse handle 1");
 
@@ -135,6 +141,11 @@ int main(void)
         CHECK(g_sets == before + 1, "forget: %llu -> %llu sets", (unsigned long long)before,
               (unsigned long long)g_sets);
     }
+
+    /* A stage already holding the sampler whose slot is next in turn, and
+     * later stages that need new ones: every slot is stage 0's once. */
+    for (i = 0; i < SMP_MAX; i++)
+        draw(s_smp[i].key, 300 + 3 * i, 301 + 3 * i, 302 + 3 * i, "stage 0's sampler is next to go");
 
     if (fails) {
         fprintf(stderr, "nv2a_tset_memo: %d failures\n", fails);

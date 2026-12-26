@@ -155,9 +155,11 @@ class LockPrefixTest(unittest.TestCase):
         self.assertNotIn("RECOMP_ATOMIC", generated)
 
     def test_a_locked_form_without_a_lift_is_still_reported_with_its_prefix(self):
-        generated = _lift_ops("lock adc", [_mem(), _reg("eax")],
-                              op_str="dword ptr [ecx], eax")
-        self.assertIn('RECOMP_UNIMPL("lock adc dword ptr [ecx], eax"', generated)
+        # (lock adc/sbb were the example until the coverage job lifted them;
+        # a lock prefix on lldt is #UD, but the report must still name it)
+        generated = _lift_ops("lock lldt", [_mem(size=2)],
+                              op_str="word ptr [ecx]")
+        self.assertIn('RECOMP_UNIMPL("lock lldt word ptr [ecx]"', generated)
 
 
 class NarrowAtomicsTest(unittest.TestCase):

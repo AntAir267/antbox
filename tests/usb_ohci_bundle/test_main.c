@@ -19,6 +19,14 @@
  *     (Nico-D-eu 5110e8fef6d4). A race: it may pass on the old code too.
  *   - live_plug: a host controller connected on port 2 gets its pad on the
  *     bus (bruce-smith f01c309e5706).
+ *   - short_in: an IN descriptor that gets fewer bytes than its buffer and
+ *     does not set bufferRounding retires with DATA UNDERRUN (9) and halts
+ *     the endpoint, the rest of the transfer left on it (OHCI 1.0a 4.3.1.3.5
+ *     and Table 4-7; xemu's ohci_service_td does the same). The model
+ *     reported NOERROR and went on, and XAPI's done-queue handler took its
+ *     success path into the dummy tail descriptor (X-Men Legends asks for 80
+ *     bytes of configuration descriptor and gets 32; MisterAlex95/Xrecomp
+ *     d940009f, MIT). With bufferRounding set a short packet is fine.
  *   - hcca_zero: an HCCA at physical 0 (DMFBMX2 2b42acf00944).
  *   - fno: FrameNumberOverflow raised when bit 15 of the frame number
  *     toggles (bruce-smith d3fd7f8018a6). Last: it moves the guest clock.
@@ -365,6 +373,63 @@ int main(int argc, char **argv)
         snprintf(detail, sizeof detail, "%d of 200 completions lost WDH", lost);
         check(lost == 0, "wdh_not_lost: status bits set and cleared atomically",
               detail);
+    }
+
+    /* short_in: GET_DESCRIPTOR(device) for 64 bytes; the descriptor is 18.
+     * SETUP, IN data (64-byte buffer), OUT status. */
+    {
+        static const uint8_t get64[8] = { 0x80, 0x06, 0x00, 0x01, 0, 0, 64, 0 };
+        for (int round = 0; round < 2; round++) {
+            const uint32_t rounding = round ? (1u << 18) : 0;
+            uint32_t a = s_tail, b, c, t, cc_in, head;
+            double q;
+
+            b = td_alloc(); s_tail = b;
+            c = td_alloc(); s_tail = c;
+            t = td_alloc();
+            memcpy((void *)(s_mem + BUF_VA), get64, 8);
+            g32(a)[0] = 0xF0000000u | (0u << 19);             /* SETUP */
+            g32(a)[1] = BUF_VA;
+            g32(a)[2] = b;
+            g32(a)[3] = BUF_VA + 7;
+            g32(b)[0] = 0xF0000000u | rounding | (2u << 19);  /* IN, 64 bytes */
+            g32(b)[1] = BUF_VA + 0x40;
+            g32(b)[2] = c;
+            g32(b)[3] = BUF_VA + 0x40 + 63;
+            g32(c)[0] = 0xF0000000u | (1u << 19);             /* OUT, empty */
+            g32(c)[1] = 0;
+            g32(c)[2] = t;
+            g32(c)[3] = 0;
+            s_tail = t;
+            *g32(ED_VA + 4) = t;
+            reg_w(HcCommandStatus, 0x2u);
+            q = now_ms();
+            while (!(reg_r(HcInterruptStatus) & INTR_WDH) && now_ms() - q < 500)
+                ;
+            Sleep(5);
+            head = *g32(ED_VA + 8);
+            cc_in = g32(b)[0] >> 28;
+            if (!rounding) {
+                snprintf(detail, sizeof detail, "IN cc %u, HeadP %08X (status TD %08X)",
+                         cc_in, head, c);
+                check(cc_in == 9u && (head & 1u) && (head & ~0xFu) == c,
+                      "short_in: no bufferRounding: DATA UNDERRUN, endpoint halted",
+                      detail);
+                snprintf(detail, sizeof detail, "CBP %08X, expected %08X",
+                         g32(b)[1], BUF_VA + 0x40 + 18);
+                check(g32(b)[1] == BUF_VA + 0x40 + 18,
+                      "short_in: CBP says 18 bytes moved", detail);
+                /* The driver's part: retire the rest, clear the halt. */
+                *g32(ED_VA + 8) = t;
+            } else {
+                snprintf(detail, sizeof detail, "IN cc %u, HeadP %08X", cc_in, head);
+                check(cc_in == 0u && !(head & 1u) && (head & ~0xFu) == t,
+                      "short_in: bufferRounding: a short packet is no error", detail);
+            }
+            xbox_DispatchGateEnter();
+            reg_w(HcInterruptStatus, INTR_WDH);
+            xbox_DispatchGateLeave();
+        }
     }
 
     /* live_plug: enumerate pad 1 (SET_ADDRESS 1, SET_CONFIGURATION 1), then

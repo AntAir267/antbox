@@ -31,7 +31,8 @@
  * few instructions, so the walker never waits for the window and the window
  * never reads guest memory the rasteriser may be writing. The copy is the
  * same bytes RECOMP_FB_DUMP writes (bpp from pitch / width, 2 = R5G6B5,
- * 4 = X8R8G8B8), so the window shows what the dump shows.
+ * 4 = X8R8G8B8; a 16-bit surface of another layout is converted to
+ * X8R8G8B8 first, nv2a_px16_rgb), so the window shows what the dump shows.
  *
  * With RECOMP_PB_BACKEND=metal the window is a CAMetalLayer instead
  * (fb_present_metal.m; metal_present=readback keeps the SDL renderer): the
@@ -314,16 +315,42 @@ static void present_copy(uint32_t fb_va, uint32_t pitch)
 
     /* The walker's pick has the surface's own size; before its first pick
      * (or for a surface it did not pick) the display's 640x480. */
+    uint32_t cfmt = 0x3;                    /* R5G6B5 unless the pick says */
+
     p = nv2a_pb_present_state();
     if (p && p->offset && p->w && p->h && p->pitch == pitch
             && nv2a_pb_dma_resolve(p->offset) == fb_va) {
         w = p->w;
         h = p->h;
+        cfmt = p->format & 0xFu;
     }
     bpp = pitch / w;
     if (bpp != 2 && bpp != 4)
         return;
     src = (const uint8_t *)((uintptr_t)fb_va + xbox_GetMemoryOffset());
+    if (bpp == 2 && (cfmt == 0x1 || cfmt == 0x2 || cfmt == 0xA)) {
+        /* Every 16-bit path below takes R5G6B5; a 1:5:5:5 (or G8B8)
+         * surface goes as X8R8G8B8, read as RECOMP_FB_DUMP reads it
+         * (nv2a_px16_rgb), so the window shows what the dump shows. */
+        static uint32_t *cv;
+        static size_t cv_cap;
+        size_t n = (size_t)w * h;
+        uint32_t x, y;
+        if (cv_cap < n) {
+            uint32_t *nb = (uint32_t *)realloc(cv, n * 4u);
+            if (!nb)
+                return;
+            cv = nb;
+            cv_cap = n;
+        }
+        for (y = 0; y < h; y++) {
+            const uint16_t *r16 = (const uint16_t *)(src + (size_t)y * pitch);
+            for (x = 0; x < w; x++)
+                cv[(size_t)y * w + x] = 0xFF000000u | nv2a_px16_rgb(cfmt, r16[x]);
+        }
+        present_pixels((const uint8_t *)cv, w, h, w * 4u, 4, t0);
+        return;
+    }
     present_pixels(src, w, h, pitch, bpp, t0);
 }
 
@@ -440,8 +467,9 @@ int xbox_FramebufferWindowVblank(uint64_t *t_ns, uint64_t *period_ns)
 
 /* The back slot's id<MTLTexture> (Vulkan: struct nvk_image *) at w x h, for
  * the backend to blit its frame into, or NULL (no layer, window closing). A non-NULL return must be
- * followed by xbox_FramebufferWindowPublishTexture: the ack thread counts as
- * inside a present from here to there (the close path's handshake). */
+ * followed by xbox_FramebufferWindowPublishTexture, or by DropTexture when the
+ * frame did not go into it: the ack thread counts as inside a present from
+ * here to there (the close path's handshake). */
 static uint64_t s_tex_t0;
 void *xbox_FramebufferWindowBackTexture(uint32_t w, uint32_t h)
 {
@@ -496,6 +524,13 @@ void *xbox_FramebufferWindowBackScene(uint32_t w, uint32_t h, int valid)
 void xbox_FramebufferWindowPublishTexture(void)
 {
     publish(s_slot[s_back].w, s_slot[s_back].h, 4, s_tex_t0);
+    __atomic_sub_fetch(&s_in_present, 1, __ATOMIC_SEQ_CST);
+}
+
+/* The back slot was not drawn into: it stays the backend's, for its next
+ * frame, and nothing is shown. */
+void xbox_FramebufferWindowDropTexture(void)
+{
     __atomic_sub_fetch(&s_in_present, 1, __ATOMIC_SEQ_CST);
 }
 
@@ -1275,8 +1310,8 @@ static int android_lifecycle(void *user, SDL_Event *ev)
          * of the recent apps): a setting changed in the overlay is written
          * now, not at the overlay's next frame or when it closes. */
         if (ev->type == SDL_APP_WILLENTERBACKGROUND) {
-            extern void xbox_SettingsFlush(void);
-            xbox_SettingsFlush();
+            extern void xbox_SettingsFlushWait(void);
+            xbox_SettingsFlushWait();
         }
 #endif
 #if defined(XBOXRECOMP_HAVE_VULKAN)
@@ -1949,6 +1984,14 @@ int xbox_HostWindowMain(int (*guest_main)(void))
                 : prev >= 0 && prev < SDL_GetNumVideoDisplays()
                     ? (int)SDL_WINDOWPOS_CENTERED_DISPLAY(prev)
                     : (int)SDL_WINDOWPOS_CENTERED;
+        /* The display the window opens on, for render.scale = screen. Its
+         * desktop mode: the window covers the desktop, it sets no mode. */
+        {
+            SDL_DisplayMode dm;
+            const int di = e ? atoi(e) : prev >= 0 && prev < SDL_GetNumVideoDisplays() ? prev : 0;
+            if (SDL_GetDesktopDisplayMode(di, &dm) == 0 && dm.w > 0 && dm.h > 0)
+                nv2a_host_screen_size((unsigned)dm.w, (unsigned)dm.h);
+        }
     }
     win_pw = win_w * scale;
     win_ph = 480 * scale;
@@ -2528,8 +2571,17 @@ int xbox_HostWindowMain(int (*guest_main)(void))
 #endif
     /* No present may be mid-publish once the presenter goes. */
     __atomic_store_n(&s_running, 0, __ATOMIC_SEQ_CST);
-    while (__atomic_load_n(&s_in_present, __ATOMIC_SEQ_CST))
-        sched_yield();
+    {
+        /* Bounded: a count left behind must not keep the window from closing. */
+        uint64_t t0 = now_ns(CLOCK_MONOTONIC);
+        while (__atomic_load_n(&s_in_present, __ATOMIC_SEQ_CST)) {
+            if (now_ns(CLOCK_MONOTONIC) - t0 > 500000000ull) {
+                XR_ERROR("[PRESENT] a present has not ended after 500 ms: closing anyway\n");
+                break;
+            }
+            sched_yield();
+        }
+    }
     {
         uint64_t t = now_ns(CLOCK_MONOTONIC), cpu = now_ns(CLOCK_THREAD_CPUTIME_ID);
         double dt = (double)(t - t_start) / 1e9;

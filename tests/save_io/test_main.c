@@ -12,6 +12,7 @@
 #include <process.h>
 #define mkdir(p, m) _mkdir(p)
 #else
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -219,12 +220,67 @@ static void test_history_beside_open_files(void)
 }
 #endif
 
+/* An import ended at each step (a child of this test): the save is the old
+ * one or the imported one, whole, and the next start says which. */
+static void interrupted(const char *self)
+{
+    char root[32], from[32], cmd[3200], text[2048], err[1400], what[80], rel[200];
+    int step, rc, r, bare;
+
+    for (bare = 0; bare < 2; bare++)        /* an import with, without a TDATA */
+        for (step = 1; step <= 7; step++) {
+            const char *mark = step == 1 ? "old" : "new";
+            snprintf(root, sizeof root, "I%d%d", bare, step);
+            snprintf(from, sizeof from, "F%d%d", bare, step);
+            make_root(root, "old");
+            snprintf(rel, sizeof rel, "%s/UDATA/" ID "/half.~new", root);
+            put(rel, "a write that never ended");
+            if (bare) {
+                snprintf(rel, sizeof rel, "%s/UDATA/" ID "/57BD267AFF58/Profile 1", from);
+                put(rel, "new");
+            } else {
+                make_root(from, "new");
+            }
+            CHECK("stage", recomp_save_import_stage(in(root), in(from), ID, err, sizeof err));
+#if defined(_WIN32)
+            snprintf(cmd, sizeof cmd, "\"\"%s\" x \"%s\" %d\"", self, in(root), step);
+            rc = system(cmd);
+#else
+            snprintf(cmd, sizeof cmd, "'%s' x '%s' %d", self, in(root), step);
+            rc = system(cmd);
+            rc = WIFEXITED(rc) ? WEXITSTATUS(rc) : -1;
+#endif
+            snprintf(what, sizeof what, "%s: ended at step %d (%d)", root, step, rc);
+            CHECK(what, rc == 90 + step);
+            CHECK("not staged any more", !recomp_save_import_staged(in(root), text, sizeof text));
+            r = recomp_save_import_apply(in(root), ID, text, sizeof text);
+            printf("  %s: %d %.60s\n", what, r, text);
+            CHECK("the next start says what became of it",
+                  step == 7 ? r == 0 : r == (step == 1 ? -1 : 1) && text[0]);
+            snprintf(rel, sizeof rel, "%s/UDATA/" ID "/57BD267AFF58/Profile 1", root);
+            CHECK(what, has(in(rel), mark));
+            snprintf(rel, sizeof rel, "%s/TDATA/" ID "/cache.dat", root);
+            CHECK(what, bare && step > 1 ? !there(in(rel)) : has(in(rel), mark));
+            snprintf(rel, sizeof rel, "%s/UDATA/" ID ".~import", root);   CHECK(what, !there(in(rel)));
+            snprintf(rel, sizeof rel, "%s/UDATA/" ID ".~before", root);   CHECK(what, !there(in(rel)));
+            snprintf(rel, sizeof rel, "%s/TDATA/" ID ".~import", root);   CHECK(what, !there(in(rel)));
+            snprintf(rel, sizeof rel, "%s/TDATA/" ID ".~before", root);   CHECK(what, !there(in(rel)));
+            snprintf(rel, sizeof rel, "%s/save-import-progress.txt", root); CHECK(what, !there(in(rel)));
+            CHECK("and that is the end of it", recomp_save_import_apply(in(root), ID, text, sizeof text) == 0);
+        }
+}
+
 int main(int argc, char **argv)
 {
     char out[1024], out2[1024], err[1400], text[2048], newest[1024], staged[1024];
     static char A[1024], B[1024], home[1024];
 
     if (argc < 2) { printf("usage: save_io_test <work dir>\n"); return 2; }
+    if (argc == 4) {            /* the child of interrupted(): <root> <step> */
+        recomp_save_import_fault_at(atoi(argv[3]));
+        recomp_save_import_apply(argv[2], ID, NULL, 0);
+        return 0;
+    }
     snprintf(g_work, sizeof g_work, "%s", argv[1]);
     mkdir(g_work, 0755);
     make_root("A", "profile of A");
@@ -352,6 +408,8 @@ int main(int argc, char **argv)
     CHECK("stage the hand copy", recomp_save_import_stage(in("C"), in("hand"), ID, err, sizeof err));
     CHECK("apply it", recomp_save_import_apply(in("C"), ID, text, sizeof text) == 1
                       && has(in("C/UDATA/" ID "/AAAA/Profile 1"), "by hand"));
+
+    interrupted(argv[0]);
 
     {
         char h[1024];

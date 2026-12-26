@@ -1259,3 +1259,117 @@ def test_batch_preserves_callbacks_exposed_between_repairs(
         bounds.write_text(json.dumps(repairs), encoding="utf-8")
     with pytest.raises(ValueError, match="independent evidence|callback"):
         BatchTranslator(image, functions, coalesce_json_paths=paths)
+
+
+# Sweep 2026-12-13 L73/L74/L78: static callbacks (after MisterAlex95/Xrecomp
+# fd9077ca, 36d97b94 and 0239dd3f, MIT; NOTICE).
+def initterm(table, count=1):
+    # mov esi, table; mov edi, table+4*count; cmp esi, edi; call eax; ret
+    return (b"\xbe" + table.to_bytes(4, "little")
+            + b"\xbf" + (table + 4 * count).to_bytes(4, "little")
+            + bytes.fromhex("39feffd0c3"))
+
+
+def callback_subject(callback_code, cover=None, inner=None, extra=()):
+    """An _initterm caller at BASE walks [table, table+4) holding one
+    callback at BASE+0x80; the next known start is BASE+0x100. `cover` puts a
+    function of that detection method at BASE+0x40 whose end runs past the
+    callback; `inner` is an alias start inside the callback's code."""
+    table, callback, following = BASE + 0x300, BASE + 0x80, BASE + 0x100
+    pattern = initterm(table)
+    raw = bytearray(b"\xcc" * 0x400)
+    raw[:len(pattern)] = pattern
+    raw[0x40] = raw[0x100] = 0xC3
+    raw[0x80:0x80 + len(callback_code)] = callback_code
+    raw[0x300:0x304] = callback.to_bytes(4, "little")
+    for offset, data in extra:
+        raw[offset:offset + len(data)] = data
+    subject = translator(bytes(raw), [])
+    subject.func_db.clear()
+    subject.func_db.update({
+        BASE: function(BASE, BASE + len(pattern)),
+        following: function(following, following + 1),
+    })
+    if cover is not None:
+        subject.func_db[BASE + 0x40] = {
+            **function(BASE + 0x40, following), "detection_method": cover}
+    if inner is not None:
+        subject.func_db[inner] = {
+            **function(inner, following), "detection_method": "tail_jump_alias"}
+    subject.discover_static_indirect_targets()
+    return subject, callback
+
+
+@pytest.mark.parametrize("code, recovered", [
+    (b"\xc3", True),
+    (b"\xcc", False),
+    (bytes.fromhex("ebfe"), True),               # jmp $: a task loop
+    (bytes.fromhex("85c074fcebfa"), True),       # test; jz back; jmp back
+    (bytes.fromhex("85c074fceb7a"), False),      # one edge leaves the gap
+    (bytes.fromhex("85c074fc"), False),          # falls into int3 padding
+    (bytes.fromhex("85c075fec3"), True),         # an ordinary ret
+    # and eax,1; jmp [table*4]: both arms loop back to the jmp's start
+    (bytes.fromhex("83e001ff2485") + (BASE + 0x90).to_bytes(4, "little")
+     + bytes.fromhex("40ebf348ebf0")
+     + (BASE + 0x8a).to_bytes(4, "little")
+     + (BASE + 0x8d).to_bytes(4, "little"), True),
+])
+def test_closed_loop_callback_becomes_a_function(code, recovered):
+    subject, callback = callback_subject(code)
+    assert (callback in subject.func_db) is recovered
+    if recovered:
+        assert subject.func_db[callback]["detection_method"] == (
+            "static_indirect_table")
+        assert subject.translate_function(
+            callback, subject.func_db[callback]) is not None
+
+
+@pytest.mark.parametrize("cover, recovered", [
+    ("tail_jump_alias", True), ("prologue", False)])
+def test_callback_after_a_tail_jump_alias_is_not_hidden(cover, recovered):
+    # Only a real function's range hides a callback; an alias's end is
+    # borrowed and says nothing about the bytes after its own code.
+    subject, callback = callback_subject(b"\xc3", cover=cover)
+    assert (callback in subject.func_db) is recovered
+    if recovered:
+        assert subject.func_db[callback]["end"] == BASE + 0x100
+
+
+@pytest.mark.parametrize("inner, recovered", [
+    (BASE + 0x84, True), (BASE + 0x83, False)])
+def test_callback_may_fall_into_an_alias(inner, recovered):
+    # nop x4 then the alias's ret: the decode lands exactly on the alias, so
+    # the callback goes on in it. A start mid-instruction is no fall-through.
+    code = (b"\x90" * 4 + b"\xc3" if inner == BASE + 0x84
+            else b"\x90\x90\x05" + b"\x00" * 4)
+    subject, callback = callback_subject(code, cover="tail_jump_alias",
+                                         inner=inner)
+    assert (callback in subject.func_db) is recovered
+    if recovered:
+        assert subject.func_db[callback]["end"] == inner
+        body = subject.translate_function(callback, subject.func_db[callback])
+        assert f"sub_{inner:08X}" in body, body
+
+
+def test_callback_holding_a_second_table_yields_both():
+    # The first callback is itself an _initterm walk over a second table.
+    # Its own range runs to the next start, so the second sits before it.
+    second, second_table = BASE + 0x40, BASE + 0x310
+    code = initterm(second_table)
+    subject, callback = callback_subject(code, extra=[
+        (0x310, second.to_bytes(4, "little")), (0x40, b"\x31\xc0\xc3")])
+    assert callback in subject.func_db
+    assert second in subject.func_db
+    assert subject.func_db[second]["called_by"] == [callback]
+
+
+@pytest.mark.parametrize("opcode", [0xE8, 0xE9])
+def test_recovered_callback_recovers_its_gap_callee(opcode):
+    callee = BASE + 0x40
+    body = (bytes([opcode])
+            + (callee - (BASE + 0x80) - 5).to_bytes(4, "little", signed=True)
+            + b"\xc3")
+    subject, callback = callback_subject(body)
+    assert callback in subject.func_db
+    assert callee in subject.func_db
+    assert subject.func_db[callee]["called_by"] == [callback]

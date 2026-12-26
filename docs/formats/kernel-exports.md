@@ -163,8 +163,8 @@ Then use `CreateFileW`, `ReadFile`, `WriteFile`, `CloseHandle`, etc. Key differe
 | 44 | `ULONG HalGetInterruptVector(ULONG BusInterruptLevel, PKIRQL Irql)` | Get interrupt vector for a bus IRQ. |
 | 9 | `ULONG HalReadSMCTrayState(PULONG TrayState, PULONG ChangeCount)` | Read DVD tray state from SMC. |
 | 46 | `VOID HalReadWritePCISpace(ULONG BusNumber, ULONG SlotNumber, ULONG RegisterNumber, PVOID Buffer, ULONG Length, BOOLEAN Write)` | Read/write PCI configuration space. |
-| 126 | `LARGE_INTEGER KeQueryPerformanceCounter(void)` | High-resolution timer (same as QPC). |
-| 127 | `LARGE_INTEGER KeQueryPerformanceFrequency(void)` | Performance counter frequency. |
+| 126 | `LARGE_INTEGER KeQueryPerformanceCounter(void)` | High-resolution timer, 3,375,000 Hz from power-on. |
+| 127 | `LARGE_INTEGER KeQueryPerformanceFrequency(void)` | Performance counter frequency: 3,375,000. |
 | 128 | `VOID KeQuerySystemTime(PLARGE_INTEGER CurrentTime)` | Get current system time (100ns since 1601). |
 | 125 | `ULONGLONG KeQueryInterruptTime(void)` | Get monotonic time in 100ns units. On Xbox, reads kernel shared data page updated at timer interrupt. |
 | 151 | `VOID KeStallExecutionProcessor(ULONG MicroSeconds)` | Busy-wait for N microseconds. |
@@ -178,7 +178,7 @@ Then use `CreateFileW`, `ReadFile`, `WriteFile`, `CloseHandle`, etc. Key differe
 | 358 | `BOOLEAN HalIsResetOrShutdownPending(void)` | Check if reset/shutdown requested. |
 | 360 | `VOID HalInitiateShutdown(void)` | Initiate system shutdown. |
 
-**Win32 replacement**: `QueryPerformanceCounter`, `QueryPerformanceFrequency`, `GetSystemTimeAsFileTime`. IRQL functions should be no-ops (PC has no IRQL concept). `KeBugCheck` should log and `exit(1)`. FPU state save/restore is unnecessary on PC (each thread has its own FPU context).
+**Win32 replacement**: `QueryPerformanceCounter` scaled to 3,375,000 Hz, `GetSystemTimeAsFileTime`. IRQL functions should be no-ops (PC has no IRQL concept). `KeBugCheck` should log and `exit(1)`. FPU state save/restore is unnecessary on PC (each thread has its own FPU context).
 
 ### Data Exports
 
@@ -199,7 +199,7 @@ Then use `CreateFileW`, `ReadFile`, `WriteFile`, `CloseHandle`, etc. Key differe
 | 64 | `IoCompletionObjectType` | I/O completion object type. |
 | 70 | `IoDeviceObjectType` | I/O device object type. |
 
-**Win32 replacement**: Allocate static structures with plausible values. `KeTickCount` should be updated from `GetTickCount()`. Hardware info flags = 0x20000000 (no HDD, has DVD). Kernel version = 1.0.5849.1 (or match your target XDK).
+**Win32 replacement**: Allocate static structures with plausible values. `KeTickCount` should count milliseconds from a small start value, not the host's uptime. Hardware info flags = 0x20000000 (no HDD, has DVD). Kernel version = 1.0.5849.1 (or match your target XDK).
 
 ## Runtime Library (Rtl*)
 

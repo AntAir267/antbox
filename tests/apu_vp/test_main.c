@@ -738,6 +738,38 @@ static void hw_multipass_read(void)
  * VOICE_ON's voice that way, and with it its level music). From upstream
  * #387 (Eric Moffett 25af649c4, fcf1dbb22a1e, MIT). PIO_FREE counts what is
  * queued (alokdhir 8c451f0cfa, MIT). */
+/* With the trapped front end's queue full, the next method runs after the
+ * queued ones, not ahead of them; a reset drops what is queued (moff3tt/
+ * xboxrecomp 556a2337, MIT). */
+static void fe_queue_keeps_order_and_resets(void)
+{
+    static MCPXAPUState d;
+
+    memset(&d, 0, sizeof(d));
+    qemu_mutex_init(&d.lock);
+    d.regs[NV_PAPU_VPVADDR] = VOICE_BASE;
+    d.regs[NV_PAPU_FECTL] |= NV_PAPU_FECTL_FEMETHMODE_TRAPPED;
+    for (int i = 0; i < FE_QUEUE_MAX; i++)
+        mcpx_apu_vp_write(&d, NV1BA0_PIO_SET_ANTECEDENT_VOICE, 0x100 + i, 4);
+    mcpx_apu_vp_write(&d, NV1BA0_PIO_SET_ANTECEDENT_VOICE, 0x7777, 4);
+    d.regs[NV_PAPU_FECTL] &= ~NV_PAPU_FECTL_FEMETHMODE;   /* the ISR resumes */
+    mcpx_apu_fe_resumed(&d);
+    CHECK(d.regs[NV_PAPU_FEAV] == 0x7777,
+          "the overflowing method did not run last (FEAV 0x%X)", d.regs[NV_PAPU_FEAV]);
+    CHECK(s_fe_queued == 0, "%d method(s) left queued", s_fe_queued);
+
+    d.regs[NV_PAPU_FECTL] |= NV_PAPU_FECTL_FEMETHMODE_TRAPPED;
+    mcpx_apu_vp_write(&d, NV1BA0_PIO_SET_ANTECEDENT_VOICE, 0x55, 4);
+    CHECK(s_fe_queued == 1, "the method was not queued (%d)", s_fe_queued);
+    mcpx_apu_vp_reset(&d);
+    CHECK(s_fe_queued == 0, "the reset kept %d queued method(s)", s_fe_queued);
+    d.regs[NV_PAPU_FECTL] &= ~NV_PAPU_FECTL_FEMETHMODE;
+    mcpx_apu_fe_resumed(&d);
+    CHECK(d.regs[NV_PAPU_FEAV] == 0x7777, "a method from before the reset ran (FEAV 0x%X)",
+          d.regs[NV_PAPU_FEAV]);
+    qemu_mutex_destroy(&d.lock);
+}
+
 static void fe_methods_wait_while_trapped(void)
 {
     static MCPXAPUState d;
@@ -890,6 +922,400 @@ static void out_of_range_link_ends_list(void)
     qemu_mutex_destroy(&d.lock);
 }
 
+/* ---- D5: the trap window and the orphan stop-gap ----------------------- */
+
+static uint16_t tlink(MCPXAPUState *d, uint16_t v) { return link_of(d, v); }
+static void tset(MCPXAPUState *d, uint16_t v, uint32_t next)
+{
+    vword_set(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
+              NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE, next);
+}
+static void vp_frame_locked(MCPXAPUState *d)
+{
+    static float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME];
+    qemu_mutex_lock(&d->lock);
+    mcpx_apu_vp_frame(d, mixbins);
+    qemu_mutex_unlock(&d->lock);
+}
+
+/* The switch as each ctest arm sets it, said independently of the code. */
+static int orphans_expected(void)
+{
+    const char *e = getenv("RECOMP_TEST_ORPHANS_EXPECT");
+    return e && atoi(e);
+}
+
+/* sp00nznet PR #402's sequence. 2D list 0x10 -> 0x11 -> 0x12 -> 0x15 ->
+ * 0x14, all idle (not in handle order, so a put-back by handle shows). 0x11 traps. In the window the title starts 0x20 after 0x10
+ * (DirectSound's own list is 0x10 -> 0x20 -> 0x11 -> ...; the VOICE_ON
+ * queues), and the routine takes 0x11 out by its own order: 0x20 -> 0x12,
+ * 0x11 -> 0x11. The detector names 0x20's link at the resume; once the queue
+ * has run, 0x10 -> 0x20 -> 0x11 (self) and 0x12..0x14 are in no list. With
+ * the variable off they stay out (the hardware never puts a voice back);
+ * with RECOMP_APU_ORPHANS=1 they go back after the list's end, whole and in
+ * link order. With the window's edits made the console's way (0x20 already
+ * listed) the detector finds nothing. */
+static void trap_window_link_into_queued_voice(int queued)
+{
+    static MCPXAPUState d;
+
+    memset(s_ram, 0, RAM_SIZE);
+    memset(&d, 0, sizeof(d));
+    qemu_mutex_init(&d.lock);
+    d.regs[NV_PAPU_VPVADDR] = VOICE_BASE;
+    mcpx_apu_vp_reset(&d);
+    s_order_trace = 1;
+    s_order_found = 0;
+    d.regs[NV_PAPU_TVL2D] = 0x10;
+    d.regs[NV_PAPU_TVL3D] = 0xFFFF;
+    d.regs[NV_PAPU_TVLMP] = 0xFFFF;
+    tset(&d, 0x10, 0x11); tset(&d, 0x11, 0x12); tset(&d, 0x12, 0x15);
+    tset(&d, 0x15, 0x14); tset(&d, 0x14, 0xFFFF);
+    if (!queued) {                      /* 0x20 listed before the trap */
+        tset(&d, 0x10, 0x20); tset(&d, 0x20, 0x11);
+    }
+    vp_frame_locked(&d);                /* no trap forced: the walk sees them */
+
+    d.regs[NV_PAPU_FETFORCE1] = NV_PAPU_FETFORCE1_SE2FE_IDLE_VOICE;
+    qemu_mutex_lock(&d.lock);
+    fe_run(&d, SE2FE_IDLE_VOICE, 0x11);
+    qemu_mutex_unlock(&d.lock);
+    d.regs[NV_PAPU_FETFORCE1] = 0;
+    CHECK(fe_trapped(&d), "no trap");
+    if (queued) {
+        mcpx_apu_vp_write(&d, NV1BA0_PIO_SET_ANTECEDENT_VOICE, 0x10, 4);
+        mcpx_apu_vp_write(&d, NV1BA0_PIO_VOICE_ON, 0x20, 4);
+        CHECK(s_fe_queued == 2, "the title's methods were not queued (%d)", s_fe_queued);
+    }
+    tset(&d, 0x20, 0x12);               /* the routine, by its own list */
+    tset(&d, 0x11, 0x11);
+    d.regs[NV_PAPU_FECTL] &= ~NV_PAPU_FECTL_FEMETHMODE;   /* it resumes */
+    mcpx_apu_fe_resumed(&d);
+    CHECK(!s_order_open, "the resume did not close the trap window");
+    if (!queued) {
+        CHECK(s_order_found == 0, "the detector found %u link(s) in the console's order",
+              s_order_found);
+        qemu_mutex_destroy(&d.lock);
+        return;
+    }
+    CHECK(s_order_found == 1 && s_order_found_queued == 1 && s_order_last == 0x20,
+          "the detector found %u link(s) (%u with a queued VOICE_ON, last %X),"
+          " expected 0x20's, with its VOICE_ON queued",
+          s_order_found, s_order_found_queued, s_order_last);
+    CHECK(tlink(&d, 0x10) == 0x20 && tlink(&d, 0x20) == 0x11,
+          "the queued VOICE_ON did not land as expected (0x10 -> %X, 0x20 -> %X)",
+          tlink(&d, 0x10), tlink(&d, 0x20));
+
+    CHECK(orphans_on() == orphans_expected(), "the switch reads %d, the arm set %d",
+          orphans_on(), orphans_expected());
+    vp_frame_locked(&d);                /* missing one frame: not yet */
+    CHECK(tlink(&d, 0x20) == 0xFFFF, "put back after one frame (0x20 -> %X)", tlink(&d, 0x20));
+    vp_frame_locked(&d);                /* two: back, with the switch on */
+    if (!orphans_expected()) {
+        CHECK(tlink(&d, 0x20) == 0xFFFF,
+              "V17: 0x20 still links to the self-linked 0x11 (%X)", tlink(&d, 0x20));
+        CHECK(s_orphans_back == 0, "voices were put back with the switch off");
+    } else {
+        CHECK(tlink(&d, 0x20) == 0x12 && tlink(&d, 0x12) == 0x15 &&
+              tlink(&d, 0x15) == 0x14 && tlink(&d, 0x14) == 0xFFFF,
+              "the cut-off chain did not come back whole, in order: 0x20 -> %X,"
+              " 0x12 -> %X, 0x15 -> %X, 0x14 -> %X", tlink(&d, 0x20),
+              tlink(&d, 0x12), tlink(&d, 0x15), tlink(&d, 0x14));
+        CHECK(tlink(&d, 0x11) == 0x11, "the voice the routine took out was touched");
+    }
+    s_order_trace = 0;
+    qemu_mutex_destroy(&d.lock);
+}
+
+/* 2D list 0x40 -> 0x41 (active, linked to itself) and 0x42 cut off behind
+ * it. V17 (default): 0x41 is played once and ends the walk, so 0x42 is never
+ * reached. RECOMP_APU_ORPHANS=1: 0x41 is cut out and 0x42 goes back. */
+static void active_self_link_with_orphans(void)
+{
+    static MCPXAPUState d;
+
+    memset(s_ram, 0, RAM_SIZE);
+    memset(&d, 0, sizeof(d));
+    qemu_mutex_init(&d.lock);
+    d.regs[NV_PAPU_VPVADDR] = VOICE_BASE;
+    mcpx_apu_vp_reset(&d);
+    d.regs[NV_PAPU_TVL2D] = 0x40;
+    d.regs[NV_PAPU_TVL3D] = 0xFFFF;
+    d.regs[NV_PAPU_TVLMP] = 0xFFFF;
+    tset(&d, 0x40, 0x41); tset(&d, 0x41, 0x42); tset(&d, 0x42, 0xFFFF);
+    vword_set(&d, 0x41, NV_PAVS_VOICE_PAR_STATE, NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE, 1);
+    vp_frame_locked(&d);
+    tset(&d, 0x41, 0x41);               /* the routine took 0x41 out ... */
+    for (int f = 0; f < 3; f++) {       /* ... but 0x40 still points at it */
+        /* Still playing as each walk meets it (this bare voice ends as it
+         * is mixed). */
+        vword_set(&d, 0x41, NV_PAVS_VOICE_PAR_STATE, NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE, 1);
+        vp_frame_locked(&d);
+    }
+    if (!orphans_expected()) {
+        CHECK(tlink(&d, 0x40) == 0x41, "V17: the active self-linked voice was cut out");
+    } else {
+        CHECK(tlink(&d, 0x40) == 0x42 && tlink(&d, 0x42) == 0xFFFF,
+              "0x42 did not come back after 0x40 (0x40 -> %X, 0x42 -> %X)",
+              tlink(&d, 0x40), tlink(&d, 0x42));
+    }
+    qemu_mutex_destroy(&d.lock);
+}
+
+/* ---- The voice lists paused (0x10C), the front end's sync (0x104) --------
+ *
+ * DirectSound's list edit (DS2's sub_0016B13D, BLACK's copy is the same):
+ * method 0x10C = 0, its notifier's status set to 0x80, method 0x104 = 2, then
+ * up to 667 polls 1 us apart for status 1, the edit, 0x10C = 1. Both were
+ * ignored: every edit cost the whole 667 us, and the lists were walked during
+ * it. The behaviour: recomplicated/xboxrecomp adde6ceb and 8c5f2d4b (MIT). */
+#define SYNC_STATUS (FEN_BASE + 15)
+
+static void pause_setup(MCPXAPUState *d)
+{
+    setup_pcm_voice(d, 64, true);
+    qemu_mutex_init(&d->lock);
+    qemu_cond_init(&d->cond);
+    d->regs[NV_PAPU_SECTL] = 0x0F;
+    s_ram[SYNC_STATUS] = 0x80;
+}
+
+static void sync_answers_without_an_interrupt(void)
+{
+    MCPXAPUState *d = &s_ld;
+
+    pause_setup(d);
+    mcpx_apu_vp_write(d, 0x104, 1, 4);
+    CHECK(s_ram[SYNC_STATUS] == 0x80, "a sync argument other than 2 was answered");
+    mcpx_apu_vp_write(d, 0x104, 2, 4);
+    CHECK(s_ram[SYNC_STATUS] == 1, "the sync's status is 0x%02X, expected 1",
+          s_ram[SYNC_STATUS]);
+    CHECK(d->regs[NV_PAPU_ISTS] == 0 && !d->set_irq, "the sync raised an interrupt");
+
+    /* With the sequencer on, a walk under way does not hold it. */
+    s_ram[SYNC_STATUS] = 0x80;
+    d->vp.walking = true;
+    mcpx_apu_vp_write(d, 0x104, 2, 4);
+    d->vp.walking = false;
+    CHECK(s_ram[SYNC_STATUS] == 1 && !d->vp.sync_due, "a sync with no pause was held");
+
+    /* Behind a trap it waits with the methods before it. */
+    s_ram[SYNC_STATUS] = 0x80;
+    d->regs[NV_PAPU_FECTL] |= NV_PAPU_FECTL_FEMETHMODE_TRAPPED;
+    mcpx_apu_vp_write(d, 0x104, 2, 4);
+    CHECK(s_ram[SYNC_STATUS] == 0x80, "the sync passed a trapped front end");
+    d->regs[NV_PAPU_FECTL] &= ~NV_PAPU_FECTL_FEMETHMODE;
+    mcpx_apu_fe_resumed(d);
+    CHECK(s_ram[SYNC_STATUS] == 1, "the sync did not run at the resume");
+
+    /* The whole edit behind a trap: in order, and nothing left behind. */
+    s_ram[SYNC_STATUS] = 0x80;
+    d->regs[NV_PAPU_FECTL] |= NV_PAPU_FECTL_FEMETHMODE_TRAPPED;
+    mcpx_apu_vp_write(d, 0x10C, 0, 4);
+    mcpx_apu_vp_write(d, 0x104, 2, 4);
+    CHECK(d->regs[NV_PAPU_SECTL] == 0x0F && s_ram[SYNC_STATUS] == 0x80,
+          "a pause or its sync passed a trapped front end");
+    d->regs[NV_PAPU_FECTL] &= ~NV_PAPU_FECTL_FEMETHMODE;
+    mcpx_apu_fe_resumed(d);
+    CHECK(d->regs[NV_PAPU_SECTL] == 0x07 && lists_paused(d) && s_ram[SYNC_STATUS] == 1,
+          "the queued pause and sync did not run at the resume");
+    s_ram[SYNC_STATUS] = 0x80;
+    d->regs[NV_PAPU_SECTL] = 0x0F;
+    qatomic_set(&d->vp.lists_paused, 0);
+    d->regs[NV_PAPU_FECTL] |= NV_PAPU_FECTL_FEMETHMODE_TRAPPED;
+    mcpx_apu_vp_write(d, 0x10C, 0, 4);
+    mcpx_apu_vp_write(d, 0x104, 2, 4);
+    mcpx_apu_vp_write(d, 0x10C, 1, 4);
+    d->regs[NV_PAPU_FECTL] &= ~NV_PAPU_FECTL_FEMETHMODE;
+    mcpx_apu_fe_resumed(d);
+    CHECK(d->regs[NV_PAPU_SECTL] == 0x0F && !lists_paused(d)
+              && s_ram[SYNC_STATUS] == 1 && !d->vp.sync_due,
+          "the queued pause, sync and resume left SECTL 0x%02X, paused %d, status 0x%02X",
+          d->regs[NV_PAPU_SECTL], lists_paused(d), s_ram[SYNC_STATUS]);
+
+    /* The flag left over with the mode on (a SECTL write in between). */
+    qatomic_set(&d->vp.lists_paused, 1);
+    CHECK(!lists_paused(d), "paused with the sequencer on");
+}
+
+static void pause_switches_the_sequencer(void)
+{
+    MCPXAPUState *d = &s_ld;
+
+    pause_setup(d);
+    mcpx_apu_vp_write(d, 0x10C, 2, 4);
+    CHECK(d->regs[NV_PAPU_SECTL] == 0x0F, "0x10C = 2 changed SECTL");
+    mcpx_apu_vp_write(d, 0x10C, 0, 4);
+    CHECK(d->regs[NV_PAPU_SECTL] == 0x07, "SECTL paused is 0x%02X, expected 0x07",
+          d->regs[NV_PAPU_SECTL]);
+    /* No walk under way: the sync after it is answered at once. */
+    mcpx_apu_vp_write(d, 0x104, 2, 4);
+    CHECK(s_ram[SYNC_STATUS] == 1, "the sync after a pause was not answered");
+    mcpx_apu_vp_write(d, 0x10C, 1, 4);
+    CHECK(d->regs[NV_PAPU_SECTL] == 0x0F, "SECTL resumed is 0x%02X, expected 0x0F",
+          d->regs[NV_PAPU_SECTL]);
+    /* A mode already on is left as it is. */
+    d->regs[NV_PAPU_SECTL] = 0x17;
+    mcpx_apu_vp_write(d, 0x10C, 1, 4);
+    CHECK(d->regs[NV_PAPU_SECTL] == 0x17, "a resume changed a mode already on");
+}
+
+/* No idle-voice trap while paused: the routine would edit the lists beside
+ * the title. It comes after the resume. */
+static void pause_holds_the_idle_trap(void)
+{
+    MCPXAPUState *d = &s_ld;
+
+    pause_setup(d);
+    d->regs[NV_PAPU_FETFORCE1] = NV_PAPU_FETFORCE1_SE2FE_IDLE_VOICE;
+    mcpx_apu_vp_write(d, 0x10C, 0, 4);
+    mcpx_apu_vp_write(d, NV1BA0_PIO_VOICE_OFF, TV, 4);
+    vp_frame_locked(d);
+    CHECK(!fe_trapped(d), "the frame trapped with the lists paused");
+    qemu_mutex_lock(&d->lock);
+    CHECK(mcpx_apu_vp_idle_scan(d) != 1, "the idle scan trapped with the lists paused");
+    qemu_mutex_unlock(&d->lock);
+    mcpx_apu_vp_write(d, 0x10C, 1, 4);
+    qemu_mutex_lock(&d->lock);
+    CHECK(mcpx_apu_vp_idle_scan(d) == 1, "no trap after the resume");
+    qemu_mutex_unlock(&d->lock);
+}
+
+/* A pause that lands in a walk (which drops d->lock to wait for a locked
+ * voice): the title's writes return at once, the sync is answered when the
+ * walk ends and not before. */
+static volatile int s_status_in_walk;
+
+static void *title_pauses_in_the_walk(void *arg)
+{
+    MCPXAPUState *d = (MCPXAPUState *)arg;
+    /* One hold of the lock, so the walk cannot end in between. */
+    qemu_mutex_lock(&d->lock);
+    fe_run(d, 0x10C, 0);
+    fe_run(d, 0x104, 2);
+    s_status_in_walk = s_ram[SYNC_STATUS];
+    d->regs[NV_PAPU_FENADDR] = FEN_BASE + 0x100;    /* not where it was sent */
+    s_helper_done = 1;
+    qemu_mutex_unlock(&d->lock);
+    return NULL;
+}
+
+static void sync_waits_for_the_walk(void)
+{
+    MCPXAPUState *d = &s_ld;
+    static float mix[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME];
+    QemuThread t;
+
+    pause_setup(d);
+    d->regs[NV_PAPU_FECV] = TV;
+    fe_run(d, NV1BA0_PIO_VOICE_LOCK, 1);    /* never unlocked: a 2 ms walk */
+    s_helper_done = 0;
+    s_status_in_walk = -1;
+    qemu_mutex_lock(&d->lock);
+    qemu_thread_create(&t, "title", title_pauses_in_the_walk, d, QEMU_THREAD_JOINABLE);
+    /* Walks until the title's thread has had its turn inside one. */
+    for (int i = 0; i < 2000 && !s_helper_done; i++) {
+        memset(d->vp.lock_wait_exempt, 0, sizeof(d->vp.lock_wait_exempt));
+        run_frame(d, mix);
+    }
+    CHECK(s_helper_done, "the title's writes did not get in during a walk");
+    CHECK(s_status_in_walk == 0x80, "status in the walk 0x%02X, expected 0x80",
+          (unsigned)s_status_in_walk);
+    CHECK(s_ram[SYNC_STATUS] == 1, "the walk's end did not answer the sync (0x%02X)",
+          s_ram[SYNC_STATUS]);
+    qemu_mutex_unlock(&d->lock);
+    qemu_thread_join(&t);
+}
+
+/* The frame thread's wait for the resume: none when not paused, ended by the
+ * resume, bounded, and once per pause. */
+static void *title_resumes(void *arg)
+{
+    mcpx_apu_vp_write(arg, 0x10C, 1, 4);
+    return NULL;
+}
+
+static volatile int s_repause_done;
+
+static void *title_pauses_again(void *arg)
+{
+    MCPXAPUState *d = (MCPXAPUState *)arg;
+    qemu_mutex_lock(&d->lock);          /* both before the waiter wakes */
+    fe_run(d, 0x10C, 1);
+    fe_run(d, 0x10C, 0);
+    s_repause_done = 1;
+    qemu_mutex_unlock(&d->lock);
+    return NULL;
+}
+
+static void frame_waits_for_the_resume(void)
+{
+    MCPXAPUState *d = &s_ld;
+    QemuThread t;
+    int64_t t0, t1;
+    int resumed = 0, fast = 0, again = 0;
+
+    for (int i = 0; i < 20; i++) {
+        pause_setup(d);
+        qemu_mutex_lock(&d->lock);
+        CHECK(!mcpx_apu_vp_wait_resume(d), "waited with nothing paused");
+        fe_run(d, 0x10C, 0);
+        qemu_thread_create(&t, "title", title_resumes, d, QEMU_THREAD_JOINABLE);
+        /* The writer needs d->lock, which only the wait drops. */
+        t0 = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+        CHECK(mcpx_apu_vp_wait_resume(d), "did not wait for a paused list");
+        t1 = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+        if (!lists_paused(d)) {             /* the writer may have been slow */
+            fast += t1 - t0 < 900;          /* the signal's, not the timeout's */
+            CHECK(d->regs[NV_PAPU_SECTL] == 0x0F, "resumed with SECTL 0x%02X",
+                  d->regs[NV_PAPU_SECTL]);
+            resumed++;
+        }
+        qemu_mutex_unlock(&d->lock);
+        qemu_thread_join(&t);
+    }
+    CHECK(resumed > 0, "no wait of 20 ended with the resume");
+    CHECK(fast > 0, "the resume woke none of 20 waits before the timeout");
+
+    /* One resumed and the next begun while the frame thread was waking: the
+     * new one is waited for in the same call, not taken as already waited. */
+    for (int i = 0; i < 20; i++) {
+        pause_setup(d);
+        qemu_mutex_lock(&d->lock);
+        fe_run(d, 0x10C, 0);
+        s_repause_done = 0;
+        qemu_thread_create(&t, "title", title_pauses_again, d, QEMU_THREAD_JOINABLE);
+        mcpx_apu_vp_wait_resume(d);
+        if (s_repause_done) {               /* it got in during the wait */
+            CHECK(d->vp.pause_waited, "the second pause was left to the next frame");
+            again++;
+        }
+        qemu_mutex_unlock(&d->lock);
+        qemu_thread_join(&t);
+    }
+    CHECK(again > 0, "no second pause of 20 landed in a wait");
+
+    pause_setup(d);
+    qemu_mutex_lock(&d->lock);
+    fe_run(d, 0x10C, 0);                    /* and never resumed */
+    t0 = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+    CHECK(mcpx_apu_vp_wait_resume(d), "did not wait for the second pause");
+    t1 = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+    CHECK(t1 - t0 < 100000, "the wait took %lld us", (long long)(t1 - t0));
+    fe_run(d, 0x10C, 0);                    /* the same pause, said again */
+    CHECK(!mcpx_apu_vp_wait_resume(d), "waited twice for one pause");
+    fe_run(d, 0x10C, 1);
+    fe_run(d, 0x10C, 0);
+    d->pause_requested = true;
+    CHECK(!mcpx_apu_vp_wait_resume(d), "waited with the APU asked to park");
+    d->pause_requested = false;
+    d->host_paused = true;
+    CHECK(!mcpx_apu_vp_wait_resume(d), "waited with the host paused");
+    mcpx_apu_vp_reset(d);
+    CHECK(!d->vp.lists_paused, "a reset left the lists paused");
+    qemu_mutex_unlock(&d->lock);
+}
+
 int main(void)
 {
     s_ram = (uint8_t *)calloc(1, RAM_SIZE);
@@ -914,9 +1340,18 @@ int main(void)
     hw_3d_voice_hrtf();
     hw_multipass_read();
     fe_methods_wait_while_trapped();
+    fe_queue_keeps_order_and_resets();
     fedec_only_by_trap();
     self_linked_idle_voice_is_cut_out();
     out_of_range_link_ends_list();
+    trap_window_link_into_queued_voice(1);
+    trap_window_link_into_queued_voice(0);
+    active_self_link_with_orphans();
+    sync_answers_without_an_interrupt();
+    pause_switches_the_sequencer();
+    pause_holds_the_idle_trap();
+    sync_waits_for_the_walk();
+    frame_waits_for_the_resume();
 
     free(s_ram);
     if (s_failures) {
@@ -930,6 +1365,9 @@ int main(void)
          "multipass read; LFO methods stored; methods wait while the front end is trapped and "
          "PIO_FREE counts them; only a trap writes FEDECMETH/PARAM; a "
          "self-linked idle voice is cut out; a link past the table ends the "
-         "list.");
+         "list; the trap-window detector names a link written into a voice "
+         "whose VOICE_ON is queued; cut-off voices stay out (V17) unless "
+         "RECOMP_APU_ORPHANS=1 puts them back whole; the lists' pause and the "
+         "front end's sync, answered when the walk has ended.");
     return 0;
 }

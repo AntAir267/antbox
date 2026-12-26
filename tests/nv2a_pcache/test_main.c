@@ -7,6 +7,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <signal.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 static int s_fail;
 #define CHECK(c, what) do { if (!(c)) { fprintf(stderr, "FAIL: %s\n", what); s_fail++; } \
@@ -210,6 +216,82 @@ int main(int argc, char **argv)
     pc = nv2a_pcache_open(path, "v2", msg, sizeof msg);
     CHECK(pc && nv2a_pcache_count(pc) == 0 && strstr(msg, "not a cache"), "a foreign file is replaced");
     nv2a_pcache_close(pc);
+
+    /* A file put in place of another, twice: a save over the last one. */
+    {
+        char tmp[1110];
+        int i, ok = 1;
+        long n = 0;
+        snprintf(tmp, sizeof tmp, "%s.new", path);
+        for (i = 1; i <= 2; i++) {
+            f = fopen(tmp, "wb");
+            fwrite(big, 1, (size_t)(100 * i), f);
+            fclose(f);
+            ok = ok && nv2a_replace_file(tmp, path);
+            n = file_size(path);
+        }
+        CHECK(ok && n == 200 && file_size(tmp) < 0, "a file replaces the one there, and again");
+        CHECK(!nv2a_replace_file(tmp, path) && file_size(path) == 200,
+              "nothing to put there leaves it");
+    }
+
+#if !defined(_WIN32)
+    /* A torn tail that cannot be cut (here the temporary's name is a
+     * directory's; a full disk): the file stays, is read, and not added to. */
+    {
+        char tmp[1110];
+        long torn;
+        remove(path);
+        pc = nv2a_pcache_open(path, "v1", msg, sizeof msg);
+        nv2a_pcache_put(pc, 0, a, sizeof a);
+        nv2a_pcache_put(pc, 1, b, sizeof b);
+        nv2a_pcache_close(pc);
+        f = fopen(path, "ab");
+        fwrite("half a record", 1, 13, f);
+        fclose(f);
+        torn = file_size(path);
+        snprintf(tmp, sizeof tmp, "%s.tmp", path);
+        mkdir(tmp, 0755);
+        pc = nv2a_pcache_open(path, "v1", msg, sizeof msg);
+        CHECK(pc && nv2a_pcache_count(pc) == 2 && strstr(msg, "not repaired"),
+              "an unrepaired file is read");
+        CHECK(nv2a_pcache_put(pc, 2, big, sizeof big) == -1 && file_size(path) == torn,
+              "and nothing is written behind its bad tail");
+        nv2a_pcache_close(pc);
+        rmdir(tmp);
+        pc = nv2a_pcache_open(path, "v1", msg, sizeof msg);
+        CHECK(pc && nv2a_pcache_count(pc) == 2 && strstr(msg, "cut")
+              && nv2a_pcache_put(pc, 2, big, sizeof big) == 1, "the next open repairs it");
+        nv2a_pcache_close(pc);
+    }
+
+    /* The disk full in the middle of a record, then with room again: the
+     * records before it are kept, and none is lost behind the torn one. */
+    {
+        struct rlimit was, lim;
+        int bad, later;
+        remove(path);
+        pc = nv2a_pcache_open(path, "v1", msg, sizeof msg);
+        nv2a_pcache_put(pc, 0, a, sizeof a);
+        signal(SIGXFSZ, SIG_IGN);
+        getrlimit(RLIMIT_FSIZE, &was);
+        lim = was;
+        lim.rlim_cur = (rlim_t)file_size(path) + 100;
+        setrlimit(RLIMIT_FSIZE, &lim);
+        bad = nv2a_pcache_put(pc, 2, big, sizeof big);
+        setrlimit(RLIMIT_FSIZE, &was);
+        later = nv2a_pcache_put(pc, 1, b, sizeof b);
+        CHECK(bad == -1 && later == -1, "after a write that failed nothing more is added");
+        nv2a_pcache_close(pc);
+        pc = nv2a_pcache_open(path, "v1", msg, sizeof msg);
+        CHECK(pc && nv2a_pcache_count(pc) == 1 && nv2a_pcache_put(pc, 1, b, sizeof b) == 1,
+              "the next open has what came before, and adds");
+        nv2a_pcache_close(pc);
+        pc = nv2a_pcache_open(path, "v1", msg, sizeof msg);
+        CHECK(pc && nv2a_pcache_count(pc) == 2, "both are there");
+        nv2a_pcache_close(pc);
+    }
+#endif
 
     remove(path);
     fprintf(stderr, "%s\n", s_fail ? "FAILED" : "all passed");

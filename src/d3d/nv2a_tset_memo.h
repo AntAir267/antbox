@@ -44,11 +44,18 @@ static inline void tmemo_forget(TsetMemo *m)
 }
 
 /* The sampler table is full: the slot the new sampler takes, in turn. The
- * caller destroys that slot's sampler, so the memo is forgotten. */
-static inline int smp_evict(unsigned *next, unsigned slots, TsetMemo *m)
+ * caller destroys that slot's sampler, so the memo is forgotten. A slot
+ * whose sampler a stage of the draw being built already holds (used[i] ==
+ * draw) is passed over: a draw holds a handful, far fewer than the slots. */
+static inline int smp_evict(unsigned *next, unsigned slots, const uint32_t *used,
+                            uint32_t draw, TsetMemo *m)
 {
+    unsigned i = (*next)++ % slots, n;
+
+    for (n = 1; n < slots && used[i] == draw; n++)
+        i = (*next)++ % slots;
     tmemo_forget(m);
-    return (int)((*next)++ % slots);
+    return (int)i;
 }
 
 #endif /* NV2A_TSET_MEMO_H */

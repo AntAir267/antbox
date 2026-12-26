@@ -27,6 +27,8 @@
 #define ATTR_DIRECTORY  0x10
 #define DIR_TABLE_MAX   (16u * 1024 * 1024)
 #define FILES_MAX       200000u
+#define DIR_WALKS_MAX   100000u                 /* directory tables read, in all */
+#define DIR_BYTES_MAX   (128ull * 1024 * 1024)  /* and their bytes */
 #define DEPTH_MAX       32
 
 /* Byte offsets of the game partition in the layouts seen in the wild (the
@@ -48,6 +50,8 @@ struct xdvdfs_image {
     uint64_t     size, base;
     xdvdfs_file *files;
     unsigned     count, cap;
+    unsigned     walks;                         /* against the two limits above */
+    uint64_t     walk_bytes;
 };
 
 static int raw_read(xdvdfs_image *img, uint64_t off, void *buf, size_t n)
@@ -138,7 +142,10 @@ static int add_file(xdvdfs_image *img, const char *path, uint64_t offset, uint32
 }
 
 /* One directory table and everything below it. The tree's links are followed
- * with a list of the slots already seen, so a table that loops ends. */
+ * with a list of the slots already seen, so a table that loops ends. A table
+ * named by several entries is read for each of them, so the tables read are
+ * counted: 31 tables in a chain, each naming the next one twice, would be
+ * two thousand million. */
 static int walk(xdvdfs_image *img, uint32_t sector, uint32_t size, const char *prefix, int depth,
                 char *err, size_t err_size)
 {
@@ -153,6 +160,8 @@ static int walk(xdvdfs_image *img, uint32_t sector, uint32_t size, const char *p
     if (depth > DEPTH_MAX || size > DIR_TABLE_MAX)
         return fail(err, err_size, XDVDFS_E_CORRUPT, "the image's directory \"%s\" cannot be one "
                     "(the image is damaged)", prefix);
+    if (++img->walks > DIR_WALKS_MAX || (img->walk_bytes += size) > DIR_BYTES_MAX)
+        return fail(err, err_size, XDVDFS_E_CORRUPT, "the image lists too many directories%s", "");
     if (at + size > img->size)
         return fail(err, err_size, XDVDFS_E_TRUNCATED, "the image ends before its directory \"%s\" "
                     "(a truncated download or copy?)", prefix);

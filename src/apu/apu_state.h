@@ -46,6 +46,15 @@ typedef struct MCPXAPUVPState {
     uint64_t lock_wait_exempt[4];
     uint16_t idle_trap_last;    /* the idle voice trapped last */
 
+    /* The title's pause of the voice lists (PIO 0x10C) and its sync (0x104),
+     * apu_voice.c. All under d->lock but lists_paused, which a SECTL write
+     * also clears (without the lock: read it through lists_paused()). */
+    int  lists_paused;          /* by the method, and not resumed yet */
+    bool pause_waited;          /* the frame thread has waited for this pause */
+    bool walking;               /* a frame's walk of the lists is under way */
+    bool sync_due;              /* a sync to answer when the walk ends, */
+    uint32_t sync_fenaddr;      /* and FENADDR as it was sent */
+
     /* HRTF filter table the title loads: per entry, two ears' taps and the
      * interaural delay. */
     struct {
@@ -117,6 +126,9 @@ void mcpx_apu_vp_init(MCPXAPUState *d);
 void mcpx_apu_vp_finalize(MCPXAPUState *d);
 void mcpx_apu_vp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME]);
 int  mcpx_apu_vp_idle_scan(MCPXAPUState *d);
+/* The lists are paused by the title: waits a moment for the resume, once per
+ * pause (apu_voice.c). d->lock held; true when it waited. */
+bool mcpx_apu_vp_wait_resume(MCPXAPUState *d);
 void mcpx_apu_vp_reset(MCPXAPUState *d);
 /* FECTL was written: runs the methods queued while the front end was trapped
  * (apu_voice.c). */

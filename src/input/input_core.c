@@ -53,6 +53,11 @@ static int      g_inited;
 static BOOL     g_connected[XBOX_MAX_CONTROLLERS];
 static uint64_t g_last_probe[XBOX_MAX_CONTROLLERS];
 static int      g_probed[XBOX_MAX_CONTROLLERS];   /* ever probed */
+/* Asked from other threads than the title's (the window's, another port's
+ * poll), so atomic: ports read before the last xbox_InputProbeSoon, and
+ * xbox_InputProbeAlways. */
+static unsigned g_probe_asked, g_probe_seen[XBOX_MAX_CONTROLLERS];
+static int      g_probe_always;
 
 /* ── rumble ───────────────────────────────────────────────────────────── */
 
@@ -76,6 +81,7 @@ static struct rumble_port {
 static xbox_rumble_params g_rumble_params = XBOX_RUMBLE_PARAMS_DEFAULT;
 static int g_rumble_params_read;
 static int g_background;        /* the window is not in front */
+static int g_bg_neutral = -1;   /* input.background: pads neutral then (-1: not read) */
 /* xbox_InputShutdown ran: the motors are off for good. The title's threads
  * run on until the process is gone (exit() does not stop them, and the USB
  * pad gives a held rumble again every 150 ms): nothing of theirs may start a
@@ -273,6 +279,16 @@ void xbox_InputSetRumbleGate(unsigned off, unsigned on)
 
 static int rumble_muted(void) { return g_blocked || g_background || g_shutdown; }
 
+/* input.background: "neutral" (or 1) when the setting has not said. */
+static int bg_neutral(void)
+{
+    if (g_bg_neutral < 0) {
+        const char *v = recomp_env(RENV_INPUT_BACKGROUND);
+        g_bg_neutral = v && (!strcmp(v, "neutral") || !strcmp(v, "1"));
+    }
+    return g_bg_neutral;
+}
+
 /* Whether a host output (rumble, a wheel's force) must be silent now: the
  * overlay is open, the window is not in front, or the run is ending. */
 int xbox_InputOutputMuted(void) { return rumble_muted(); }
@@ -371,9 +387,20 @@ void xbox_InputSetBackground(int on)
     if (g_background != on) {
         if (on && !rumble_muted())
             rumble_silence();
+        /* Back in front with the pads neutral meanwhile: as after the
+         * overlay, a port reads neutral until its buttons are let go, so
+         * the click or press that brought the window back is not the
+         * title's. */
+        if (!on && bg_neutral())
+            g_latched = (1u << XBOX_MAX_CONTROLLERS) - 1u;
         g_background = on;
     }
     RUMBLE_UNLOCK();
+}
+
+void xbox_InputSetBackgroundNeutral(int on)
+{
+    g_bg_neutral = on != 0;
 }
 
 void xbox_InputRumbleTick(DWORD dwPort)
@@ -500,7 +527,9 @@ static void panic_install(void)
 
 static DWORD probe(DWORD port, XBOX_INPUT_STATE *st)
 {
+    unsigned asked = __atomic_load_n(&g_probe_asked, __ATOMIC_ACQUIRE);
     DWORD rc = g_be->get_state(port, st);
+    __atomic_store_n(&g_probe_seen[port], asked, __ATOMIC_RELAXED);
     g_last_probe[port] = g_be->now_ms();
     g_probed[port] = 1;
     g_connected[port] = (rc == ERROR_SUCCESS);
@@ -511,12 +540,19 @@ static DWORD probe(DWORD port, XBOX_INPUT_STATE *st)
 static int due(DWORD port)
 {
     return !g_probed[port] || g_connected[port]
+        || __atomic_load_n(&g_probe_seen[port], __ATOMIC_RELAXED) != __atomic_load_n(&g_probe_asked, __ATOMIC_ACQUIRE)
+        || __atomic_load_n(&g_probe_always, __ATOMIC_RELAXED)
         || g_be->now_ms() - g_last_probe[port] >= XBOX_INPUT_PROBE_MS;
+}
+
+void xbox_InputProbeAlways(int on)
+{
+    __atomic_store_n(&g_probe_always, on, __ATOMIC_RELAXED);
 }
 
 void xbox_InputProbeSoon(void)
 {
-    memset(g_probed, 0, sizeof g_probed);
+    __atomic_add_fetch(&g_probe_asked, 1, __ATOMIC_RELEASE);
 }
 
 /* A key of the map went down: the keyboard is the device in use. */
@@ -713,7 +749,9 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
         }
     }
     g_sources[dwPort] = src;
-    if (rc == ERROR_SUCCESS && (g_blocked || (g_latched & (1u << dwPort)))) {
+    if (rc == ERROR_SUCCESS && g_background && bg_neutral()) {
+        neutral(&pState->Gamepad);
+    } else if (rc == ERROR_SUCCESS && (g_blocked || (g_latched & (1u << dwPort)))) {
         if (!g_blocked && !any_held(&pState->Gamepad))
             g_latched &= ~(1u << dwPort);
         else

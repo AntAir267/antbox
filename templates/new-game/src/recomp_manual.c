@@ -16,6 +16,13 @@
  *   - Stub out a function that crashes (return early, set eax to a safe value)
  *   - Redirect a function to a native implementation (e.g., skip CRT init)
  *   - Intercept D3D/audio calls for custom rendering or sound
+ *
+ * The rule for a replacement that stays (AntBox D11, 2026-12-21): declare it
+ * in the repo's replacements.toml (va, function, effects class, test) with a
+ * test that runs it against the lifted original from the same inputs
+ * (antbox/tools/replace_check/rc.h). Run in the toolkit,
+ * `python -m tools.replace_check --game <this repo>` lists every override
+ * here that has none. ANTBOX.md, "How a game tests its replacements", says how.
  */
 
 #include <stdio.h>

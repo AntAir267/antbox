@@ -589,6 +589,11 @@ void mcpx_apu_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
 
     qatomic_set(&d->regs[addr], v);
 
+    /* SECTL is the title's again: a pause of the voice lists by method 0x10C
+     * is over (apu_voice.c, lists_pause). */
+    if (addr == NV_PAPU_SECTL)
+        qatomic_set(&d->vp.lists_paused, 0);
+
     if (addr == NV_PAPU_IEN) {
         /* The line is a level: unmasking a status bit already set raises it
          * now. Without this a trap latched while it was masked stayed
@@ -1494,6 +1499,13 @@ static void *mcpx_apu_frame_thread(void *arg)
      * session and the big cores, android_perf.c). Unnamed it carried the
      * name of the thread that made it: "Thread-8" on a phone. */
     xbox_log_thread_role("mcpx-apu", 0);
+    /* Above the title's threads, which can fill every core while the device
+     * queue runs dry (BearddOddity/xboxrecomp 2f1566c7, MIT). HIGHEST, not
+     * TIME_CRITICAL, so the title's own time-critical threads stay ahead.
+     * Windows acts on it; elsewhere the platform layer only records it. */
+    if (!SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST))
+        XR_ERROR("[APU] the frame thread keeps its normal priority (error %lu)\n",
+                 (unsigned long)GetLastError());
     ApuFrameGap gap = { 0 };
     qemu_mutex_lock(&d->lock);
 
@@ -1532,6 +1544,10 @@ static void *mcpx_apu_frame_thread(void *arg)
          * forever to post its next command: Burnout 3 stalls in
          * sub_002F805E polling the same doorbell it was acked on at init. */
         mcpx_apu_dsp_ack_poll(d);
+
+        /* The title is at the voice lists: a moment for it to finish. */
+        if (!g_test_tone.active && !g_spk.active && !CUE_PAUSED(d))
+            mcpx_apu_vp_wait_resume(d);
 
         /* Running: sample counters on and the front end free-running
          * (FEMETHMODE 0; halted and trapped are both non-zero). */

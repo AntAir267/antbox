@@ -60,6 +60,11 @@ int  recomp_restart_requested(void);
 /* Take the request back (nothing was quit yet). */
 void recomp_restart_cancel(void);
 
+/* For code about to call ExitProcess, which on Windows runs no atexit
+ * handler: does the restart now, if one was asked for (once, whatever exits
+ * later). Nothing elsewhere, where ExitProcess is exit(). */
+void recomp_restart_before_exit_process(void);
+
 /* A host whose restart is not an exec (Android: the activity). */
 void recomp_restart_set_hook(void (*fn)(void));
 

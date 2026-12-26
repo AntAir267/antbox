@@ -215,7 +215,7 @@ Some kernel ordinals are data exports, not functions. The thunk entry must point
 MEM32(thunk_slot_156) = KDATA_TICK_COUNT;
 
 // In the update loop:
-MEM32(KDATA_TICK_COUNT) = GetTickCount();
+MEM32(KDATA_TICK_COUNT) = xbox_GuestTickCount();   // from a small fixed start, not the PC's uptime
 ```
 
 The kernel data area is a 4 KB block at `0x00740000` that holds all data exports.

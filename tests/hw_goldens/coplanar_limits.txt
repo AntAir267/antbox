@@ -1,0 +1,7 @@
+# coplanar.py --limits: backend buffer shader test, the most lost pixels in all: 0 where the two
+# passes store the same depth by construction. A z-buffered pair without an offset is not listed:
+# each triangle interpolates z from its own corners, on every backend.
+cpu w comb equal 3360   # 1/w from one plane in double, whole units; one row of the last plane
+cpu w comb lequal 3360
+cpu w comb decal 0
+cpu z comb decal 0

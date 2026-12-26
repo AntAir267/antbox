@@ -663,6 +663,12 @@ static int read_card(Hit *h, const uint8_t *b, size_t n, const char *file, char 
     uint32_t count, i;
     size_t plain, full;
     memset(&c, 0, sizeof c);
+    /* The superblock's fields read below end at 0xD0 (ifc[31]); a file that
+     * has only the magic is not a card (fuzz_save_import: 29 bytes read 0x28..). */
+    if (n < 0xD0) {
+        ps_err(err, es, "%s is cut short: it ends inside the memory card's header.", leaf(file));
+        return -1;
+    }
     c.b = b;
     c.n = n;
     c.page = rd16(b + 0x28);

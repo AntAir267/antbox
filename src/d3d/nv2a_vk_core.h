@@ -54,7 +54,9 @@ struct nvk_core {
     int                              bc_dxt;         /* and BC1, BC2, BC3 sampled, filtered, copied to: guest DXT1/3/5 uploaded as they are (tex_bc) */
     int                              depth_clamp;    /* depthClamp and shaderClipDistance on: the title's clip range, not the far plane (BO-332) */
     int                              cull_distance;  /* and shaderCullDistance on: ZMIN_MAX_CONTROL's CULL_NEAR_FAR (D3D8_GLSL_CULL_RANGE) */
+    int                              geom_f64;       /* geometryShader and shaderFloat64 on: the W-buffered slope per triangle (nvk_wbuf_gs_glsl) */
     int                              fill_non_solid; /* fillModeNonSolid on: polygon line and point modes (VkPolygonMode) */
+    int                              logic_op;       /* logicOp on: SET_LOGIC_OP (VkPipelineColorBlendStateCreateInfo.logicOp) */
     int                              ftz32;          /* shaderDenormFlushToZeroFloat32: shaders may flush 32-bit denormals */
     int                              szinp32;        /* shaderSignedZeroInfNanPreserveFloat32 */
     char                             name[256];
@@ -92,7 +94,8 @@ void nvk_device_lost(const char *why);
 void nvk_set_lost_handler(void (*fn)(const char *why));
 
 /* The way out (Android: every quit and restart, before the process ends;
- * fb_present_sdl.c). nvk_backend_quiesce first: the backend's pre-warm
+ * fb_present_sdl.c). nvk_backend_quiesce first: the drawing backend's (the
+ * one that called nvk_set_backend_quiesce; 1 without one) pre-warm
  * thread stops and its pipeline cache is written; 0 when that thread did
  * not stop within timeout_ms (the device must then be left alone). Then,
  * with the executor held (xbox_HostHoldForExit) and the window's swapchain
@@ -102,6 +105,7 @@ void nvk_set_lost_handler(void (*fn)(const char *why));
  * each step in the log. Objects the backend still holds go with the device
  * (the process ends next). */
 int  nvk_backend_quiesce(int timeout_ms);
+void nvk_set_backend_quiesce(int (*fn)(int timeout_ms));
 void nvk_core_shutdown(void);
 
 void nvk_queue_lock(void);

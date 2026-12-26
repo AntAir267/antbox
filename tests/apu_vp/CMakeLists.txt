@@ -11,3 +11,7 @@ target_link_libraries(apu_vp_test PRIVATE recomp_env platform m)
 target_compile_definitions(apu_vp_test PRIVATE _USE_MATH_DEFINES)
 enable_testing()
 add_test(NAME apu_vp COMMAND apu_vp_test)
+set_tests_properties(apu_vp PROPERTIES ENVIRONMENT "RECOMP_TEST_ORPHANS_EXPECT=0")
+# The orphan stop-gap (D5): off above, on here; the same checks run both ways.
+add_test(NAME apu_vp_orphans COMMAND apu_vp_test)
+set_tests_properties(apu_vp_orphans PROPERTIES ENVIRONMENT "RECOMP_DEBUG=apu_orphans=1;RECOMP_TEST_ORPHANS_EXPECT=1")

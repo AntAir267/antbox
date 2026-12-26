@@ -25,6 +25,7 @@
  * in an answer nobody has established.
  */
 #include "xbox_memory_layout.h"
+#include "nv2a_backend_common.h"   /* nv2a_rt_seeds_zeta */
 #include "recomp_env.h"
 
 #include <stdio.h>
@@ -178,6 +179,99 @@ static void check_icall_trace(void)
     check(g_icall_count == 1
           && g_icall_trace[(g_icall_trace_idx + 15) & 15] == 0x00011111u,
           "the main thread publishes its own", "published copy wrong");
+}
+
+/* 6. RECOMP_DEBUG=mem_alias=1: the contiguous window and the tiled aperture
+ *    show RAM's own bytes where the runtime keeps nothing of its own, as on
+ *    the console (physical P is one page at P, 0x80000000 + P, 0xF0000000 +
+ *    P). The image's pages stay apart; the arena fills aliased RAM from the
+ *    top and the heap from the bottom, and they do not meet. */
+static void check_mem_alias(const unsigned char *xbe, size_t n)
+{
+    char detail[200];
+    BOOL ok;
+    uint8_t *g;
+    uint32_t pa, blk, heap, img_pa = 0x00010000u;
+
+    printf("mem_alias:\n");
+    recomp_env_set(RENV_MEM_ALIAS, "1");
+    ok = xbox_MemoryLayoutInit(xbe, n);
+    check(ok, "init succeeds with mem_alias", NULL);
+    if (!ok) {
+        recomp_env_set(RENV_MEM_ALIAS, NULL);
+        return;
+    }
+    g = (uint8_t *)xbox_GetMemoryBase();          /* guest address 0 */
+    check(xbox_MemAliasOn(), "the layout is aliased", "mem_alias did not take");
+
+    pa = (uint32_t)((XBOX_HEAP_BASE + 0xFFFFu) & ~0xFFFFu) + 0x2468u;
+    g[pa] = 0x11;
+    snprintf(detail, sizeof detail, "RAM 0x%08X: window %02X tiled %02X", pa,
+             g[0x80000000u + pa], g[0xF0000000u + pa]);
+    check(g[0x80000000u + pa] == 0x11, "a RAM write reads back through the window", detail);
+    check(g[0xF0000000u + pa] == 0x11, "a RAM write reads back through the tiled aperture", detail);
+    g[0x80000000u + pa] = 0x22;
+    check(g[pa] == 0x22, "a window write reads back through RAM", NULL);
+    g[0xF0000000u + pa] = 0x33;
+    check(g[pa] == 0x33 && g[0x80000000u + pa] == 0x33,
+          "a tiled write reads back through RAM and the window", NULL);
+    check(xbox_MemAliasPage(pa), "the heap's pages are aliased", NULL);
+    check(nv2a_rt_seeds_zeta(0x80000000u + pa, pa) && nv2a_rt_seeds_zeta(0xF0000000u + pa, pa),
+          "a colour target there seeds a zeta (surfsync)", NULL);
+
+    /* The image's own page (the XBE header) is the window's own, apart. */
+    {
+        uint8_t ram = g[img_pa + 0x40];
+        g[0x80000000u + img_pa + 0x40] = (uint8_t)(ram ^ 0xFF);
+        snprintf(detail, sizeof detail, "RAM %02X window %02X", g[img_pa + 0x40],
+                 g[0x80000000u + img_pa + 0x40]);
+        check(g[img_pa + 0x40] == ram && !xbox_MemAliasPage(img_pa)
+              && !nv2a_rt_seeds_zeta(0x80000000u + img_pa, img_pa),
+              "the image's pages stay apart", detail);
+    }
+
+    /* Placement: aliased RAM, from the top; the heap stays below it. */
+    blk = xbox_ContiguousAllocEx(1u << 20, 4096, 0, 0xFFFFFFFFu);
+    heap = xbox_HeapAlloc(0x10000, 16);
+    snprintf(detail, sizeof detail, "block 0x%08X, heap 0x%08X", blk, heap);
+    check(blk && xbox_MemAliasPage(blk - 0x80000000u) && blk - 0x80000000u >= (32u << 20),
+          "a contiguous block is placed high in aliased RAM", detail);
+    check(heap && heap + 0x10000 <= blk - 0x80000000u, "the heap stays below it", detail);
+    check(xbox_PhysRamName(heap) == heap, "a heap page is its own physical number", detail);
+    /* Fill the window: the arena runs out of aliased RAM first, then uses
+     * the pages kept apart, and never hands out what the heap holds. */
+    {
+        uint32_t got[64], k, nb = 0, shared = 0, apart = 0, bad = 0;
+        for (k = 0; k < 64; k++) {
+            got[k] = xbox_ContiguousAllocEx(1u << 20, 4096, 0, 0xFFFFFFFFu);
+            if (!got[k])
+                break;
+            nb++;
+            if (xbox_MemAliasPage(got[k] - 0x80000000u)) shared++; else apart++;
+            if (got[k] - 0x80000000u < heap + 0x10000 && heap < got[k] - 0x80000000u + (1u << 20))
+                bad++;
+        }
+        snprintf(detail, sizeof detail, "%u MB blocks: %u aliased, %u apart, %u over the heap",
+                 nb, shared, apart, bad);
+        check(nb >= 40 && shared && apart && !bad,
+              "the window fills aliased RAM, then pages kept apart", detail);
+        for (k = 0; k < nb; k++)
+            xbox_ContiguousFree(got[k]);
+    }
+    xbox_ContiguousFree(blk);
+    xbox_HeapFree(heap);
+
+    xbox_MemoryLayoutShutdown();
+    recomp_env_set(RENV_MEM_ALIAS, NULL);
+    ok = xbox_MemoryLayoutInit(xbe, n);
+    check(ok && !xbox_MemAliasOn(), "after shutdown, a plain init is separate again", NULL);
+    if (ok) {
+        g = (uint8_t *)xbox_GetMemoryBase();
+        g[pa] = 0x44;
+        g[0x80000000u + pa] = 0x55;
+        check(g[pa] == 0x44, "without mem_alias the window is its own storage", NULL);
+        xbox_MemoryLayoutShutdown();
+    }
 }
 
 int main(int argc, char **argv)
@@ -423,6 +517,7 @@ int main(int argc, char **argv)
         recomp_env_set(RENV_TRAP_NULL, NULL);
     }
 
+    check_mem_alias(xbe, n);
     check_icall_trace();
 
     printf("\n%d failure(s)\n", failures);

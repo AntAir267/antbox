@@ -15,6 +15,7 @@
  * the xemu extraction under the LGPL; no line of that stub is left.
  */
 
+#include "apu.h"
 #include "apu_state.h"
 #include "apu_limit.h"
 #include "apu_level.h"
@@ -133,6 +134,117 @@ static int mcpx_apu_mixdown_all(void)
     return on;
 }
 
+/* The stereo fold of the 32 bins when no GP model is wired: each bin goes to
+ * the speaker apu_spk_default_map gives it, and the speakers fold to stereo
+ * as the GP path folds them (ITU-R BS.775: centre and surrounds at -3 dB on
+ * their side, LFE left out). It was even bins left and odd bins right over
+ * all 32, so the centre (bin 2) played on the left only, the LFE (3) on the
+ * right only, and the surrounds at full level (dimitris-lagos/xboxrecomp
+ * 422414ae, MIT). The sends (10-31): by the send policy (default_map below). */
+static float s_fold_l[NUM_MIXBINS], s_fold_r[NUM_MIXBINS];
+
+/* The bin-to-speaker map with no GP model and no title map: apu_spk_default_map,
+ * with the effect sends (10-31) played dry on the front pair or left out by
+ * the send policy (apu.h). A send feeds an effect the GP would run; none runs
+ * here, so a send heard dry is not the effect. They were dropped
+ * (2026-12-20, L376), then, on the D6 survey, played again by default
+ * (2026-12-21): some titles mix their main sound only into sends (Black, bins
+ * 19/20; Wreckless, bin 11; MechAssault 2, bins 10/31; ANTBOX.md), and those
+ * went quiet. A game whose sends only double its dry sound may choose
+ * discard (dimitris-lagos/xboxrecomp 422414ae drops them). A title that
+ * wires a GP model or sets its own map (mcpx_apu_set_speaker_map) is not
+ * affected. */
+#define MCPX_APU_SENDS_DEFAULT MCPX_APU_SENDS_LEGACY_DRY
+
+static int s_send_game = -1;               /* the game's call; < 0: none */
+static int s_send_env = -2;                /* -2 not read, -1 unset */
+static int s_send_gen;                     /* bumped by every set */
+
+static int send_env(void)
+{
+    if (s_send_env == -2) {
+        const char *e = recomp_env(RENV_AUDIO_DRY_SENDS);
+        int v = -1;
+        if (e && *e) {
+            if (!strcmp(e, "legacy_dry") || !strcmp(e, "dry"))
+                v = MCPX_APU_SENDS_LEGACY_DRY;
+            else if (!strcmp(e, "discard"))
+                v = MCPX_APU_SENDS_DISCARD;
+            else
+                v = atoi(e) ? MCPX_APU_SENDS_LEGACY_DRY : MCPX_APU_SENDS_DISCARD;
+        }
+        __atomic_store_n(&s_send_env, v, __ATOMIC_SEQ_CST);
+    }
+    return __atomic_load_n(&s_send_env, __ATOMIC_SEQ_CST);
+}
+
+int mcpx_apu_send_policy(void)
+{
+    int e = send_env(), g = __atomic_load_n(&s_send_game, __ATOMIC_SEQ_CST);
+    return e >= 0 ? e : g >= 0 ? g : MCPX_APU_SENDS_DEFAULT;
+}
+
+void mcpx_apu_set_send_policy(int policy)
+{
+    /* The policy first, then the generation, every time: a reader that sees
+     * the new generation sees the new policy, and two setters racing cannot
+     * leave the maps built for the one that lost. */
+    __atomic_store_n(&s_send_game, policy == MCPX_APU_SENDS_LEGACY_DRY
+                                       ? MCPX_APU_SENDS_LEGACY_DRY : MCPX_APU_SENDS_DISCARD,
+                     __ATOMIC_SEQ_CST);
+    __atomic_fetch_add(&s_send_gen, 1, __ATOMIC_SEQ_CST);
+    fprintf(stderr, "[APU] effect sends without a GP model: %s (the game's: %s%s)\n",
+            mcpx_apu_send_policy() == MCPX_APU_SENDS_LEGACY_DRY ? "legacy_dry" : "discard",
+            policy == MCPX_APU_SENDS_LEGACY_DRY ? "legacy_dry" : "discard",
+            send_env() >= 0 ? "; RECOMP_AUDIO_DRY_SENDS overrides it" : "");
+}
+
+static void default_map(apu_spk_map map)
+{
+    apu_spk_default_map(map);
+    if (mcpx_apu_send_policy() != MCPX_APU_SENDS_LEGACY_DRY)
+        for (int b = 10; b < NUM_MIXBINS; b++)
+            map[b] = APU_SPK_NONE;
+}
+
+static void stereo_fold_gains(void)
+{
+    static int done, gen;
+    apu_spk_map map;
+    const float h = 0.70710678f;
+
+    if (done && gen == __atomic_load_n(&s_send_gen, __ATOMIC_SEQ_CST))
+        return;
+    gen = __atomic_load_n(&s_send_gen, __ATOMIC_SEQ_CST);
+    default_map(map);
+    for (int b = 0; b < NUM_MIXBINS; b++) {
+        float l = 0.0f, r = 0.0f;
+        switch (map[b]) {
+            case APU_SPK_FL: l = 1.0f; break;
+            case APU_SPK_FR: r = 1.0f; break;
+            case APU_SPK_FC: l = h; r = h; break;
+            case APU_SPK_SL: l = h; break;
+            case APU_SPK_SR: r = h; break;
+            default:         break;         /* LFE: not in a stereo fold */
+        }
+        s_fold_l[b] = l;
+        s_fold_r[b] = r;
+    }
+    done = 1;
+}
+
+static inline void stereo_fold(const float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME],
+                               int i, float *left, float *right)
+{
+    float l = 0.0f, r = 0.0f;
+    for (int b = 0; b < NUM_MIXBINS; ++b) {
+        l += s_fold_l[b] * mixbins[b][i];
+        r += s_fold_r[b] * mixbins[b][i];
+    }
+    *left = l;
+    *right = r;
+}
+
 /* The doorbell for =auto: SGE[0] of the GP scratch table + 0x810, resolved
  * once GPSADDR is programmed and the table's first entry names a page, and
  * again whenever the title reprograms GPSADDR. NULL until then. */
@@ -209,12 +321,24 @@ void mcpx_apu_update_dsp_preference(MCPXAPUState *d)
  * layout unless the title's wiring set its own. Read once a frame; set
  * before the APU starts. */
 static apu_spk_map s_spk_map;
-static int s_spk_map_set;
+static int s_spk_map_set;              /* 1: the title's; 2: the default */
+static int s_spk_map_gen;              /* s_send_gen the default was made at */
 
 void mcpx_apu_set_speaker_map(const int8_t map[32])
 {
     memcpy(s_spk_map, map, sizeof(s_spk_map));
     s_spk_map_set = 1;
+}
+
+/* The default map, made again when the send policy changed. */
+static void spk_map_ready(void)
+{
+    int gen = __atomic_load_n(&s_send_gen, __ATOMIC_SEQ_CST);
+    if (s_spk_map_set == 1 || (s_spk_map_set == 2 && s_spk_map_gen == gen))
+        return;
+    s_spk_map_gen = gen;
+    default_map(s_spk_map);
+    s_spk_map_set = 2;
 }
 
 /* RECOMP_AUDIO_FX_LEVEL (audio.fx_level): in 5.1, the level of the bins
@@ -444,10 +568,7 @@ void mcpx_apu_speaker_map_get(int8_t map[32])
             map[b] = (int8_t)apu_gp_bin_speaker(b);
         return;
     }
-    if (!s_spk_map_set) {
-        apu_spk_default_map(s_spk_map);
-        s_spk_map_set = 1;
-    }
+    spk_map_ready();
     memcpy(map, s_spk_map, sizeof(s_spk_map));
 }
 
@@ -594,10 +715,7 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
      * always was. */
     if (d->monitor.channels == APU_SPK_CHANNELS &&
         d->monitor.point != MCPX_APU_DEBUG_MON_VP) {
-        if (!s_spk_map_set) {
-            apu_spk_default_map(s_spk_map);
-            s_spk_map_set = 1;
-        }
+        spk_map_ready();
         fx_gains();
         if (apu_bus_enabled()) {
             /* The host mixer on (apu_bus.h): apu_spk_mix51's sums, bin by
@@ -660,15 +778,11 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
          * meters, then the same clamp and conversion. */
         float lr[2][NUM_SAMPLES_PER_FRAME];
         const int all = mcpx_apu_mixdown_all();
+        stereo_fold_gains();
         for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
             float left, right;
             if (all) {
-                left = 0.0f;
-                right = 0.0f;
-                for (int b = 0; b < NUM_MIXBINS; ++b) {
-                    if (b & 1) right += mixbins[b][i];
-                    else       left  += mixbins[b][i];
-                }
+                stereo_fold((const float (*)[NUM_SAMPLES_PER_FRAME])mixbins, i, &left, &right);
             } else {
                 left = mixbins[0][i];
                 right = mixbins[1][i];
@@ -714,15 +828,13 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
              * Even bins left, odd bins right, which preserves the stereo
              * pairing the guest set up -- bins 6/7 and 8/9 arrive with matched
              * counts. This is not what a real EP does; it is the cheapest
-             * mixdown that stops discarding audio. */
+             * mixdown that stops discarding audio. Since L376 the speaker
+             * bins 0-9 fold as the speakers do (stereo_fold_gains). */
             float left, right;
             if (mcpx_apu_mixdown_all()) {
-                left = 0.0f;
-                right = 0.0f;
-                for (int b = 0; b < NUM_MIXBINS; ++b) {
-                    if (b & 1) right += mixbins[b][i];
-                    else       left  += mixbins[b][i];
-                }
+                stereo_fold_gains();
+                stereo_fold((const float (*)[NUM_SAMPLES_PER_FRAME])mixbins,
+                            i, &left, &right);
             } else {
                 left = mixbins[0][i];
                 right = mixbins[1][i];

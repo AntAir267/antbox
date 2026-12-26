@@ -22,7 +22,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "platform/host_time.h"
+#include "platform/recomp_restart.h"
 #if defined(_WIN32)
 #include <intrin.h>
 #endif
@@ -1049,9 +1051,25 @@ VOID __fastcall xbox_KfLowerIrql(KIRQL NewIrql)
         return;
     }
 
-    irql_track(g_current_irql, NewIrql, IRQL_CALLER());
-    g_current_irql = NewIrql;
-    irql_publish();
+    {
+        KIRQL old = g_current_irql;
+
+        irql_track(old, NewIrql, IRQL_CALLER());
+        g_current_irql = NewIrql;
+        irql_publish();
+        /* A lower from a device level to DISPATCH_LEVEL unmasks the device
+         * lines in between: on the console an interrupt held off meanwhile
+         * is taken right here, before the caller's next instruction -- and
+         * before any DPC, which needs PASSIVE. irql_track's safe point is
+         * only for the lower that lets the gate go (below DISPATCH), so a
+         * line posted while the holder was at 16 waited for that lower:
+         * after the holder's DPC-level work, where the console had run the
+         * ISR first. Wreckless's DSOUND "Retire freeze" (ANTBOX.md, worked
+         * around game-side) is that order: the APU's idle trap lands after
+         * the DPC that waits on it. Xrecomp 2fb0b446 (MIT), the idea. */
+        if (old > DISPATCH_LEVEL && NewIrql == DISPATCH_LEVEL)
+            xbox_IrqSafePoint();
+    }
 }
 
 /*
@@ -1133,19 +1151,60 @@ static uint64_t detseed_elapsed_ns(void)
     return now - origin;
 }
 
-/* KeTickCount as the guest sees it: the host's GetTickCount, or with
- * detseed DETSEED_TICK0 plus the ms since the process started. */
+/* The guest's clock interrupt count: milliseconds since "boot", the one
+ * base KeTickCount and the interrupt time both come from.
+ *
+ * On the console the clock interrupt comes every millisecond (KeTimeIncrement
+ * 10000, 100 ns units); each adds one to KeTickCount and 10000 to the
+ * interrupt time, so the two move together, in exact 1 ms steps [Cxbx-
+ * Reloaded's 1 ms KeTickCount / KeInterruptTime update; xemu's PIT at the
+ * kernel's 1 kHz, behaviour only]. Here KeTickCount was the host's
+ * GetTickCount (15.6 ms steps on Windows) without the guest clock's skew,
+ * and KeQueryInterruptTime GetTickCount64 x 10000 plus the skew: two bases,
+ * and under a time warp they drifted apart (rtaranu 57246ebe, MIT, the
+ * idea). Now:
+ *   - lockstep (host_time.h): DETSEED_TICK0 + its clock's ms (one reading;
+ *     no skew), as before for the tick;
+ *   - detseed: DETSEED_TICK0 + the ms since the guest's first clock read,
+ *     plus the skew;
+ *   - otherwise: DETSEED_TICK0 and up to 8 s of the wall clock (a title may
+ *     seed its random numbers from the tick) + the host's monotonic ns since
+ *     the first read, plus the skew. Not the host's uptime, as it was: the
+ *     console counts from power-on, and after 24.9 days up a PC gave the title
+ *     a negative tick, after hours one too big for a float's milliseconds. */
+static uint64_t guest_clock_ms(void)
+{
+    static volatile uint64_t origin_ns, base_ms;
+    uint64_t ls, now;
+
+    if (xbox_LockstepElapsedNs(&ls))
+        return DETSEED_TICK0 + ls / 1000000u;
+    if (xbox_DetSeed())
+        return DETSEED_TICK0 + (detseed_elapsed_ns() + xbox_GuestSkewNs()) / 1000000u;
+    now = xbox_HostNowNs();
+    if (!origin_ns) {
+        FILETIME ft;
+        GetSystemTimeAsFileTime(&ft);
+        if (__sync_bool_compare_and_swap(&origin_ns, 0, now))
+            __sync_val_compare_and_swap(&base_ms, 0, DETSEED_TICK0
+                + (((uint64_t)ft.dwHighDateTime << 32 | ft.dwLowDateTime) / 10000u) % 8192u);
+    }
+    while (!base_ms)                       /* the first reader's store */
+        ;
+    /* A reader that took `now` just before another set the origin. */
+    return base_ms + ((now > origin_ns ? now - origin_ns : 0) + xbox_GuestSkewNs())
+                     / 1000000u;
+}
+
+uint64_t xbox_GuestClockMs(void)
+{
+    return guest_clock_ms();
+}
+
+/* KeTickCount as the guest sees it (its low 32 bits). */
 uint32_t xbox_GuestTickCount(void)
 {
-    uint64_t ls;
-    /* Lockstep (host_time.h): every guest clock is one reading of its
-     * clock, not a host base plus the skew (two host reads, a few ns apart,
-     * so not the same in two runs). The skew is not added to it. */
-    if (xbox_LockstepElapsedNs(&ls))
-        return DETSEED_TICK0 + (uint32_t)(ls / 1000000u);
-    if (xbox_DetSeed())
-        return DETSEED_TICK0 + (uint32_t)(detseed_elapsed_ns() / 1000000u);
-    return GetTickCount();
+    return (uint32_t)guest_clock_ms();
 }
 
 /* Call this periodically or on-demand to update KeTickCount */
@@ -1157,43 +1216,54 @@ static void xbox_update_tick_count(void)
 /* ============================================================================
  * Performance Counters
  *
- * Direct 1:1 mapping to Win32 QueryPerformanceCounter/Frequency.
- * Both Xbox and Windows return LARGE_INTEGER.
+ * The console's: 3,375,000 Hz, counted here from the guest's first read. The
+ * host's own counter is nanoseconds since the PC booted on POSIX, and the
+ * usual counter * 1000000 / frequency overflowed 64 bits after 2.6 hours of
+ * that, whichever frequency the title read. At this rate it takes a month.
+ * RECOMP_DEBUG=perf_host=1: the host's counter and rate, as before.
  * ============================================================================ */
+
+#define XBOX_PERF_HZ 3375000u
+
+/* Whole seconds and the remainder apart: ns * hz overflows. */
+static LONGLONG perf_ticks(uint64_t ns, uint64_t hz)
+{
+    return (LONGLONG)(ns / 1000000000ull * hz + ns % 1000000000ull * hz / 1000000000ull);
+}
 
 LARGE_INTEGER __stdcall xbox_KeQueryPerformanceCounter(void)
 {
+    static volatile uint64_t origin;
     LARGE_INTEGER counter;
-    uint64_t skew, ls;
-    if (xbox_LockstepElapsedNs(&ls)) {      /* see xbox_GuestTickCount */
-        LARGE_INTEGER freq;
-        QueryPerformanceFrequency(&freq);
-        counter.QuadPart = (LONGLONG)(ls / 1000000000ull) * freq.QuadPart
-            + (LONGLONG)(ls % 1000000000ull) * freq.QuadPart / 1000000000ll;
+    uint64_t ns, hz = (uint64_t)xbox_KeQueryPerformanceFrequency().QuadPart;
+
+    if (xbox_LockstepElapsedNs(&ns)) {      /* see xbox_GuestTickCount */
+        ;
+    } else if (xbox_DetSeed()) {
+        ns = detseed_elapsed_ns() + xbox_GuestSkewNs();
+    } else if (recomp_env_on(RENV_PERF_HOST)) {
+        QueryPerformanceCounter(&counter);
+        counter.QuadPart += perf_ticks(xbox_GuestSkewNs(), hz);
         return counter;
+    } else {
+        uint64_t now = xbox_GuestNowNs();   /* the guest's clock (host_time.h) */
+        if (!origin)
+            __sync_val_compare_and_swap(&origin, 0, now);
+        /* A reader that took `now` just before another set the origin. */
+        ns = now > origin ? now - origin : 0;
     }
-    skew = xbox_GuestSkewNs();              /* the guest's clock (host_time.h) */
-    QueryPerformanceCounter(&counter);
-    if (xbox_DetSeed()) {
-        LARGE_INTEGER freq;
-        uint64_t e = detseed_elapsed_ns();
-        QueryPerformanceFrequency(&freq);
-        counter.QuadPart = (LONGLONG)(e / 1000000000ull) * freq.QuadPart
-            + (LONGLONG)(e % 1000000000ull) * freq.QuadPart / 1000000000ll;
-    }
-    if (skew) {
-        LARGE_INTEGER freq;
-        QueryPerformanceFrequency(&freq);
-        counter.QuadPart += (LONGLONG)(skew / 1000000000ull) * freq.QuadPart
-            + (LONGLONG)(skew % 1000000000ull) * freq.QuadPart / 1000000000ll;
-    }
+    counter.QuadPart = perf_ticks(ns, hz);
     return counter;
 }
 
 LARGE_INTEGER __stdcall xbox_KeQueryPerformanceFrequency(void)
 {
     LARGE_INTEGER freq;
-    QueryPerformanceFrequency(&freq);
+
+    if (recomp_env_on(RENV_PERF_HOST))
+        QueryPerformanceFrequency(&freq);
+    else
+        freq.QuadPart = XBOX_PERF_HZ;
     return freq;
 }
 
@@ -1209,19 +1279,41 @@ static LONGLONG s_time_anchor_counts;
 static LONGLONG s_time_freq_counts;
 static INIT_ONCE s_time_once = INIT_ONCE_STATIC_INIT;
 
+/* What moves the system time on from its anchor. On Linux the performance
+ * counter stands still while the machine sleeps, and the title's date stayed
+ * behind by every sleep for the rest of the run (a save made after a night's
+ * sleep had yesterday's date); the console's clock keeps the date, so the clock
+ * that counts sleep, in the same nanoseconds. The tick, the interrupt time and
+ * the TSC still pass over a sleep. RECOMP_DEBUG=date_sleep=0: this one too. */
+static LONGLONG system_time_counts(void)
+{
+    LARGE_INTEGER now;
+#if defined(__linux__) && defined(CLOCK_BOOTTIME)
+    static int boottime = -1;           /* one clock for the whole run */
+    struct timespec ts;
+
+    if (boottime < 0)
+        boottime = !xbox_DetSeed() && recomp_env_int(RENV_DATE_SLEEP, 1)
+                   && clock_gettime(CLOCK_BOOTTIME, &ts) == 0;
+    if (boottime && clock_gettime(CLOCK_BOOTTIME, &ts) == 0)
+        return (LONGLONG)ts.tv_sec * 1000000000ll + ts.tv_nsec;
+#endif
+    QueryPerformanceCounter(&now);
+    return now.QuadPart;
+}
+
 static BOOL CALLBACK anchor_system_time(PINIT_ONCE once, PVOID param, PVOID *ctx)
 {
     FILETIME ft;
-    LARGE_INTEGER f, now;
+    LARGE_INTEGER f;
     (void)once; (void)param; (void)ctx;
     QueryPerformanceFrequency(&f);
     GetSystemTimeAsFileTime(&ft);
-    QueryPerformanceCounter(&now);
+    s_time_anchor_counts = system_time_counts();
     s_time_freq_counts = f.QuadPart ? f.QuadPart : 1;
     s_time_anchor_100ns = ((LONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
     if (xbox_DetSeed())
         s_time_anchor_100ns = DETSEED_FILETIME0;
-    s_time_anchor_counts = now.QuadPart;
     return TRUE;
 }
 
@@ -1244,7 +1336,6 @@ VOID __stdcall xbox_KeQuerySystemTime(PLARGE_INTEGER CurrentTime)
      *
      * Whole seconds and the remainder are scaled separately: scaling the
      * whole count by 10^7 overflows after about a day at 10 MHz. */
-    LARGE_INTEGER now;
     LONGLONG delta;
 
     if (!CurrentTime)
@@ -1261,8 +1352,7 @@ VOID __stdcall xbox_KeQuerySystemTime(PLARGE_INTEGER CurrentTime)
         }
     }
     InitOnceExecuteOnce(&s_time_once, anchor_system_time, NULL, NULL);
-    QueryPerformanceCounter(&now);
-    delta = now.QuadPart - s_time_anchor_counts;
+    delta = system_time_counts() - s_time_anchor_counts;
     CurrentTime->QuadPart = s_time_anchor_100ns
         + (delta / s_time_freq_counts) * 10000000LL
         + (delta % s_time_freq_counts) * 10000000LL / s_time_freq_counts
@@ -1459,6 +1549,7 @@ VOID __stdcall xbox_HalReturnToFirmware(ULONG Routine)
         "HalReturnToFirmware: routine=%u (exiting)", Routine);
     xbox_crash_log_flush(500);
     recomp_exit_hook_run("kernel");     /* ExitProcess skips atexit: the pads\' motors off */
+    recomp_restart_before_exit_process();   /* and the restart a title's launch asked for */
     ExitProcess(0);
 }
 
@@ -1620,7 +1711,7 @@ VOID __stdcall xbox_WRITE_PORT_BUFFER_USHORT(PUSHORT Port, PUSHORT Buffer, ULONG
 NTSTATUS __stdcall xbox_NtSetSystemTime(PLARGE_INTEGER SystemTime, PLARGE_INTEGER PreviousTime)
 {
     if (PreviousTime)
-        GetSystemTimeAsFileTime((LPFILETIME)PreviousTime);
+        xbox_KeQuerySystemTime(PreviousTime);   /* the clock the title reads */
 
     xbox_log(XBOX_LOG_WARN, XBOX_LOG_HAL,
         "NtSetSystemTime: ignored (not setting system clock)");
@@ -1697,38 +1788,36 @@ VOID __stdcall xbox_AvSendTVEncoderOption(
         break;
 
     case AV_OPTION_QUERY_MODE:
-        /* Return current display mode */
+        /* The mode AvSetDisplayMode last set. */
         *Result = g_av_display_mode;
         break;
 
-    case AV_OPTION_QUERY_AV_CAPABILITIES:
-        /* Report support for 480i, 480p, 720p, and widescreen */
-        *Result = AV_FLAGS_HDTV_480i | AV_FLAGS_HDTV_480p
-                | AV_FLAGS_HDTV_720p | AV_FLAGS_WIDESCREEN
-                | AV_FLAGS_60Hz;
-        break;
-
-    case AV_OPTION_QUERY_ENCODER_TYPE:
+    case AV_QUERY_ENCODER_TYPE:
         /* Conexant CX25871 (common in retail Xboxes) */
         *Result = 4;
         break;
 
-    case AV_OPTION_QUERY_MODE_CAPS:
-        /* Same as capabilities for our purposes */
-        *Result = AV_FLAGS_HDTV_480i | AV_FLAGS_HDTV_480p
-                | AV_FLAGS_HDTV_720p | AV_FLAGS_WIDESCREEN
-                | AV_FLAGS_60Hz;
-        break;
-
-    case AV_OPTION_SET_MODE:
-        g_av_display_mode = Param;
+    case AV_QUERY_CC_STATUS:
+    case AV_QUERY_MODE_TABLE_VERSION:
         *Result = 0;
         break;
 
-    case AV_OPTION_BLANK_SCREEN:
+    /* Settings of the TV encoder, which has nothing here to drive: closed
+     * captions, Macrovision, blanking, the flicker and luma filters, CGMS,
+     * widescreen signalling. None of them changes the display mode (only
+     * AvSetDisplayMode does). */
     case AV_OPTION_MACROVISION_MODE:
+    case AV_OPTION_ENABLE_CC:
+    case AV_OPTION_DISABLE_CC:
+    case AV_OPTION_SEND_CC_DATA:
+    case AV_OPTION_BLANK_SCREEN:
+    case AV_OPTION_MACROVISION_COMMIT:
     case AV_OPTION_FLICKER_FILTER:
     case AV_OPTION_ZERO_MODE:
+    case AV_OPTION_ENABLE_LUMA_FILTER:
+    case AV_OPTION_GUESS_FIELD:
+    case AV_OPTION_CGMS:
+    case AV_OPTION_WIDESCREEN:
         *Result = 0;
         break;
 
@@ -1796,8 +1885,14 @@ NTSTATUS __stdcall xbox_HalReadSMBusValue(
             *DataValue = 0x60;
             break;
         case SMC_CMD_AV_PACK:
-            /* HDTV/Component pack */
-            *DataValue = AV_PACK_HDTV;
+            /* The pack in the SMC's own numbering (0 SCART, 1 HDTV, 2 VGA,
+             * 3 RFU, 4 S-Video, 6 composite, 7 none) [verified: xemu
+             * hw/xbox/smbus_xbox_smc.c SMC_REG_AVPACK_*, behaviour only],
+             * the same the kernel saved at boot as HalBootSMCVideoMode.
+             * It answered 4 (AV_PACK_HDTV is the encoder option's numbering),
+             * which is S-Video here, against a boot word of SCART or HDTV
+             * (Xrecomp 0b6a2c32, MIT). */
+            *DataValue = xbox_HalBootSMCVideoMode;
             break;
         case SMC_CMD_CPU_TEMP:
             *DataValue = 40; /* 40 degrees C */
@@ -1965,17 +2060,9 @@ VOID __stdcall xbox_DbgBreakPoint(void)
 
 ULONGLONG __stdcall xbox_KeQueryInterruptTime(void)
 {
-    /*
-     * Time since boot in NT 100ns units. GetTickCount64 is milliseconds, so
-     * scale by 10,000. Resolution is coarser than the real kernel's, but it is
-     * monotonic, which is the property callers actually depend on.
-     */
-    uint64_t ls;
-    if (xbox_LockstepElapsedNs(&ls))        /* see xbox_GuestTickCount */
-        return ls / 100u;
-    if (xbox_DetSeed())
-        return detseed_elapsed_ns() / 100u + xbox_GuestSkewNs() / 100u;
-    return (ULONGLONG)GetTickCount64() * 10000ULL + xbox_GuestSkewNs() / 100u;
+    /* Time since boot in NT 100 ns units, advanced by the clock interrupt:
+     * KeTickCount x 10000 exactly, on the same base (guest_clock_ms). */
+    return (ULONGLONG)guest_clock_ms() * 10000ULL;
 }
 
 /* ============================================================================

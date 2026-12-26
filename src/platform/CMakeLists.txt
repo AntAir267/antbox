@@ -35,6 +35,11 @@ else()
     find_package(Threads REQUIRED)
     target_link_libraries(recomp_env PUBLIC Threads::Threads)
 endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # The print gate (xr_log.h) is force-included before the file's own
+    # _GNU_SOURCE, so the CPU-affinity API needs it from the command line.
+    set_source_files_properties(recomp_restart.c PROPERTIES COMPILE_DEFINITIONS _GNU_SOURCE)
+endif()
 target_include_directories(recomp_env PUBLIC
     ${XBOXRECOMP_SRC_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}

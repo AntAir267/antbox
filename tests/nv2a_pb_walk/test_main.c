@@ -86,6 +86,7 @@ static FILE *s_out;
 static uint64_t s_draws;
 static uint64_t s_inl = 1469598103934665603ull;   /* the inline values and constants at every draw */
 static int s_bench;             /* timing: the draws are not hashed */
+static int s_full;              /* push records: every draw also hashes the whole executor state */
 
 static uint64_t fnv(uint64_t h, const void *p, size_t n)
 {
@@ -118,6 +119,12 @@ static void t_on_draw(const struct nv2a_pb_draw *d)
     h = fnv(h, d->idx, (size_t)d->idx_count * 2u);
     if (d->inline_data)
         h = fnv(h, d->inline_buf, d->inline_bytes);
+    if (s_full) {
+        const struct nv2a_pb_vsh *v = nv2a_pb_vsh_state();
+        const struct nv2a_pb_gpu *g = nv2a_pb_gpu_state();
+        h = fnv(h, v, sizeof *v);
+        h = fnv(h, g, sizeof *g);
+    }
     fwrite(&h, 8, 1, s_out);
     s_inl = vsh_hash(s_inl);
 }
@@ -597,6 +604,164 @@ static void stream_api(int records)
     walk_cut(start, s_wp, cut, 2);
 }
 
+/* The API fast path's general records (nv2a_api_queue_push): the methods a
+ * taken-over function writes (SetTexture's, SetPixelShader's,
+ * LoadVertexShader's, and runs the walker's block paths take: constants,
+ * indices, immediate vertices) as words in the ring or as one record and
+ * its marker. Both must leave the whole executor state the same at every
+ * draw (s_full), in every mode, with walks cut at a marker; a record whose
+ * words are not plain methods is refused (the methods are written instead). */
+static uint32_t s_pw[2100], s_pn;
+static void pw(uint32_t w) { s_pw[s_pn++] = w; }
+static void ph(uint32_t method, uint32_t count, int noninc)
+{
+    pw((noninc ? 0x40000000u : 0u) | count << 18 | method);
+}
+
+static void push_block(int records, unsigned op)
+{
+    uint32_t i;
+    if (records && nv2a_api_queue_push(s_wp, op, s_pw, s_pn > 3 ? 3 : s_pn,
+                                       s_pw + (s_pn > 3 ? 3 : s_pn), s_pn > 3 ? s_pn - 3 : 0))
+        put(NV2A_API_MARK);
+    else
+        for (i = 0; i < s_pn; i++)
+            put(s_pw[i]);
+    s_pn = 0;
+}
+
+static void push_texture(int records, uint32_t stage, uint32_t seed, int rect, int ctl0)
+{
+    ph(0x1B00 + 0x40 * stage, 2, 0);
+    pw(0x00100000u + seed * 0x1000u);
+    pw(0x0001022Au | (seed & 3u) << 4);
+    if (rect) {
+        ph(0x1B10 + 0x40 * stage, 1, 0);
+        pw((seed % 7u + 1u) << 22);
+        ph(0x1B1C + 0x40 * stage, 1, 0);
+        pw((seed % 300u + 1u) << 16 | (seed % 200u + 1u));
+    }
+    if (ctl0) {
+        ph(0x1B0C + 0x40 * stage, 1, 0);
+        pw(seed & 1u ? 0x4003FFC0u : 0u);
+    }
+    push_block(records, NV2A_API_TEXTURE);
+}
+
+static void push_pshader(int records, uint32_t seed, int spec)
+{
+    uint32_t i;
+    ph(0x0260, 8, 0);
+    for (i = 0; i < 8; i++)
+        pw(seed * 0x01010101u + i);
+    ph(0x0A60, 32, 0);
+    for (i = 0; i < 32; i++)
+        pw((seed + i) * 0x00102030u);
+    ph(0x17F8, 1, 0);
+    pw(seed & 0xFFu);
+    ph(0x1E20, 2, 0);
+    pw(seed * 3u);
+    pw(seed * 5u);
+    ph(0x1E40, 9, 0);
+    for (i = 0; i < 9; i++)
+        pw(seed + 0x11u * i);
+    ph(0x1E74, 2, 0);
+    pw(seed & 0xFFFu);
+    pw(seed << 12);
+    if (spec) {
+        ph(0x0288, 2, 0);
+        pw(seed * 7u);
+        pw(seed * 11u);
+    }
+    push_block(records, NV2A_API_PSHADER);
+}
+
+static void push_vshader(int records, uint32_t slot, uint32_t n4, uint32_t seed)
+{
+    uint32_t i, left = n4 * 4u;
+    ph(0x1E9C, 1, 0);
+    pw(slot);
+    while (left) {
+        uint32_t run = left < 32u ? left : 32u;
+        ph(0x0B00, run, 0);
+        for (i = 0; i < run; i++)
+            pw(seed * 0x9E3779B9u + i * 0x01000193u);
+        left -= run;
+    }
+    /* and constants in the same record: the block path's runs */
+    ph(XCLOAD, 1, 0);
+    pw(96u + seed % 40u);
+    ph(XCONST, 12, 0);
+    for (i = 0; i < 12; i++)
+        pw(fbits((float)(seed + i) * 0.125f));
+    ph(XCONST + 8u, 5, 1);
+    for (i = 0; i < 5; i++)
+        pw(fbits((float)i - (float)seed));
+    push_block(records, NV2A_API_VSHADER);
+}
+
+/* A whole draw in one record: BEGIN_END, indices (the block path), END; and
+ * one of immediate vertices (SET_VERTEX4F runs). */
+static void push_draws(int records, uint32_t v)
+{
+    uint32_t i, k;
+    ph(0x17FC, 1, 0);
+    pw(5);
+    ph(0x1800, 6, 1);
+    for (i = 0; i < 6; i++, v += 2)
+        pw((v & 0xFFFFu) | ((v + 1u) & 0xFFFFu) << 16);
+    ph(0x17FC, 1, 0);
+    pw(0);
+    push_block(records, NV2A_API_TEXTURE);
+    ph(0x17FC, 1, 0);
+    pw(6);
+    for (k = 0; k < 4; k++) {
+        ph(0x1518, 4, 0);
+        for (i = 0; i < 4; i++)
+            pw(fbits((float)(v + k * 4u + i) * 0.5f));
+    }
+    ph(0x17FC, 1, 0);
+    pw(0);
+    push_block(records, NV2A_API_TEXTURE);
+}
+
+static void stream_push(int records)
+{
+    uint32_t start, cut[3], k;
+    s_full = 1;
+    nv2a_api_fast_set(records ? "all" : "none");
+    start = s_wp = BASE;
+    cut[0] = cut[1] = cut[2] = 0;
+    for (k = 0; k < 6; k++) {
+        push_texture(records, k & 3u, 17u * k + 1u, k & 1u, k % 3u == 0);
+        const_draw(k);
+        push_pshader(records, 5u * k + 2u, k & 1u);
+        if (k == 2)
+            cut[0] = s_wp;                          /* the next marker starts a walk */
+        push_vshader(records, 3u * k, k + 1u, k);
+        const_draw(k + 10u);
+        push_draws(records, 40u * k);
+        if (k == 4)
+            cut[1] = s_wp - 4u;                     /* a walk ends at a marker */
+    }
+    /* Not plain methods: a jump, another subchannel, a software method: no
+     * record, the words go into the ring as they are. */
+    if (records) {
+        static const uint32_t bad[][2] = { { 0x20000001u, 0 }, { 0x00042000u | 0x0200u, 7 },
+                                           { 0x00040100u, 1 }, { 0x00081B00u, 1 } };
+        for (k = 0; k < 4; k++)
+            if (nv2a_api_queue_push(s_wp, NV2A_API_TEXTURE, bad[k], 2, NULL, 0)) {
+                printf("FAIL push: a record of 0x%08X 0x%08X was taken\n", bad[k][0], bad[k][1]);
+                exit(4);
+            }
+    }
+    push_texture(records, 2, 99, 1, 1);
+    push_texture(records, 3, 98, 0, 1);             /* two in a row */
+    cut[2] = s_wp;
+    const_draw(77);
+    walk_cut(start, s_wp, cut, 3);
+}
+
 /* ---- recorded walks -------------------------------------------------- */
 
 static uint8_t *slurp(const char *path, size_t *len)
@@ -724,6 +889,87 @@ static int marker_case(void)
     return bad ? 1 : 0;
 }
 
+/* DMA_GET follows a long walk (nv2a_pb_scan.c get_follow): one walk over
+ * 0x10000 bytes, as after a title ran ahead. The scan itself leaves GET where
+ * it last put it, which must be within 0x3000 bytes of the end (D3D takes
+ * 0x8000 to be safe). In a called block GET is in the block, as on the
+ * console, with DMA_SUBROUTINE naming the way back; past a jump to the ring's
+ * start, where no PUT has been, it is there at once. */
+static int get_case(void)
+{
+    static uint8_t xbe[0x1000];
+    volatile uint32_t *regs;
+    uint32_t start, end, sub, i, get, bad = 0;
+
+    build_xbe(xbe, sizeof xbe);
+    if (!xbox_MemoryLayoutInit(xbe, sizeof xbe))
+        return 2;
+    s_mem = (uint8_t *)xbox_GetMemoryOffset();
+    regs = (volatile uint32_t *)(s_mem + 0xFD000000u);
+    recomp_env_set(RENV_PB_EXEC, "1");
+    nv2a_pb_set_backend(&s_tb);
+    nv2a_pb_exec_method(0, 0x0100, 0);
+    s_wp = start = BASE;
+    for (i = 0; i < 0x2000u; i++)
+        m1(0x0100, 0);
+    end = s_wp;
+    regs[0x800044u / 4] = start & 0x0FFFFFFFu;
+    nv2a_pb_scan(start, end);
+    get = regs[0x800044u / 4];
+    if (get > (end & 0x0FFFFFFFu) || (end & 0x0FFFFFFFu) - get > 0x3000u) {
+        printf("  GET 0x%08X after a walk to 0x%08X\n", get, end & 0x0FFFFFFFu);
+        bad++;
+    }
+    /* A call out of the ring, 0x4000 bytes of it, and back. */
+    start = end;
+    sub = BASE + 0x40000u;
+    put(((sub & 0x0FFFFFFFu) & ~3u) | 2u);
+    end = s_wp;
+    s_wp = sub;
+    for (i = 0; i < 0x800u; i++)
+        m1(0x0100, 0);
+    put(0x00020000u);
+    regs[0x800044u / 4] = start & 0x0FFFFFFFu;
+    nv2a_pb_scan(start, end);
+    get = regs[0x800044u / 4];
+    if (get < (sub & 0x0FFFFFFFu) || get > (sub & 0x0FFFFFFFu) + 0x4000u
+            || (sub & 0x0FFFFFFFu) + 0x4000u - get > 0x3000u
+            || (regs[0x324Cu / 4] & ~3u) != ((start & 0x0FFFFFFFu) + 4u)) {
+        printf("  GET 0x%08X, DMA_SUBROUTINE 0x%08X in a called block\n", get, regs[0x324Cu / 4]);
+        bad++;
+    }
+    /* The wrap: a jump to words below every PUT so far. */
+    start = BASE + 0x20000u;
+    s_wp = start;
+    put(((BASE - 0x8000u) & 0x0FFFFFFFu) | 1u);
+    s_wp = BASE - 0x8000u;
+    for (i = 0; i < 0x200u; i++)
+        m1(0x0100, 0);
+    end = s_wp;
+    regs[0x800044u / 4] = start & 0x0FFFFFFFu;
+    nv2a_pb_scan(start, end);
+    get = regs[0x800044u / 4];
+    if (get < ((BASE - 0x8000u) & 0x0FFFFFFFu) || get >= (end & 0x0FFFFFFFu)) {
+        printf("  GET 0x%08X after a jump to 0x%08X\n", get, (BASE - 0x8000u) & 0x0FFFFFFFu);
+        bad++;
+    }
+    /* A fence release just into a walk: GET is at it, not a step behind. */
+    start = s_wp = BASE + 0x30000u;
+    m1(0x0100, 0);
+    hdr(0x1D70, 1, 0, 0);
+    i = s_wp & 0x0FFFFFFFu;
+    put(0x1234u);
+    m1(0x0100, 0);
+    regs[0x800044u / 4] = start & 0x0FFFFFFFu;
+    nv2a_pb_scan(start, s_wp);
+    if (regs[0x800044u / 4] != i) {
+        printf("  GET 0x%08X at a release at 0x%08X\n", regs[0x800044u / 4], i);
+        bad++;
+    }
+    printf("%s get: DMA_GET follows a long walk\n", bad ? "FAIL" : "ok  ");
+    return bad ? 1 : 0;
+}
+
 /* Draw merging (nv2a_pb_exec.c merge_end): three four-vertex fans with a
  * NOP between, a state method, then two triangle batches. Merged: two
  * draws, the fans as nv2a_prim_to_list's triangles (0,1,2 0,2,3 ...) and the
@@ -835,6 +1081,10 @@ static int pass(const char *what, int mode, const char *out, int reps)
         stream_api(0);
     else if (!strcmp(what, "api_records"))
         stream_api(1);
+    else if (!strcmp(what, "push_methods"))
+        stream_push(0);
+    else if (!strcmp(what, "push_records"))
+        stream_push(1);
     else
         for (rep = 0; rep < (reps > 0 ? reps : 1); rep++)
             if (replay_file(what, &t) < 0)
@@ -932,8 +1182,14 @@ static int compare_pair(const char *self, const char *a, const char *b)
             buf[k] = slurp(f[k], &l[k]);
             unlink(f[k]);
         }
-        if (!buf[0] || !buf[1] || l[0] != l[1] || memcmp(buf[0], buf[1], l[0]))
+        if (!buf[0] || !buf[1] || l[0] != l[1] || memcmp(buf[0], buf[1], l[0])) {
+            size_t i = 0;
+            while (buf[0] && buf[1] && i < l[0] && i < l[1] && buf[0][i] == buf[1][i])
+                i++;
+            printf("     %s: %s vs %s: first difference at byte %zu (draw %zu) of %zu / %zu\n",
+                   s_mode[m], a, b, i, i / 8, l[0], l[1]);
             same = 0;
+        }
         free(buf[0]);
         free(buf[1]);
     }
@@ -944,7 +1200,7 @@ static int compare_pair(const char *self, const char *a, const char *b)
 int main(int argc, char **argv)
 {
     static const char *synth[] = { "split", "overflow", "inline", "other", "limit", "imm", "const",
-                                   "api_records" };
+                                   "api_records", "push_records" };
     int i, fails = 0;
 
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -969,6 +1225,15 @@ int main(int argc, char **argv)
         }
         fails += p < 0 || waitpid(p, &st, 0) != p || !WIFEXITED(st) || WEXITSTATUS(st) != 0;
     }
+    {
+        pid_t p = fork();
+        int st = 0;
+        if (p == 0) {
+            fflush(stdout);
+            _exit(get_case());
+        }
+        fails += p < 0 || waitpid(p, &st, 0) != p || !WIFEXITED(st) || WEXITSTATUS(st) != 0;
+    }
     for (i = 0; i < 2; i++) {
         pid_t p = fork();
         int st = 0;
@@ -979,6 +1244,7 @@ int main(int argc, char **argv)
         fails += p < 0 || waitpid(p, &st, 0) != p || !WIFEXITED(st) || WEXITSTATUS(st) != 0;
     }
     fails += !compare_pair(argv[0], "api_methods", "api_records");
+    fails += !compare_pair(argv[0], "push_methods", "push_records");
     if (argc > 1)
         for (i = 1; i < argc; i++)
             fails += !compare(argv[0], argv[i]);

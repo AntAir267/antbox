@@ -9,3 +9,5 @@ target_include_directories(apu_irq_test PRIVATE ../../src ../../src/apu ../../sr
 target_link_libraries(apu_irq_test PRIVATE xboxrecomp)
 enable_testing()
 add_test(NAME apu_irq COMMAND apu_irq_test)
+# It brings the APU up for one check: no sound card needed.
+set_tests_properties(apu_irq PROPERTIES ENVIRONMENT "SDL_AUDIODRIVER=dummy")

@@ -35,6 +35,29 @@ static uint32_t occ_run(unsigned scale, uint64_t samples)
     return mem[4 + 2];       /* the report's count word */
 }
 
+static int st_safe_w, st_safe_h;
+static void safe_area(int *w, int *h)
+{
+    *w = st_safe_w;
+    *h = st_safe_h;
+}
+
+/* A new start with these options: the size is worked out again. */
+static void start_with(const struct nv2a_host_opts *o)
+{
+    struct nv2a_host_opts none = *o;
+    none.render_w = none.render_h = 0;
+    none.render_screen = 0;
+    nv2a_host_opts_set(&none);
+    nv2a_host_opts_set(o);
+}
+
+static void wide_base(int *w, int *h)
+{
+    *w = 720;
+    *h = 480;
+}
+
 int main(void)
 {
     struct nv2a_rect r;
@@ -99,6 +122,131 @@ int main(void)
         nv2a_host_opts_set(&o);
     }
 
+    /* ---- render.scale as a size ---- */
+    {
+        const struct nv2a_host_opts was = *nv2a_host_opts();
+        struct nv2a_host_opts o = was;
+        double sx, sy;
+        unsigned w, h;
+        CHECK(!nv2a_host_parse_size("2", &o) && !nv2a_host_parse_size("1080", &o) && !nv2a_host_parse_size(NULL, &o));
+        CHECK(!nv2a_host_parse_size("100p", &o) && !nv2a_host_parse_size("1920x1080p", &o) && !nv2a_host_parse_size("1080pp", &o));
+        CHECK(nv2a_host_parse_size("1080p", &o) && o.render_h == 1080 && !o.render_w);
+        /* 4:3 in a 640x480 frame: one scale both ways, not whole. */
+        o.present_aspect = NV2A_ASPECT_FRAME;
+        start_with(&o);
+        nv2a_host_scale_xy(&sx, &sy);
+        CHECK(sx == 2.25 && sy == 2.25);
+        nv2a_host_size_x2(640, 480, 2, 16384, &hw, &hh);
+        CHECK(hw == 1440 && hh == 1080);
+        nv2a_host_size_x2(256, 256, 2, 16384, &hw, &hh);
+        CHECK(hw == 576 && hh == 576);
+        /* Widescreen: the frame's pixels are wide, the host's square. */
+        o.present_aspect = NV2A_ASPECT_16_9;
+        start_with(&o);
+        nv2a_host_scale_xy(&sx, &sy);
+        CHECK(sx == 3.0 && sy == 2.25);
+        nv2a_host_size_x2(640, 480, 2, 16384, &hw, &hh);
+        CHECK(hw == 1920 && hh == 1080);
+        /* A square one is no picture: a cube's face stays square. */
+        nv2a_host_size_x2(256, 256, 2, 16384, &hw, &hh);
+        CHECK(hw == 576 && hh == 576);
+        /* Too large for the card: smaller in the same shape. */
+        nv2a_host_size_x2(640, 480, 2, 960, &hw, &hh);
+        CHECK(hw == 960 && hh == 540);
+        CHECK(nv2a_host_size_of("2160p", -1, &w, &h) && w == 3840 && h == 2160);
+        CHECK(nv2a_host_size_of("240p", -1, &w, &h) && w == 640 && h == 480);
+        CHECK(!nv2a_host_size_of("3", -1, &w, &h));
+        /* A title in its own 720p mode. */
+        nv2a_host_base_size(1280, 720);
+        start_with(&o);
+        nv2a_host_size_x2(1280, 720, 2, 16384, &hw, &hh);
+        CHECK(hw == 1920 && hh == 1080);
+        nv2a_host_base_size(0, 0);
+        /* One whose size follows its settings: 720x480 in widescreen. */
+        nv2a_host_base_size_fn(wide_base);
+        start_with(&o);
+        nv2a_host_size_x2(720, 480, 2, 16384, &hw, &hh);
+        CHECK(hw == 1920 && hh == 1080);
+        /* A live setting later (fullscreen) keeps the running size, though the
+         * base and the display have changed since. */
+        nv2a_host_base_size_fn(NULL);
+        nv2a_host_screen_size(800, 600);
+        o.fullscreen = !o.fullscreen;
+        nv2a_host_opts_set(&o);
+        nv2a_host_size_x2(720, 480, 2, 16384, &hw, &hh);
+        CHECK(hw == 1920 && hh == 1080);
+        o.fullscreen = !o.fullscreen;
+        nv2a_host_screen_size(0, 0);
+        /* A border the present cuts off is drawn on top of the size asked for,
+         * and what is left is that size to the pixel. */
+        {
+            static const struct { const char *size; int aspect; unsigned w, h; } c[] = {
+                { "1080p", NV2A_ASPECT_16_9, 1920, 1080 }, { "1440p", NV2A_ASPECT_16_9, 2560, 1440 },
+                { "2160p", NV2A_ASPECT_16_9, 3840, 2160 }, { "1280x800", NV2A_ASPECT_16_10, 1280, 800 },
+                { "1920x1200", NV2A_ASPECT_16_10, 1920, 1200 }, { "2560x1600", NV2A_ASPECT_16_10, 2560, 1600 } };
+            struct nv2a_rect s, d;
+            unsigned i, m;
+            for (m = 0; m < 5; m++) {
+                /* Double-S.T.E.A.L.'s three modes, then the two overscans. */
+                static const unsigned g[5][4] = { { 1280, 720, 1152, 648 }, { 640, 480, 640, 436 },
+                                                  { 720, 480, 654, 436 }, { 640, 480, 0, 0 }, { 640, 480, 0, 0 } };
+                const unsigned gw = g[m][0], gh = g[m][1], x0 = (gw - g[m][2]) / 2, y0 = (gh - g[m][3]) / 2;
+                const unsigned x1 = x0 + g[m][2], y1 = y0 + g[m][3];
+                st_safe_w = (int)g[m][2];
+                st_safe_h = (int)g[m][3];
+                nv2a_host_base_size(gw, gh);
+                nv2a_host_shown_size_fn(m < 3 ? safe_area : NULL);
+                nv2a_present_set_crop(m < 3);
+                nv2a_present_set_drawn(x0, y0, x1, y1, gw, gh);
+                nv2a_present_set_overscan(m == 3 ? NV2A_OVERSCAN_CROP : m == 4 ? NV2A_OVERSCAN_FILL : NV2A_OVERSCAN_OFF);
+                for (i = 0; i < sizeof c / sizeof c[0]; i++) {
+                    struct nv2a_host_opts q = o;
+                    q.render_w = q.render_h = 0;
+                    CHECK(nv2a_host_parse_size(c[i].size, &q));
+                    q.present_aspect = c[i].aspect;
+                    start_with(&q);
+                    nv2a_host_size_x2(gw, gh, 2, 16384, &hw, &hh);
+                    nv2a_present_layout(hw, hh, c[i].w, c[i].h, NV2A_PRESENT_NEAREST, &s, &d);
+                    CHECK((unsigned)s.w == c[i].w && (unsigned)s.h == c[i].h);
+                    CHECK(rect_is(&d, 0, 0, (int)c[i].w, (int)c[i].h));
+                    if (m < 3) {    /* every line shown has its centre inside what the title drew */
+                        CHECK((s.x + 0.5) * gw / hw >= x0 && (s.x + s.w - 0.5) * gw / hw < x1);
+                        CHECK((s.y + 0.5) * gh / hh >= y0 && (s.y + s.h - 0.5) * gh / hh < y1);
+                    }
+                }
+            }
+            nv2a_present_set_overscan(NV2A_OVERSCAN_OFF);
+            nv2a_present_set_crop(0);
+            nv2a_present_set_drawn(0, 0, 0, 0, 0, 0);
+            nv2a_host_shown_size_fn(NULL);
+            nv2a_host_base_size(0, 0);
+        }
+        /* Edges: whole and half steps as rounded down; 1216 of 1280 at 1422 is
+         * 1350.9, and pixel 1350 is drawn. */
+        for (w = 0; w <= 640; w++)
+            CHECK(nv2a_host_edge(w, 1280, 640) == 2 * w && nv2a_host_edge(w, 960, 640) == w * 3 / 2);
+        CHECK(nv2a_host_edge(1216, 1422, 1280) == 1351 && nv2a_host_edge(0, 1422, 1280) == 0
+              && nv2a_host_edge(1280, 1422, 1280) == 1422);
+        /* The display: unknown is as before, then the largest that fits. */
+        o.render_w = o.render_h = 0;
+        CHECK(nv2a_host_parse_size("screen", &o));
+        start_with(&o);
+        nv2a_host_size_x2(640, 480, 2, 16384, &hw, &hh);
+        CHECK(hw == 640 && hh == 480);
+        nv2a_host_screen_size(1280, 800);
+        start_with(&o);
+        nv2a_host_size_x2(640, 480, 2, 16384, &hw, &hh);
+        CHECK(hw == 1280 && hh == 720);
+        o.present_aspect = NV2A_ASPECT_16_10;
+        start_with(&o);
+        nv2a_host_size_x2(640, 480, 2, 16384, &hw, &hh);
+        CHECK(hw == 1280 && hh == 800);
+        nv2a_host_screen_size(0, 0);
+        nv2a_host_opts_set(&was);
+        nv2a_host_size_x2(640, 480, 3, 16384, &hw, &hh);
+        CHECK(hw == 960 && hh == 720);
+    }
+
     /* ---- upscale / downscale ---- */
     {
         enum { W = 5, H = 3 };
@@ -112,11 +260,38 @@ int main(void)
             for (y = 0; y < H * n; y++)
                 for (x = 0; x < W * n; x++)
                     CHECK(up[y * W * n + x] == src[(y / n) * W + x / n]);
+            /* The area filter is the box filter at a whole scale. */
+            {
+                uint32_t b1[W * H], b2[W * H];
+                for (x = 0; x < W * n * H * n; x++)
+                    up[x] ^= x * 0x9E3779B1u;
+                nv2a_downscale_box32((const uint8_t *)up, W * n * 4, W, H, n, (uint8_t *)b1, W * 4);
+                nv2a_downscale_area32((const uint8_t *)up, W * n * 4, W * n, H * n, (uint8_t *)b2, W * 4, W, H);
+                CHECK(!memcmp(b1, b2, sizeof b1));
+                for (x = 0; x < W * n * H * n; x++)
+                    up[x] ^= x * 0x9E3779B1u;
+            }
             /* Round trip: box of a nearest upscale is the input. */
             nv2a_downscale_box32((const uint8_t *)up, W * n * 4, W, H, n, (uint8_t *)back, W * 4);
             for (x = 0; x < W * H; x++)
                 CHECK(back[x] == src[x]);
         }
+    }
+    {
+        /* 4x4 at 2.25 across and 1.5 down, and back: a nearest upscale
+         * averages back to itself at any scale. */
+        uint32_t src[16], up[9 * 6], back[16];
+        for (x = 0; x < 16; x++)
+            src[x] = 0x01020304u * (x + 1) ^ 0xA5C3F00Fu;
+        for (y = 0; y < 6; y++)         /* the pixels a guest pixel's edges enclose */
+            for (x = 0; x < 9; x++) {
+                uint32_t gx = 0, gy = 0;
+                while ((gx + 1) * 9 / 4 <= x) gx++;
+                while ((gy + 1) * 6 / 4 <= y) gy++;
+                up[y * 9 + x] = src[gy * 4 + gx];
+            }
+        nv2a_downscale_area32((const uint8_t *)up, 9 * 4, 9, 6, (uint8_t *)back, 16, 4, 4);
+        CHECK(!memcmp(src, back, sizeof src));
     }
     {
         /* Box average per channel, rounded: 2x2 of 0, 255, 255, 255 -> 191;
@@ -229,15 +404,26 @@ int main(void)
     }
 
     /* ---- BO-178: which draws read a scaled target at its guest size ---- */
-    CHECK(nv2a_rt_reduce_draw(640, 480, 1280, 960, 320, 240) == 1);   /* bloom 2:1 */
-    CHECK(nv2a_rt_reduce_draw(320, 240, 960, 720, 160, 120) == 1);    /* 3x */
-    CHECK(nv2a_rt_reduce_draw(640, 480, 960, 720, 320, 240) == 1);    /* 1.5x */
-    CHECK(nv2a_rt_reduce_draw(640, 480, 1280, 960, 640, 240) == 1);   /* smaller on one side */
-    CHECK(nv2a_rt_reduce_draw(640, 480, 640, 480, 320, 240) == 0);    /* 1x: nothing */
-    CHECK(nv2a_rt_reduce_draw(160, 120, 320, 240, 160, 120) == 0);    /* same size: a blur */
-    CHECK(nv2a_rt_reduce_draw(160, 120, 320, 240, 640, 480) == 0);    /* enlarged */
-    CHECK(nv2a_rt_reduce_draw(64, 32, 128, 64, 128, 128) == 0);       /* larger on one side */
-    CHECK(nv2a_rt_reduce_draw(0, 0, 0, 0, 320, 240) == 0);
+    CHECK(nv2a_rt_reduce_draw(0x0123, 640, 480, 1280, 960, 320, 240) == 1);   /* bloom 2:1 */
+    CHECK(nv2a_rt_reduce_draw(0x0123, 320, 240, 960, 720, 160, 120) == 1);    /* 3x */
+    CHECK(nv2a_rt_reduce_draw(0x0123, 640, 480, 960, 720, 320, 240) == 1);    /* 1.5x */
+    CHECK(nv2a_rt_reduce_draw(0x0123, 640, 480, 1280, 960, 640, 240) == 1);   /* smaller on one side */
+    CHECK(nv2a_rt_reduce_draw(0x0123, 640, 480, 640, 480, 320, 240) == 0);    /* 1x: nothing */
+    CHECK(nv2a_rt_reduce_draw(0x0123, 160, 120, 320, 240, 160, 120) == 0);    /* same size: a blur */
+    CHECK(nv2a_rt_reduce_draw(0x0123, 160, 120, 320, 240, 640, 480) == 0);    /* enlarged */
+    CHECK(nv2a_rt_reduce_draw(0x0123, 64, 32, 128, 64, 128, 128) == 0);       /* larger on one side */
+    CHECK(nv2a_rt_reduce_draw(0x0123, 0, 0, 0, 0, 320, 240) == 0);
+    /* An anti-aliased source at its 1x size: the resolve isn't a reduction,
+     * glow made from it is (0x1123: CENTER_CORNER_2; 0x2123: SQUARE_OFFSET_4). */
+    CHECK(nv2a_rt_reduce_draw(0x1123, 1280, 480, 2560, 960, 640, 480) == 0);
+    CHECK(nv2a_rt_reduce_draw(0x2123, 1280, 960, 2560, 1920, 640, 480) == 0);
+    CHECK(nv2a_rt_reduce_draw(0x1123, 1280, 480, 2560, 960, 320, 240) == 1);
+    CHECK(nv2a_rt_reduce_draw(0x0123, 1280, 480, 2560, 960, 640, 480) == 1);
+    /* A scene fitted to the frame isn't one either; a third off a side is. */
+    CHECK(nv2a_rt_reduce_draw(0x0123, 640, 576, 1280, 1152, 640, 480) == 0);
+    CHECK(nv2a_rt_reduce_draw(0x0123, 768, 672, 1536, 1344, 640, 480) == 0);
+    CHECK(nv2a_rt_reduce_draw(0x0123, 768, 672, 1536, 1344, 512, 512) == 1);
+    CHECK(nv2a_rt_reduce_draw(0x0123, 768, 672, 1536, 1344, 256, 256) == 1);
     CHECK(nv2a_rt_reduce_on(0) == 1);                                 /* on by default */
 
     /* ---- the window clip (nv2a_win_clip): what the scissor holds, what

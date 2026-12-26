@@ -563,6 +563,8 @@ static void ohci_write(void *dev, uint32_t off, uint64_t val, int size)
 #define TD_DP_IN       2u
 #define TD_CC_NOERROR  0u
 #define TD_CC_STALL    4u
+#define TD_CC_DATAUNDERRUN 9u
+#define TD_ROUNDING    (1u << 18)   /* bufferRounding: a short packet is fine */
 
 
 /* Per pad: each device on the bus has its own control pipe state. */
@@ -900,6 +902,20 @@ static uint32_t ohci_do_td(OhciController *hc, uint32_t ed0, uint32_t td)
     /* CBP is zero when everything asked for moved, and otherwise points past
      * what did. A driver computes the transferred length from it. */
     wr32(td + 4, (moved >= len) ? 0u : cbp + (uint32_t)moved);
+
+    /* A short IN packet on a descriptor without bufferRounding is DATA
+     * UNDERRUN: the descriptor retires with that code and the endpoint halts
+     * (the walker does so for any code but NOERROR), the rest of the
+     * transfer left on it for the driver [verified: OHCI 1.0a 4.3.1.3.5 and
+     * Table 4-7; xemu hw/usb/hcd-ohci.c ohci_service_td, GPL, read only,
+     * the same rule with real XAPI drivers on it]. Reported NOERROR, with the
+     * trailing descriptors completed as empty, XAPI's done-queue handler took
+     * its success path from the ED head into the dummy tail descriptor and
+     * followed its link: X-Men Legends asks for 80 bytes of configuration
+     * descriptor, gets 32, and faulted there (MisterAlex95/Xrecomp d940009f,
+     * BearddOddity, MIT). A short packet still ends the stage. */
+    if (dp == TD_DP_IN && moved < len && !(info & TD_ROUNDING))
+        return TD_CC_DATAUNDERRUN;
     return TD_CC_NOERROR;
 }
 

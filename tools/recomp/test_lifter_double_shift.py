@@ -38,7 +38,7 @@ _PRELUDE = '''#include <stdint.h>
 static uint32_t eax, edx, ecx;
 /* The lifted statement publishes its result into the flag snapshot the
  * translator declares per function; declare it here too. */
-static uint32_t _fa;
+static uint32_t _fa, _fb;   /* _fb: OF, published since tools/difftest */
 static int32_t _fas;
 #define LO8(v) ((uint8_t)(v))
 '''

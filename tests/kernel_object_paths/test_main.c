@@ -17,7 +17,12 @@ int main(void) {
     if(!CreateDirectoryA(path,NULL)) return 10;
     char child[MAX_PATH]; sprintf(child,"%s\\SaveSlot",path); CreateDirectoryA(child,NULL);
     HANDLE h=CreateFileA(path,FILE_LIST_DIRECTORY,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,NULL,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS,NULL);
-    if(h==INVALID_HANDLE_VALUE||(uintptr_t)h>UINT32_MAX) return 11;
+    if(h==INVALID_HANDLE_VALUE) return 11;
+#if defined(_WIN32)
+    /* A Win32 handle is a 32-bit value the guest can name; a POSIX one is a
+     * pointer, and the bridge hands the guest tokens (this test never passes h). */
+    if((uintptr_t)h>UINT32_MAX) return 11;
+#endif
     mem=VirtualAlloc(NULL,16*1024*1024,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE); if(!mem) return 12;
     g_xbox_mem_offset=(ptrdiff_t)mem;
     *(uint32_t *)(mem+0x10000)=0x800000CF;
@@ -32,7 +37,7 @@ int main(void) {
     *(uint32_t *)(mem+0x40000)=0;
     *(uint32_t *)(mem+0x40004)=0x40100;
     *(uint32_t *)(mem+0x40008)=0;
-    const char counted[]="D:\\SaveSlot*ignored";
+    const char counted[]="C:\\SaveSlot*ignored";
     memcpy(mem+0x40200,counted,sizeof(counted));
     *(uint16_t *)(mem+0x40100)=11;
     *(uint16_t *)(mem+0x40102)=sizeof(counted);

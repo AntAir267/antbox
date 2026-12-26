@@ -185,6 +185,15 @@ HANDLE GetCurrentProcess(void);
 DWORD  GetCurrentProcessId(void);
 BOOL   SetThreadPriority(HANDLE h, int priority);
 int    GetThreadPriority(HANDLE h);
+/* Linux: put a thread in a lower host scheduling class (RECOMP_DEBUG=
+ * thread_prio, kernel_thread.c): 0 as created, 1 nice 10, 2 SCHED_IDLE.
+ * Without CAP_SYS_NICE a lowered thread cannot come back up (RLIMIT_NICE);
+ * the refusal is logged once. Returns the class the thread has now (-1: not
+ * a thread). A thread that has not run yet gets it when it starts.
+ * Elsewhere: nothing, 0. */
+int    w32_thread_host_class(HANDLE h, int cls);
+/* Classes applied, and raises the host refused. */
+void   w32_thread_host_class_counts(long *set, long *stuck);
 /* Linux: pthread_setaffinity_np on the thread; a new thread gets the
  * process's mask, as on Win32, not its creator's. macOS has no thread
  * affinity: the call does nothing and returns 0 (failure), as Win32 does
@@ -276,6 +285,9 @@ unsigned int _clearfp(void);   /* clear pending FPU exception flags */
 #define FILE_ATTRIBUTE_ARCHIVE   0x00000020u
 #define FILE_ATTRIBUTE_NORMAL    0x00000080u
 #define INVALID_FILE_SIZE        0xFFFFFFFFu
+#define INVALID_FILE_ATTRIBUTES  0xFFFFFFFFu
+#define FILE_LIST_DIRECTORY      0x00000001u
+#define FILE_FLAG_BACKUP_SEMANTICS 0x02000000u
 
 HANDLE CreateFileA(LPCSTR name, DWORD access, DWORD share,
                    LPSECURITY_ATTRIBUTES sa, DWORD disp,
@@ -288,6 +300,13 @@ BOOL   WriteFile(HANDLE h, LPCVOID buf, DWORD len, LPDWORD nwritten, void *overl
 DWORD  GetFileSize(HANDLE h, LPDWORD high);
 BOOL   GetFileSizeEx(HANDLE h, PLARGE_INTEGER size);
 BOOL   FlushFileBuffers(HANDLE h);
+
+/* Directory and name helpers (POSIX mkdir/rmdir/unlink/stat). */
+BOOL   CreateDirectoryA(LPCSTR path, LPSECURITY_ATTRIBUTES sa);
+BOOL   RemoveDirectoryA(LPCSTR path);
+BOOL   DeleteFileA(LPCSTR path);
+DWORD  GetFileAttributesA(LPCSTR path);
+DWORD  GetTempPathA(DWORD size, LPSTR buf);
 
 /* ---- Keyboard + window helpers (stubs on POSIX) --------------------- */
 SHORT GetAsyncKeyState(int vKey);

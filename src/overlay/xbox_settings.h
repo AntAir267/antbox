@@ -118,6 +118,7 @@ typedef enum {
     XS_GAME_LANGUAGE,        /* the dashboard language the kernel reports (XC_LANGUAGE); a row only where the title has more than one */
     XS_GRAPHICS_SOFTBODY,    /* a title's soft-body vehicle damage (drawn only), off as shipped; read at start */
     XS_AUDIO_HRTF,           /* the voice processor's HRTF on 3D voices, on as the console does (apu.h); live */
+    XS_INPUT_BACKGROUND,     /* play / neutral: the pads while the window is not in front (input_backend.h); live */
 #if defined(__ANDROID__)
     XS_INPUT_VIBRATION,      /* pad motors or the device's vibrator (android_vibration.c) */
     XS_INPUT_TOUCH,          /* the on-screen controls: auto / always / off (touch_pad.h) */
@@ -128,7 +129,7 @@ typedef enum {
     /* A title's own settings (xbox_SettingsAddTitle), in the order it gave
      * them; a slot no title filled has the key "" and no row. */
     XS_TITLE_0,
-    XS_TITLE_LAST = XS_TITLE_0 + 7,
+    XS_TITLE_LAST = XS_TITLE_0 + 15,
     XS_COUNT
 } xs_id;
 #define XS_TITLE_MAX (XS_TITLE_LAST - XS_TITLE_0 + 1)
@@ -157,6 +158,16 @@ typedef struct xs_setting {
  * (recomp_save_dir). Before any recomp_env lookup that matters: it ends by
  * re-reading the cached environment. */
 void xbox_SettingsInit(const char *title);
+/* The same with the folder given: <dir>/settings.toml, for a host that
+ * chooses its own save folder (--save-dir). RECOMP_SETTINGS still wins. Not
+ * for a title that has used xbox_SettingsInit: its file would move. */
+void xbox_SettingsInitAt(const char *dir);
+/* For the overlay, when the host called neither: the values the environment
+ * holds, for its rows to show; nothing is applied and nothing is kept. */
+void xbox_SettingsWithoutFile(void);
+/* 0: changes last only until the title quits, and nobody asked for that
+ * (RECOMP_SETTINGS=none is asking). */
+int  xbox_SettingsKept(void);
 /* A default the host gives a variable (its env_default); the setting's
  * "reset" value. Call after xbox_SettingsInit. */
 void xbox_SettingsGameDefault(const char *env_name, const char *value);
@@ -174,8 +185,12 @@ void xbox_SettingReset(xs_id id);
 void xbox_SettingsResetAll(void);
 /* A restart-flagged setting differs from the value at launch. */
 int  xbox_SettingsNeedRestart(void);
-/* Write settings.toml if anything changed since the last write. */
+/* Write settings.toml if anything changed since the last write. The writing
+ * is a thread's, so this returns at once however slow the disk is; the
+ * process's ways out wait for it. */
 void xbox_SettingsFlush(void);
+/* The same, back only when the file is on the disk (or could not be written). */
+void xbox_SettingsFlushWait(void);
 /* The file in use, or "" (none). */
 const char *xbox_SettingsPath(void);
 
@@ -218,6 +233,7 @@ typedef struct xbox_title_setting {
     int page;                         /* XS_PAGE_* */
     int restart;
     void (*apply)(int value);
+    const char *brief;                /* the hint in one line of 60 characters (xbox_settings_rows.h), or NULL */
 } xbox_title_setting;
 void xbox_SettingsAddTitle(const xbox_title_setting *list, int n);
 /* The title's entry behind a slot, NULL for any other setting. */

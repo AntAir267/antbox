@@ -477,6 +477,45 @@ static void test_block(void)
     xbox_InputSetBackend(NULL);
 }
 
+/* input.background (L99, xbased ae8bc55f, GPL, idea only): by default the
+ * pads play on while the window is not in front; set to neutral, the title
+ * reads nothing pressed then, and after the window is back until the
+ * buttons are let go. */
+static void test_background(void)
+{
+    XBOX_INPUT_STATE st;
+
+    f_now = 95000;
+    f_plugged[0] = 1;
+    f_kb_on = 0;
+    f_hold_start = 1;
+    xbox_InputSetBackend(&k_fake);
+    xbox_InputInit();
+    xbox_InputSetBackgroundNeutral(0);
+    xbox_InputSetBackground(1);
+    CHECK(xbox_InputGetState(0, &st) == ERROR_SUCCESS && st.Gamepad.wButtons == XBOX_GAMEPAD_START,
+          "background, default: the pad no longer plays");
+    xbox_InputSetBackground(0);
+    CHECK(xbox_InputGetState(0, &st) == ERROR_SUCCESS && st.Gamepad.wButtons == XBOX_GAMEPAD_START,
+          "front, default: held button lost");
+
+    xbox_InputSetBackgroundNeutral(1);
+    xbox_InputSetBackground(1);
+    CHECK(xbox_InputGetState(0, &st) == ERROR_SUCCESS && !st.Gamepad.wButtons
+          && !st.Gamepad.bAnalogButtons[XBOX_BUTTON_A], "background, neutral: state not neutral");
+    xbox_InputSetBackground(0);
+    CHECK(xbox_InputGetState(0, &st) == ERROR_SUCCESS && !st.Gamepad.wButtons,
+          "front again with START held: reached the title");
+    f_hold_start = 0;
+    CHECK(xbox_InputGetState(0, &st) == ERROR_SUCCESS && !st.Gamepad.wButtons, "background: released");
+    f_hold_start = 1;
+    CHECK(xbox_InputGetState(0, &st) == ERROR_SUCCESS && st.Gamepad.wButtons == XBOX_GAMEPAD_START,
+          "background: still neutral after the release");
+    xbox_InputSetBackgroundNeutral(0);
+    f_hold_start = 0;
+    xbox_InputSetBackend(NULL);
+}
+
 /* The real key map behind input_core.c: the keys alone on port 0, merged
  * with a pad by OR and max, silent while the overlay is open, and the
  * prompts follow the device in use. */
@@ -1414,6 +1453,7 @@ int main(int argc, char **argv)
     test_cache();
     test_pad_merge();
     test_block();
+    test_background();
     test_keyboard_play();
     test_rumble();
     test_quit();

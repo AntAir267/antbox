@@ -494,7 +494,7 @@ static int unzip_to(const char *zip, const char *dest, char *err, unsigned err_s
         if (!zip_name_ok(name))
             continue;                          /* never writes outside `dest` */
         if ((flags & 1) || (method != 0 && method != 8) || usize > SI_MAX_FILE ||
-            lho + 30 > zn || rd32(z + lho) != 0x04034b50u) {
+            (size_t)lho + 30 > zn || rd32(z + lho) != 0x04034b50u) {
             si_err(err, err_size, "%s holds a file this importer cannot read (%s): encrypted, or packed another way.", zip, name);
             ok = 0;
             break;

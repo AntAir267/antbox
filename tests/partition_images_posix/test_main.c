@@ -3,7 +3,7 @@
  *
  * The partition device images (<save>/Partition1-5.img) were ftruncated to
  * the full partition size: a hole on disk, but 5 GB that every copy of the
- * save folder writes out (t7 --back crawled on them) and that a drive
+ * save folder writes out (a remote copy crawled on them) and that a drive
  * without sparse files holds in full. Now an image is only as long as what a
  * title wrote; the partition's size comes from the synthesised table, and a
  * read past the image's end reads zeros up to the partition's end. An image

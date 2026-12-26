@@ -117,6 +117,8 @@ def main():
             for r in csv.DictReader(f):
                 if float(r.get('t_ms', 0)) < a.skip * 1000:
                     continue
+                if int(r.get('dump') or 0):   # a frame dump's sync and readback
+                    continue
                 frames.append(float(r['frame_ms']))
                 g = float(r.get('gpu_ms') or 0)
                 if g > 0:

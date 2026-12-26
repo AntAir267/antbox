@@ -184,6 +184,24 @@ static int device_score(VkPhysicalDevice pd, VkSurfaceKHR surf, uint32_t *qfam)
     return -1;
 }
 
+/* 1 when the device's name holds `want`, ignoring ASCII case. */
+static int name_has(const char *name, const char *want)
+{
+    size_t n = strlen(want), i, j;
+    for (i = 0; name[i]; i++) {
+        for (j = 0; j < n && name[i + j]; j++) {
+            char a = name[i + j], b = want[j];
+            if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+            if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+            if (a != b)
+                break;
+        }
+        if (j == n)
+            return 1;
+    }
+    return 0;
+}
+
 static int make_device(void)
 {
     VkPhysicalDevice pds[8];
@@ -214,13 +232,41 @@ static int make_device(void)
     r = vkEnumeratePhysicalDevices(s_core.inst, &npd, pds);
     if ((r != VK_SUCCESS && r != VK_INCOMPLETE) || !npd)
         return fail("no Vulkan device%s (%s)", "", r);
-    for (i = 0; i < npd; i++) {
-        uint32_t q = 0;
-        int sc = device_score(pds[i], s_core.surface, &q);
-        if (sc > best) {
-            best = sc;
-            s_core.phys = pds[i];
-            best_q = q;
+    {
+        /* graphics.device / RECOMP_VK_DEVICE: a part of the name of the
+         * card to use, on a PC with two (xemu eb8e4519, GPL, idea only). A
+         * usable card whose name holds it wins; none does, the score picks
+         * as before (discrete, then integrated, then any). */
+        const char *want = recomp_env(RENV_VK_DEVICE);
+        int matched = 0;
+        if (want && !*want)
+            want = NULL;
+        for (i = 0; i < npd; i++) {
+            uint32_t q = 0;
+            int sc = device_score(pds[i], s_core.surface, &q);
+            if (sc >= 0 && want) {
+                VkPhysicalDeviceProperties dp;
+                vkGetPhysicalDeviceProperties(pds[i], &dp);
+                if (name_has(dp.deviceName, want)) {
+                    sc += 10;
+                    matched = 1;
+                }
+            }
+            if (sc > best) {
+                best = sc;
+                s_core.phys = pds[i];
+                best_q = q;
+            }
+        }
+        if (want && !matched && best >= 0) {
+            fprintf(stderr, "[vulkan] graphics.device \"%s\": no usable card's name has it; the cards:",
+                    want);
+            for (i = 0; i < npd; i++) {
+                VkPhysicalDeviceProperties dp;
+                vkGetPhysicalDeviceProperties(pds[i], &dp);
+                fprintf(stderr, "%s \"%s\"", i ? "," : "", dp.deviceName);
+            }
+            fprintf(stderr, "\n");
         }
     }
     if (best < 0)
@@ -412,8 +458,21 @@ static int make_device(void)
     /* SET_FRONT/BACK_POLYGON_MODE drawn by facing (VkPolygonMode LINE and
      * POINT); without it such draws are filled unless nothing is culled
      * and both faces take one mode (nv2a_prim_to_outline). */
+    /* A W-buffered triangle's polygon offset slope (nvk_wbuf_gs_glsl);
+     * without both, the executor works it out on the CPU. */
+    if (have2.features.geometryShader && have2.features.shaderFloat64) {
+        f2.features.geometryShader = VK_TRUE;
+        f2.features.shaderFloat64 = VK_TRUE;
+        f2.features.shaderTessellationAndGeometryPointSize =
+            have2.features.shaderTessellationAndGeometryPointSize;
+        s_core.geom_f64 = 1;
+    }
     f2.features.fillModeNonSolid = have2.features.fillModeNonSolid;
     s_core.fill_non_solid = have2.features.fillModeNonSolid != 0;
+    /* SET_LOGIC_OP drawn (the Logic_op hardware goldens); without it a
+     * logic-op draw is a plain copy. */
+    f2.features.logicOp = have2.features.logicOp;
+    s_core.logic_op = have2.features.logicOp != 0;
     s_core.max_aniso = have2.features.samplerAnisotropy
                      ? s_core.props.limits.maxSamplerAnisotropy : 0.0f;
     if (!have12.hostQueryReset)
@@ -564,6 +623,13 @@ int nvk_core_is_software(void)
         if (strstr(c->name, names[i]))
             return 1;
     return 0;
+}
+
+static int (*s_quiesce)(int);
+void nvk_set_backend_quiesce(int (*fn)(int timeout_ms)) { s_quiesce = fn; }
+int nvk_backend_quiesce(int timeout_ms)
+{
+    return s_quiesce ? s_quiesce(timeout_ms) : 1;
 }
 
 const struct nvk_core *nvk_core_get(void)
@@ -963,6 +1029,12 @@ static int      s_wait_cancel;
 static int      s_fault_site = -1, s_fault_kind;
 static uint64_t s_fault_after = 300;
 static uint64_t s_fault_n[NVK_WAIT_SITES];   /* waits made at each site */
+/* vk_spin_us: a GPU wait first asks the fence or timeline, without blocking,
+ * for up to this long, so a short submission is not paid for with the
+ * driver's sleep and wake-up. Xermu 7ad8d6ef (GPL, idea only) measured
+ * +11-21% on Intel Xe at about 100 us. 0 (default): off, unmeasured here
+ * [guess: a win on some drivers, a burnt core on others; A/B it first]. */
+static uint64_t s_spin_ns;
 
 static uint64_t wait_now(void)
 {
@@ -986,6 +1058,13 @@ static void wait_config(void)
     const char *e = recomp_env(RENV_VK_WAIT_LIMIT);
     if (e && *e && atol(e) > 0)
         s_wait_limit_ns = (uint64_t)atol(e) * 1000000ull;
+    e = recomp_env(RENV_VK_SPIN_US);
+    if (e && *e && atol(e) > 0) {
+        long us = atol(e);
+        s_spin_ns = (uint64_t)(us > 10000 ? 10000 : us) * 1000ull;
+        fprintf(stderr, "[vulkan] vk_spin_us: GPU waits poll for %llu us before they block\n",
+                (unsigned long long)(s_spin_ns / 1000ull));
+    }
     e = recomp_env(RENV_VK_WAIT_FAULT);
     if (e && *e) {
         const char *c = strchr(e, ':');
@@ -1053,6 +1132,20 @@ static int wait_bounded(int site, const char *what, wait_fn fn, const void *ctx,
         site = NVK_WAIT_SERIAL;
     fault = fault_take(site);
     t0 = wait_now();
+    if (s_spin_ns && fault == FAULT_NONE) {
+        /* A zero timeout asks without blocking (vkWaitForFences and
+         * vkWaitSemaphores both answer VK_TIMEOUT at once if not done). */
+        do {
+            r = fn(ctx, 0);
+            if (r != VK_TIMEOUT) {
+                if (res)
+                    *res = r;
+                if (r == VK_SUCCESS)
+                    return NVK_WAIT_OK;
+                break;          /* an error: the blocking path reports it */
+            }
+        } while (wait_now() - t0 < s_spin_ns);
+    }
     for (;;) {
         if (fault == FAULT_LOST) {
             r = VK_ERROR_DEVICE_LOST;

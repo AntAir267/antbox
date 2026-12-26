@@ -2,8 +2,8 @@
 > AntBox is forked from, kept for its technical detail and its credits.** It speaks for
 > that project, not for AntBox: "we", the version, the changelog, the list of ports, the
 > platform notes and the Discord are theirs. The only changes are the clone command, which
-> now points here, and relative links. For AntBox itself, see the
-> [main README](../README.md).
+> now points here, relative links, and one note in its License section. For AntBox itself,
+> see the [main README](../README.md).
 
 # xboxrecomp
 
@@ -505,6 +505,10 @@ A: C is portable, debuggable, and the compiler optimizes it for you. You can rea
 
 ## License
 
+> **AntBox note (2026-12-21):** this section describes xboxrecomp. In AntBox those
+> xemu-derived files have been rewritten as MIT or removed, and the LGPL-2.1 text linked
+> below is gone with them; see [NOTICE](../NOTICE), "Formerly LGPL-2.1-or-later".
+
 **MIT** — see [LICENSE](../LICENSE). Third-party components keep their original
 licence:
 
@@ -520,7 +524,7 @@ The APU, the NV2A register definitions and the NV2A register handlers come from
 ours. LGPL-2.1 expressly permits linking them from MIT or proprietary code, so
 a recompiled game is unaffected; what it asks is that the notices stay, the
 source stays available, and users can relink against a modified library.
-[LICENSES/LGPL-2.1.txt](../LICENSES/LGPL-2.1.txt) is the verbatim licence text —
+LICENSES/LGPL-2.1.txt was the verbatim licence text —
 shipping it alongside those files is a requirement, not a courtesy.
 
 Not every file under `src/apu/` and `src/nv2a/` is xemu-derived. See

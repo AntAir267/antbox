@@ -15,8 +15,8 @@ Formerly LGPL-2.1-or-later: the code extracted from xemu (now rewritten)
   Until 2026-12-09 the MCPX APU sources in src/apu/ (apu_core.c, apu_dsp.c,
   apu_vp.c, apu_regs.h, apu_state.h, apu_debug.h, apu_shim.h, fpconv.h,
   apu.h) and src/nv2a/nv2a_regs.h, nv2a_core.c and nv2a_state.h came from
-  xemu under the GNU Lesser General Public License 2.1 or later. Ant decided
-  (2026-12-09) that AntBox rewrites them in its own code from the hardware's
+  xemu under the GNU Lesser General Public License 2.1 or later. The
+  maintainer decided (2026-12-09) that AntBox rewrites them in its own code from the hardware's
   behaviour, clean room: a behaviour spec in our own words first (the
   handoff notes), code from the spec, no line or comment copied. Register
   offsets, field masks and sizes are hardware facts and keep their values
@@ -377,7 +377,79 @@ MIT - code adapted from other Xbox recompilation projects
     https://github.com/MisterAlex95/Xrecomp (2127f534), MIT, (c) 2026 sp00nz
       and the XRecomp Android contributors:
       tools/xbe_parser/ident.py and middleware.json (from tools/xbe_ident:
-      the XDK-build rules and the engine marker lists).
+      the XDK-build rules and the engine marker lists). Guest SEH (branch
+      seh, 2026-12-10): tools/recomp/seh3.py (the EH3 frame shapes and the
+      scope-table reading bounded by the try-level stores, from
+      tools/recomp/seh_frames.py) and the design of src/kernel/xbox_seh.c
+      (from src/kernel/xbox_seh.c and xbox_seh_fault.c: the dispatcher's
+      own registrations, the fault trampoline and the restore fault); the
+      code is AntBox's. Function boundaries (branch liftspeed, 2026-12-13):
+      tools/recomp/translator.py entry_stub (from translator.py entry_stub,
+      commit b60eee17) and the gap-alias ends in tools/disasm/functions.py
+      _gap_alias_end (commits 1446779c, ca86c0f6). Kernel sweep batch 2
+      (branch sw-kernel, 2026-12-14): src/kernel/kernel_ksync.c (SLists,
+      KQUEUE, KDEVICE_QUEUE, ERWLOCK; from src/kernel/kernel_ksync.c,
+      commit 34fab66e) and recomp_longjmp_unwind in
+      src/kernel/xbox_memory_layout.c (from src/kernel/xbox_seh.c
+      xbox_SehLongjmpUnwind, 176bb805), adapted; the ideas, the code
+      written here, of 2fb0b446 (KfLowerIrql's safe point), daf89511 (AV
+      option numbers), 639f4cf5 (time-zone order), 0b6a2c32 (SMBus AV
+      pack), 4174c70c (a failed request completes nothing), 3a665651
+      (NtWriteFileGather), f143e54f (alertable waits end on a guest APC),
+      fc84381e, ae9c7ab3, 47ceca36 (Rtl statuses and strings), b96d636a (a
+      TIB without TLS), 26579eef (monotonic waits), 260e709d (wait-all
+      takes all or nothing), cb1887b8 (lazy lock init) and 0e95bd99 (the
+      main thread's own handle); branch dec-mem, 2026-12-21: 4a5e26b9 and
+      e52d7d39 (reservations at an exact address, reuse by smallest fit, free
+      runs in the query), src/kernel/xbox_memory_layout.c.
+      Lifter sweep batch 2
+      (branch sw-lifter, 2026-12-14): static callbacks in
+      tools/recomp/translator.py discover_static_indirect_targets (closed
+      loops fd9077ca, the fixed-point rescan 36d97b94, alias ranges
+      0239dd3f); noreturn calls end a body and APC routines are entries in
+      tools/disasm/functions.py _is_noreturn_call and _pass_thread_routines
+      (96e99113, b0eac087); tail targets decoded out of phase and the
+      reachable-only branch passes in _pass_tail_jump_targets and
+      _pass_cond_branch_orphans (2674824f, afb99af0); this-adjusting
+      vcall thunks in tools/disasm/engine.py probes_as_vcall_thunk
+      (dabf778e); table targets one byte past fill in
+      tools/disasm/functions.py _realign_table_target (1f021dc9); thread
+      routines through wrappers that forward their argument, in
+      _pass_thread_routines (55e7cfa7). Lifter: plain bt's carry from _cf
+      in tools/recomp/lifter.py _make_condition (adcda7d7); rotates keep
+      the flags they do not write, the "__rot" state (2db4a566); a shift
+      by a zero cl keeps the flags, _shift_count_guard (6500aa7c); REP
+      compares read each element once, _rep_compare (5c936f3b); bsf/bsr
+      as RECOMP_BSF32/BSR32 in templates/runtime/recomp_types.h (0b5e398d);
+      MMX_PMADDWD's wrapping sum there (54a7a3ae); RECOMP_ITAIL_RET and
+      ret_cleanup, a failed indirect tail jmp popping the jumper's ret N
+      (16f5deb2); recomp_fp_round24's range test on the bits (b73b6ec2);
+      recomp_fist's constant limit and -fno-math-errno for the generated
+      code in CMakeLists.txt (9fbecab7); the kept control-flow census in
+      tools/recomp/translator.py (f8a6108a). Decisions sweep 2 (branch
+      dec-lifter, 2026-12-21): the shape of a packed pointer-table run (3
+      or more records of 4 to 32 bytes, a word off a dword boundary) in
+      tools/disasm/packed_ptrs.py, from tools/disasm/discovery.py's packed
+      table pass (47f489bd); the code is AntBox's, and it only reports.
+    rtaranu/xboxrecomp (13ab687e), MIT: flush-to-zero from LDMXCSR/FXRSTOR
+      reaching the host's MXCSR, recomp_ldmxcsr in
+      templates/runtime/recomp_types.h, and its fpdiff cases (branch
+      sw-lifter, 2026-12-14).
+    dimitris-lagos/xboxrecomp (5cb8d45), MIT, (c) 2026 sp00nz and the
+      contributors: sections told apart by address, not name (Bink's
+      several BINKYUY2), in tools/disasm/functions.py. Kernel sweep batch
+      2: the ideas of d04f15d0 (kernel-chosen regions in whole 64 KB
+      granules) and 3f83919e (a failed request completes nothing).
+    CaiusCodes (393ebe20), Unlicense/MIT: the idea of a reserved,
+      inaccessible 4 GB past the guest window (xbox_memory_layout.c).
+
+    https://github.com/XboxDev/nxdk, MIT, (c) 2020-2023 Stefan Schmidt and
+      2021 Lucas Jansson (lib/xboxrt/vcruntime/excpt.cpp), and the CONTEXT
+      layout of lib/xboxkrnl/xboxdef.h: the behaviour of _except_handler3,
+      _local_unwind2 and _global_unwind2 that the test guests in
+      tools/recomp/test_seh_compiled.py and tests/stubgame/stub.asm follow
+      (written here in x86, not copied), and src/kernel/xbox_seh.h's
+      CONTEXT offsets.
 
     https://github.com/LegendaryXP/Mechassault2-recomp (5f26860c), MIT,
       (c) 2026 thebe (patches/xboxrecomp-ma2-runtime.patch); ideas, the
@@ -454,7 +526,39 @@ MIT - code adapted from other Xbox recompilation projects
       adapted to this kernel); the interrupt vectors and levels (626d08bb)
       and the poll-loop edges in tools/recomp/translator.py
       (_poll_address, 8cd1aa24; the back-edge marking from the same fork).
+      Kernel sweep batch 2 (branch sw-kernel): the ideas of 47ff7176 (the
+      waiters noted before the host signal, xbox_CpuSignalBegin) and
+      57246ebe / dbcc3dd4 (one guest clock for the tick, the interrupt
+      time and KeSystemTime), the code written here.
       Its 2fa8b6ec (the one CPU as the only model) was not taken.
+    Forks of https://github.com/sp00nznet/xboxrecomp and related MIT
+      recomps, the 2026-12-13 sweep's batch 2 (branch sw-io, file, APU,
+      input, host); each change names its commit in a comment:
+      rtaranu/xboxrecomp bd95c2b1 (Win32 file error statuses, FILE_OVERWRITE
+      as open + truncate) and 0c391fea (directory scans keep their end and
+      mask, NO_SUCH_FILE on a first miss, refusing a file handle; written
+      again for the POSIX backend), and their kernel_file_status checks;
+      MisterAlex95/Xrecomp f2fa37e2 (Win32 directory opens without
+      FILE_DIRECTORY_FILE), f413dba4 (".." refused, link hops bounded,
+      links found whatever their case) and 76a620a7 (POSIX host paths up
+      to PATH_MAX, refused rather than cut); nacholuver1's Crimson Skies
+      repo 021fb1b1 (a zero-length mask lists everything); moff3tt/
+      xboxrecomp 556a2337 (the front end's queue order on overflow and its
+      reset, and tests/apu_vp's fe_queue_keeps_order_and_resets);
+      dimitris-lagos/xboxrecomp 422414ae (the stereo fold of the speaker
+      bins). nxdk PR #788 (MIT/CC0) names STATUS_SHARING_VIOLATION. The
+      CaiusCodes MechAssault recomp's acf679d4 (Unlicense) is the read-only
+      media rule. Ideas only, no code (GPL): Xermu 1304331d, a68158f7,
+      a3178894, 7ad8d6ef; xbemu d31e1bca; xbased ae8bc55f, ee0d85ad;
+      xemu eb8e4519.
+    Forks of https://github.com/sp00nznet/xboxrecomp (MIT, the same
+      licence and lineage as this repository), the 2026-12-21 sweep, APU
+      (branch s3-apu), the code written here, each named where it is used:
+      recomplicated/xboxrecomp adde6ceb (the voice lists' pause, method
+      0x10C, and its console measurement) and 8c5f2d4b (the front end's
+      sync, method 0x104, and its measurement), in src/apu/apu_voice.c and
+      tests/apu_vp; BearddOddity/xboxrecomp 2f1566c7 (the APU frame
+      thread's priority), in src/apu/apu_core.c.
     https://github.com/CharlieSteal/XboxXBERecomp (39ee039c4b) and
       https://github.com/paulohenriquesn/XboxXBERecomp (382c1fd82a), MIT,
       (c) 2026 TGP482 and the fork authors: free space reported under
@@ -490,11 +594,18 @@ MIT - code adapted from other Xbox recompilation projects
       MIT; fcd2bdc1, b99493a3, 778e22f2, 4b4af4c8, 324ad68c, 36d922fa):
       src/input/wheel_pad.h, src/input/wheel_sdl.c, tests/input_wheel and
       the wheel glue in src/input (racing wheels, pedals, force feedback).
+    https://github.com/nacholuver1/Crimson-Skies-High-Road-To-Revenge-Repo
+      (5b178eec), MIT, (c) 2026 nacholuver1: joysticks without a controller
+      mapping as a player's controller, and the starting point of the default
+      map (src/input/joy_map.c, joy_map.h, tests/input_joystick; written here
+      on SDL's own mappings).
     https://github.com/hk21x/XboxXBERecomp (36d1beb5) and jbond2003's fork
       (4770352a), MIT, (c) 2026 TGP482 and the fork authors: the idea of
       hosting XAPI's SwitchToFiber and DeleteFiber on host coroutines
       (tools/xdk/host_overrides.py and src/kernel/xapi_fiber.c are written
-      here).
+      here). The re-hash of a texture uploaded the draw before
+      (src/nvr/nvr_backend.c and src/d3d/nv2a_pb_vulkan.c, "young"; branch
+      sw-render) follows Xrecomp ba4917c4's texture cache.
 
     https://github.com/abaire/nxdk_pgraph_tests (MIT), Erik Abair and
       contributors: the Fog_coord_vec4 scene in
@@ -508,7 +619,19 @@ MIT - code adapted from other Xbox recompilation projects
       copied unchanged into tools/hw_goldens/pgraph_tests/shaders), the
       method numbers of the back-side lighting from pbkitplusplus's
       nxdk_ext.h (MIT); the frames are from nxdk_pgraph_tests_golden_results
-      (CC0). tests/hw_goldens/PROVENANCE.md has the rest.
+      (CC0). The sava_*, degen_BeginWithoutEnd, depthfunc_DepthFunc,
+      blendsurf_* and texgen_* scenes in tools/hw_goldens/render_scenes.py
+      (branch sw-render, 2026-12-14) follow its SurfaceAsVertexArrayTests,
+      DegenerateBeginEndTests, DepthFunctionTests, BlendSurfaceTests and
+      TexgenTests (400ac7a0) and pbkitplusplus's nv2astate.cpp and
+      texture_generator.cpp (cdbd10de, MIT).
+      The csc_* scenes (branch dec-yuv, 2026-12-21) follow its
+      ColorSpaceConvertTests (d1206d2); their frames are from
+      nxdk_pgraph_tests_golden_results 91ff0b66 (CC0).
+      The aniso_* and wbuf_* scenes in tools/hw_goldens/filter_scenes.py
+      (branch s3-gfx, 2026-12-21) follow its TextureAnisotropyTests and
+      WBufTests (4996137).
+      tests/hw_goldens/PROVENANCE.md has the rest.
 
 
 Reference material (no code taken)
@@ -532,6 +655,25 @@ Reference material (no code taken)
   overlay.c, MIT, (c) David J. McKay and Ilia Mirkin): facts only, no code.
   XRecomp's pvideo_scanout.h and pvideo_posix.c (MisterAlex95/Xrecomp, MIT,
   (c) sp00nz) were read for comparison of the same behaviour; no code taken.
+
+
+Test tools only (never linked into, built into or shipped with AntBox)
+-----------------------------------------------------------------------
+
+  tools/difftest checks the lifter against Unicorn
+  (https://www.unicorn-engine.org, Nguyen Anh Quynh and contributors) as a
+  reference x86 CPU, and decodes with Capstone (BSD-3-Clause). Unicorn's
+  core is QEMU's TCG and is licensed GPL-2.0; its Python binding (the
+  `unicorn` package, 2.1.4) is published under a BSD licence and loads the
+  GPL core as a shared library. Both are installed separately with pip in a
+  developer's own environment; no Unicorn or Capstone code or binary is in
+  this repository, and nothing AntBox builds or ships imports, links or
+  bundles either. difftest only runs instructions in it and compares the
+  results. The tests that use it skip when it is not installed.
+
+  The idea of differentially testing a recompiler against an emulator is
+  pcrecomp's difftest.py (MIT); no code was taken from it or from SwARc
+  (MIT).
 
 
 Contributors to xboxrecomp itself are credited in CONTRIBUTORS.md.

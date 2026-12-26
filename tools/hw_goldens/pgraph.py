@@ -32,6 +32,7 @@ WINDOW_CLIP_TYPE, WINDOW_CLIP_H, WINDOW_CLIP_V = 0x02B4, 0x02C0, 0x02E0
 ALPHA_TEST_ENABLE, BLEND_ENABLE, CULL_FACE_ENABLE, DEPTH_TEST_ENABLE = 0x0300, 0x0304, 0x0308, 0x030C
 LIGHTING_ENABLE, POINT_PARAMS_ENABLE, POINT_SMOOTH_ENABLE = 0x0314, 0x0318, 0x031C
 STENCIL_TEST_ENABLE = 0x032C
+POLY_OFFSET_FILL_ENABLE, POLYGON_OFFSET_SCALE_FACTOR, POLYGON_OFFSET_BIAS = 0x0338, 0x0384, 0x0388
 ALPHA_FUNC, ALPHA_REF = 0x033C, 0x0340
 BLEND_SFACTOR, BLEND_DFACTOR, BLEND_COLOR, BLEND_EQUATION = 0x0344, 0x0348, 0x034C, 0x0350
 DEPTH_FUNC, COLOR_MASK, DEPTH_MASK, STENCIL_MASK = 0x0354, 0x0358, 0x035C, 0x0360
@@ -537,16 +538,17 @@ class Host:
 
     def texture_stage(self, n, offset, fmt=0x06, size=(1, 1, 1), dims=2, cube=False,
                       border_from_color=True, levels=1, wrap=(3, 3, 3), filt=0x1012000,
-                      border_color=0, lod=(0, 4095), image=(512, 512), cylwrap=(0, 0, 0, 0)):
+                      border_color=0, lod=(0, 4095), image=(512, 512), cylwrap=(0, 0, 0, 0), aniso=1):
         """TextureStage::Commit for an enabled stage: size is (u, v, p) in texels (powers of two),
         dims GetDimensionality, wrap the U/V/P WrapModes, filt the FILTER word (SetFilter), image
         the stage's image dimensions (pitch and IMAGE_RECT, unused by swizzled formats), cylwrap
-        the U/V/P/Q cylinder-wrap flags (SET_TEXTURE_ADDRESS bits 4, 12, 20, 24)."""
+        the U/V/P/Q cylinder-wrap flags (SET_TEXTURE_ADDRESS bits 4, 12, 20, 24), aniso
+        SetAnisotropy's 1, 2, 4 or 8 (SET_TEXTURE_CONTROL0 bits 5:4, its log2)."""
         def log2(v):
             return v.bit_length() - 1
         b = 0x40 * n
         self.m(TEXTURE_OFFSET + b, offset & 0x03FFFFFF)
-        self.m(TEXTURE_CONTROL0 + b, 1 << 30 | lod[0] << 18 | lod[1] << 6)
+        self.m(TEXTURE_CONTROL0 + b, 1 << 30 | lod[0] << 18 | lod[1] << 6 | log2(aniso) << 4)
         self.m(TEXTURE_FORMAT + b, 1 | int(cube) << 2 | int(border_from_color) << 3 | dims << 4
                | fmt << 8 | levels << 16 | log2(size[0]) << 20 | log2(size[1]) << 24
                | (log2(size[2]) << 28 if dims > 2 else 0))

@@ -132,6 +132,7 @@ extern void xbox_FramebufferWindowPresentPixels(const void *px, uint32_t w, uint
 extern int   xbox_FramebufferWindowMetal(void **device, void **queue);
 extern void *xbox_FramebufferWindowBackTexture(uint32_t w, uint32_t h);
 extern void  xbox_FramebufferWindowPublishTexture(void);
+extern void  xbox_FramebufferWindowDropTexture(void);
 static int s_layer;                  /* the window takes GPU slot textures */
 static int pc_start(void);           /* the pipeline cache: tables, disk, pre-warm */
 static void pc_log(uint64_t presents);
@@ -364,6 +365,7 @@ typedef struct {
     int            dirty;      /* drawn since its last write-back */
     uint64_t       gen;        /* s_rt_seq at its last clear or draw */
     int            presented;  /* ever picked by present_target */
+    uint32_t       sfmt;       /* SET_SURFACE_FORMAT, last drawn as (surface) */
     struct nv2a_rt_own own;    /* is the guest memory under it still its own */
     id<MTLTexture> gtex;       /* BO-178: tex area-averaged to w x h (rt_reduced), or nil */
     uint64_t       ggen;       /* gen gtex was made at */
@@ -1213,7 +1215,7 @@ static int rt_make(RenderTarget *rt, uint32_t offset, uint32_t w, uint32_t h, ui
 /* The render target for the surface at color_offset, at least the size of
  * its clip extent (the D3D11 backend's rule), made on first use. A new one
  * starts from the guest's bytes (rt_seed). */
-static RenderTarget *surface(void)
+static RenderTarget *surface_find(void)
 {
     const struct nv2a_pb_gpu *g = nv2a_pb_gpu_state();
     uint32_t w = g->clip_x + g->clip_w, h = g->clip_y + g->clip_h;
@@ -1304,6 +1306,16 @@ static RenderTarget *surface(void)
             rt_free(free_rt);
     }
     return rt_make(free_rt, g->color_offset, w, h, g->pitch, swz) ? free_rt : NULL;
+}
+
+/* The surface as the title draws it now. sfmt tells a later read of it
+ * whether it is an anti-aliased one (nv2a_rt_reduce_draw). */
+static RenderTarget *surface(void)
+{
+    RenderTarget *t = surface_find();
+    if (t)
+        t->sfmt = nv2a_pb_gpu_state()->format;
+    return t;
 }
 
 static id<MTLDepthStencilState> depth_state(int depth, int stencil);
@@ -2087,6 +2099,8 @@ static id<MTLTexture> tex_upload(const Stage *t, unsigned scale, int algo, uint3
         pal = (const uint32_t *)(mem + t->palette);
     nv2a_tex_decode(mem + t->offset, t->color, t->width, t->height, t->pitch,
                     t->levels, pal, pal ? t->pal_len : 0, s_texels);
+    /* Frozen: YUV converted here as before CONTROL0's conversion was modelled */
+    nv2a_tex_yuv_legacy_rgb(t->color, s_texels, (size_t)t->width * t->height);
     /* texrep_dump: the texture as decoded, before any replacement, as a pack file. */
     nv2a_texpack_dump(mem + t->offset, t->color, t->width, t->height, t->pitch, t->levels,
                       (const uint8_t *)pal, pal ? t->pal_len : 0, s_texels);
@@ -2203,6 +2217,7 @@ static void scale_prepare_loaded(void)
             pal = (const uint32_t *)(mem + st.palette);
         nv2a_tex_decode(mem + st.offset, st.color, st.width, st.height, st.pitch, st.levels,
                         pal, pal ? st.pal_len : 0, s_texels);
+        nv2a_tex_yuv_legacy_rgb(st.color, s_texels, (size_t)st.width * st.height);   /* frozen: as before */
         (void)nv2a_texrep_apply(mem + st.offset, st.color, st.width, st.height, st.pitch,
                                 st.levels, s_texels);
         /* Not known to be 2D here: art cut out with alpha is the likely kind;
@@ -3282,22 +3297,32 @@ static id<MTLTexture> tex_bind(const Stage *t)
      * drawn there. */
     if (bytes) {
         uint32_t lo = t->offset & 0x07FFFFFFu, hi = lo + bytes;
+        /* Oldest first, all asked for a rewrite before any is written, as
+         * nv2a_pb_vulkan.c's guest_read_sync. */
+        struct nv2a_owed owed[RT_MAX];
+        int no = 0, o;
         for (i = 0; i < RT_MAX; i++) {
             RenderTarget *rt = &s_rt[i];
             uint32_t rlo = rt->addr & 0x07FFFFFFu;
             if (rt->tex && rt->dirty && rt->pitch
-                    && lo < rlo + rt->pitch * rt->h && rlo < hi) {
-                if (rt_drop_if_stale(rt, "sync"))
-                    continue;
-                s_decode_syncs++;
-                if (recomp_env(RENV_METAL_TRACE))
-                    fprintf(stderr, LOGP "decode sync: target 0x%08X %ux%u (%u bytes) for"
-                            " texture 0x%08X fmt 0x%02X %ux%u (%u bytes), flip %llu\n",
-                            rt->offset, rt->w, rt->h, rt->pitch * rt->h, t->offset,
-                            t->color, t->width, t->height, bytes,
-                            (unsigned long long)s_presents);
-                rt_sync(rt, rt->pitch);
+                    && lo < rlo + rt->pitch * rt->h && rlo < hi
+                    && !rt_drop_if_stale(rt, "sync")) {
+                owed[no].at = rt->gen;
+                owed[no].kind = 0;
+                owed[no++].i = (int)i;
             }
+        }
+        nv2a_owed_sort(owed, no);
+        for (o = 0; o < no; o++) {
+            RenderTarget *rt = &s_rt[owed[o].i];
+            s_decode_syncs++;
+            if (recomp_env(RENV_METAL_TRACE))
+                fprintf(stderr, LOGP "decode sync: target 0x%08X %ux%u (%u bytes) for"
+                        " texture 0x%08X fmt 0x%02X %ux%u (%u bytes), flip %llu\n",
+                        rt->offset, rt->w, rt->h, rt->pitch * rt->h, t->offset,
+                        t->color, t->width, t->height, bytes,
+                        (unsigned long long)s_presents);
+            rt_sync(rt, rt->pitch);
         }
     }
     if (!bytes) {
@@ -5130,7 +5155,7 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
                      * coordinates below are the same for it. */
                     RenderTarget *own = src == &s_opaque ? rt_of_opaque() : src;
                     if (own && own >= s_rt && own < s_rt + RT_MAX
-                            && nv2a_rt_reduce_draw(own->w, own->h, own->hw, own->hh,
+                            && nv2a_rt_reduce_draw(own->sfmt, own->w, own->h, own->hw, own->hh,
                                                    rt->w, rt->h)
                             && nv2a_rt_reduce_on(nv2a_pb_gpu_state()->flips)) {
                         id<MTLTexture> gt = rt_reduced(own, src == &s_opaque);
@@ -6439,6 +6464,7 @@ static void metal_on_flip(uint32_t surface_offset, uint32_t pitch)
                     static int said;   /* BO-110: the presenter's slots are another format */
                     if (!said++)
                         fprintf(stderr, LOGP "HDR: window slot format differs; frame not shown\n");
+                    xbox_FramebufferWindowDropTexture();    /* the slot goes back */
                     slot = nil;
                 }
                 if (slot) {

@@ -968,9 +968,10 @@ static int run(inst *in)
     }
     if (rc == XR_INSTALL_OK && o->free_needed > present && p_free(o->dest, &avail)
         && avail < o->free_needed - present)
-        rc = set_fail(in, XR_INSTALL_DISK_FULL, "Not enough free space in %s: Takedawn needs "
+        rc = set_fail(in, XR_INSTALL_DISK_FULL, "Not enough free space in %s: %s needs "
                       "%s GB free (the game uses %s GB), and %s GB is free. Free up space on "
-                      "this disk.", o->dest, gb_text(o->free_needed - present, a),
+                      "this disk.", o->dest, m->title && *m->title ? m->title : "the game",
+                      gb_text(o->free_needed - present, a),
                       gb_text(in->total, b), gb_text(avail, c));
 
     for (i = 0; i < m->count && rc == XR_INSTALL_OK; i++) {

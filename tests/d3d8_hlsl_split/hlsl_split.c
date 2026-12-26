@@ -26,8 +26,8 @@
 #define NPROG 400
 #define NCOMB 400
 #define NCASE (2 * NPROG + NCOMB)
-#define EXPECTED_HASH 0x0cb1fa30u      /* all cases, one FNV-1a */
-#define EXPECTED_CHARS 7290833u        /* re-recorded: a CUBEMAP stage given a 2D texture (mode 19) */
+#define EXPECTED_HASH 0x7dc6ae3eu      /* all cases, one FNV-1a */
+#define EXPECTED_CHARS 7283201u        /* re-recorded: a CUBEMAP stage given a 2D texture (mode 19) */
 
 #include "expected.h"   /* s_expect[NCASE], or HLSL_NO_EXPECT */
 

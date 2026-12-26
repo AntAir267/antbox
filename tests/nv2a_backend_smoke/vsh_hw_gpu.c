@@ -47,7 +47,7 @@
 #define CSTRIDE (NV2A_VS_MAX_CONSTANTS * 16u)
 #define VSTRIDE (NV2A_VS_MAX_INPUTS * 16u)
 #define NREC ((int)(sizeof k_hw_records / sizeof k_hw_records[0]))
-#define MAXPIPE 256
+#define MAXPIPE 512
 
 static const char k_fs[] =
     "#version 450\n"
@@ -772,15 +772,16 @@ int vsh_hw_cost(void)
     texgen[0][0] = texgen[0][1] = texgen[0][2] = 0x8512u;
     texgen[1][0] = texgen[1][1] = 0x2400u;
     for (p = 0; p < 3; p++) {
-        unsigned cf[3] = { base | fc, base | fc | D3D8_GLSL_VSH_EXACT, base };
-        static const char *const cn[3] = { "backends", "vsh_exact", "vsh_fc=0" };
+        unsigned cf[4] = { base | fc, base | fc | D3D8_GLSL_VSH_EXACT, base,
+                           base | fc | D3D8_GLSL_VSH_RZ };
+        static const char *const cn[4] = { "backends", "vsh_exact", "vsh_fc=0", "vsh_trunc" };
         memset(hw_prog, 0, sizeof hw_prog);
         n = p == 0 ? (int)nv2a_vsh_ff_program(hw_prog, NV2A_VSH_SLOTS)
           : p == 1 ? (int)nv2a_vsh_ff_program_tex(hw_prog, NV2A_VSH_SLOTS,
                                                  (const uint32_t (*)[4])texgen, texmat, 1)
           : game_program();
         d3d8_vsh_parse(&hw_prog[0][0], n, &parsed);
-        for (c = 0; c < 3; c++) {
+        for (c = 0; c < 4; c++) {
             int len = d3d8_vsh_generate_glsl(&parsed, cf[c], glsl, (int)sizeof glsl);
             int had = s_npipe;
             double t;
@@ -825,12 +826,17 @@ int vsh_hw_gpu(int verbose)
         unsigned fc = nvk_vsh_glsl_flags() & (D3D8_GLSL_DENORM_FTZ | D3D8_GLSL_SZ_INF_NAN);
         const int hold = HOLD_FAST | (fc & D3D8_GLSL_DENORM_FTZ ? 0 : HOLD_NO_FTZ)
                        | (fc & D3D8_GLSL_SZ_INF_NAN ? 0 : HOLD_NO_SZ);
-        /* counted: the backends' and vsh_exact's; vsh_fc=0 is for comparison */
-        const struct { const char *name; unsigned flags; int hold, counted; } cfg[] = {
-            { "the backends' (fast forms, the device's float controls)", base | fc, hold, 1 },
-            { "vsh_exact", base | fc | D3D8_GLSL_VSH_EXACT, HOLD_ALL, 1 },
-            { "vsh_fc=0", base, HOLD_FAST | HOLD_NO_FTZ | HOLD_NO_SZ, 0 },
-            { "vsh_fc=0,vsh_exact", base | D3D8_GLSL_VSH_EXACT, HOLD_ALL, 1 },
+        /* counted: the backends', vsh_trunc's and vsh_exact's; vsh_fc=0 is for
+         * comparison. The backends' MAC rounds where the hardware (and the
+         * CPU interpreter) truncates, so its ordinary values are reported,
+         * not counted (rnd 0); vsh_trunc's must match the CPU's bit for bit. */
+        const struct { const char *name; unsigned flags; int hold, counted, rnd; } cfg[] = {
+            { "the backends' (fast forms, rounded MAC, the device's float controls)",
+              base | fc, hold, 1, 0 },
+            { "vsh_trunc (fast forms, truncating MAC)", base | fc | D3D8_GLSL_VSH_RZ, hold, 1, 1 },
+            { "vsh_exact", base | fc | D3D8_GLSL_VSH_EXACT, HOLD_ALL, 1, 1 },
+            { "vsh_fc=0", base, HOLD_FAST | HOLD_NO_FTZ | HOLD_NO_SZ, 0, 0 },
+            { "vsh_fc=0,vsh_exact", base | D3D8_GLSL_VSH_EXACT, HOLD_ALL, 1, 1 },
         };
         int c, fc_bad;
         fprintf(stderr, "[vsh-hw-gpu] float controls: DenormFlushToZero %s,"
@@ -846,7 +852,10 @@ int vsh_hw_gpu(int verbose)
                 fprintf(stderr, "[vsh-hw-gpu] FAIL: Vulkan\n");
                 return 1;
             }
-            fc_bad += report_rnd(got, built, verbose);
+            if (cfg[c].rnd)
+                fc_bad += report_rnd(got, built, verbose);
+            else if (report_rnd(got, built, 0))
+                fprintf(stderr, "  (rounded MAC: reported, not counted)\n");
             if (!run_all(cfg[c].flags, NARL, build_arl, got, built)) {
                 fprintf(stderr, "[vsh-hw-gpu] FAIL: Vulkan\n");
                 return 1;

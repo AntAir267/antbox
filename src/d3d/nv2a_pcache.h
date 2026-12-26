@@ -32,9 +32,11 @@
  * { u32 type, u32 len, u64 fnv64(type, payload), payload[len] }, appended as
  * they are made. On open: a missing, foreign or wrong-version file is started
  * afresh (deleted); a record that fails its check ends the file there, and the
- * file is rewritten without the tail (a torn append from a killed process).
+ * file is rewritten without the tail (a torn append from a killed process);
+ * where that cannot be done (a full disk) it stays as it is, read only.
  * Appends are one fwrite + fflush each, so a killed process loses at most the
- * record being written. Identical records are written once.
+ * record being written; after one that failed nothing more is appended this
+ * run. Identical records are written once.
  *
  * Threading: open, put and close on one thread; get/count only read what open
  * loaded and may run on any thread once open returned.
@@ -68,9 +70,14 @@ size_t nv2a_pcache_count(const nv2a_pcache *pc);
 /* Record i of those loaded: 1, or 0 past the end. */
 int nv2a_pcache_get(const nv2a_pcache *pc, size_t i, uint32_t *type,
                     const void **data, uint32_t *len);
-/* Appends a record. 1 written, 0 already in the file, -1 error. */
+/* Appends a record. 1 written, 0 already in the file, -1 error, or the file
+ * is read only since an earlier one. */
 int nv2a_pcache_put(nv2a_pcache *pc, uint32_t type, const void *data, uint32_t len);
 void nv2a_pcache_close(nv2a_pcache *pc);
+
+/* `from` in place of `to`, which may exist (rename does not replace a file on
+ * Windows). 1 done, 0 both as they were. */
+int nv2a_replace_file(const char *from, const char *to);
 
 /* FNV-1a, 64-bit, continued from `h` (start with NV2A_FNV64_INIT). */
 #define NV2A_FNV64_INIT 0xcbf29ce484222325ull

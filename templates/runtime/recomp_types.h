@@ -386,6 +386,12 @@ int recomp_guest_longjmp(uint32_t buf_va, uint32_t value);
  * returns 0 when no anchor matches. The landing reloads the registers, so
  * they are written back first, as for recomp_guest_longjmp. */
 jmp_buf *recomp_eh_anchor(uint32_t frame_va);
+/* __try/__except (tools/recomp/seh3.py): the same anchor, taken after an EH3
+ * record is linked, with the function's __except blocks (0-terminated). A
+ * resume to a target not in the list is refused, so a stale anchor at the
+ * same record address is never jumped to. _except_handler3's jump into a
+ * block is lifted to recomp_eh_continue(block, ebp - 0x10). */
+jmp_buf *recomp_seh_anchor(uint32_t frame_va, const uint32_t *targets);
 int recomp_eh_continue(uint32_t target, uint32_t frame_va);
 void recomp_eh_lost(uint32_t target);
 extern RECOMP_TLS uint32_t g_eh_target;
@@ -423,7 +429,8 @@ extern RECOMP_TLS int g_df;
  * `bits` (what the lifter rebuilt from the tracked setter), DF from g_df, the
  * rest from g_eflags. Thread-local like g_df.
  *
- * Only popfd writes g_eflags. cli and sti do not update its IF bit (they
+ * Only popfd (and aam/aad, which write their result flags here) writes
+ * g_eflags. cli and sti do not update its IF bit (they
  * have no lift that touches it), so a pushfd after them reports the IF of
  * the last popfd image -- set, unless the guest popped it clear. */
 extern RECOMP_TLS uint32_t g_eflags;
@@ -448,13 +455,47 @@ void xbox_Cpuid(uint32_t leaf, uint32_t subleaf, uint32_t out[4]);
 extern RECOMP_TLS uint16_t g_fp_control_word;
 extern RECOMP_TLS int g_fp_cmp;
 extern RECOMP_TLS uint16_t g_fp_cc;
+/* x87 locals (tools/recomp --fp-locals; translator.py FP_LOCALS_DECL). A
+ * function that uses the x87 keeps the stack, TOP and the last compare
+ * (g_fp_cmp, g_fp_cc) in C locals that shadow these names, and meets the
+ * globals where the general registers do: around every call, at every
+ * return, at a longjmp landing; and around the state helpers below
+ * (fnsave, fxsave, fninit...), which read and write the globals. Defined
+ * here, where the names are still the globals. */
+static inline void recomp_fp_locals_in(double st[8], int *top, int *cmp, uint16_t *cc)
+{
+    memcpy(st, g_fp_stack, 8 * sizeof(double));
+    *top = g_fp_top;
+    *cmp = g_fp_cmp;
+    *cc = g_fp_cc;
+}
+static inline void recomp_fp_locals_out(const double st[8], int top, int cmp, uint16_t cc)
+{
+    memcpy(g_fp_stack, st, 8 * sizeof(double));
+    g_fp_top = top;
+    g_fp_cmp = cmp;
+    g_fp_cc = cc;
+}
 /* SSE control and status (MXCSR), reset value 0x1F80: every exception
  * masked, rounding to nearest. Like the x87 control word it is guest state
- * that STMXCSR stores and LDMXCSR loads; the host's MXCSR is never changed.
- * The rounding-control bits (13-14) steer CVTSS2SI/CVTSD2SI. The exception
- * flags (bits 0-5) are not modelled and read as clear, as the x87 status
- * word's exception byte is not. */
+ * that STMXCSR stores and LDMXCSR loads (recomp_ldmxcsr). The rounding-control
+ * bits (13-14) steer CVTSS2SI/CVTSD2SI. The exception flags (bits 0-5) are
+ * not modelled and read as clear, as the x87 status word's exception byte
+ * is not. */
 extern RECOMP_TLS uint32_t g_mxcsr;
+/* LDMXCSR and FXRSTOR. Flush-to-zero (bit 15) also goes to the host thread's
+ * MXCSR, since the lifted SSE ops run on the host's: a title that sets it
+ * gets 0 for a result below the normal range, as on the console (1e-20
+ * squared). Rounding control stays guest-only (it would also steer the
+ * runtime's own float code on that thread), and so does DAZ (bit 6), which
+ * the console's Pentium III does not have. Sweep 2026-12-13 L387, after
+ * rtaranu/xboxrecomp 13ab687e (MIT; NOTICE). */
+static inline void recomp_ldmxcsr(uint32_t value) {
+    g_mxcsr = value;
+#if defined(_M_IX86) || defined(_M_X64) || defined(__i386__) || defined(__x86_64__)
+    _mm_setcsr((_mm_getcsr() & ~0x8000u) | (value & 0x8000u));
+#endif
+}
 /* x87 precision control (control word bits 8-9). The stack is double-backed,
  * which matches PC=53 and is close enough for PC=64, but PC=24 -- what the
  * Xbox runs with -- rounds every arithmetic result to float. A title that
@@ -468,14 +509,29 @@ extern RECOMP_TLS uint32_t g_mxcsr;
  * So a plain (float) cast is right only inside float's range -- outside it,
  * it would turn a large intermediate into inf (and inf*0 into NaN) or flush a
  * tiny one to 0, where the x87 carries on. Those go the long way. */
-static inline double recomp_fp_round24(double x) {
-    double ax = fabs(x);
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((cold, noinline))
+#endif
+static double recomp_fp_round24_wide(double x) {
     int e;
-    if ((ax <= 3.4028234663852886e38 && ax >= 1.1754943508222875e-38) || ax == 0.0
-        || x != x || ax == INFINITY)
-        return (double)(float)x;
     x = frexp(x, &e);                      /* |x| in [0.5, 1): float-exact range */
     return ldexp((double)(float)x, e);
+}
+/* The range test is on the bits: a double's magnitude orders like its bit
+ * pattern, so |x| in [FLT_MIN, FLT_MAX] is one unsigned compare, 0 is the
+ * zero pattern and inf/NaN the patterns from 0x7FF0...0 up -- the same cases
+ * as the fabs and three float compares it replaces, at every x87 operation
+ * of a PC=24 title (sweep 2026-12-13 L255, after MisterAlex95/Xrecomp
+ * b73b6ec2, MIT; NOTICE). tools/recomp/test_sw_lifter.py checks it bit for
+ * bit against the old test. */
+static inline double recomp_fp_round24(double x) {
+    uint64_t u;
+    memcpy(&u, &x, sizeof u);
+    u &= 0x7FFFFFFFFFFFFFFFull;
+    if (u - 0x3810000000000000ull <= 0x47EFFFFFE0000000ull - 0x3810000000000000ull
+        || u == 0 || u >= 0x7FF0000000000000ull)
+        return (double)(float)x;
+    return recomp_fp_round24_wide(x);
 }
 #define RECOMP_FP_PC(x) ((g_fp_control_word & 0x300u) ? (double)(x) : recomp_fp_round24(x))
 #define RECOMP_FCMP_CC(c) ((uint16_t)((c)==2 ? 0x4500u : (c)<0 ? 0x0100u : (c)>0 ? 0u : 0x4000u))
@@ -684,11 +740,16 @@ static inline double recomp_frndint(double value, uint16_t control) {
     return rounded == 0.0 ? copysign(0.0, value) : rounded;
 }
 /* x87 integer stores use the guest RC bits, independently of host rounding.
- * Masked invalid conversions store the signed integer-indefinite value. */
+ * Masked invalid conversions store the signed integer-indefinite value.
+ * The limit 2^(bits-1) is an exact constant: it was ldexp(1.0, bits - 1),
+ * which no compiler folds, so every fistp (MSVC's _ftol, every float-to-int
+ * cast) called into libm and reloaded the guest registers after it. NaN and
+ * the infinities fail both compares, as they failed isfinite (sweep
+ * 2026-12-13 L267, after MisterAlex95/Xrecomp 9fbecab7, MIT; NOTICE). */
 static inline int64_t recomp_fist(double value, uint16_t control, unsigned bits) {
     double rounded = recomp_frndint(value, control);
-    double limit=ldexp(1.0,(int)bits-1);
-    if(!isfinite(rounded) || rounded < -limit || rounded >= limit)
+    double limit = (double)(UINT64_C(1) << ((bits - 1u) & 63u));
+    if (!(rounded >= -limit && rounded < limit))
         return bits==64?INT64_MIN:-(INT64_C(1)<<(bits-1));
     return (int64_t)rounded;
 }
@@ -1039,6 +1100,58 @@ static inline void recomp_f80_store(uint32_t addr, double d)
     memcpy((void *)XBOX_PTR(addr + 8), &se, 2);
 }
 
+static inline double recomp_fbld(uint32_t addr)
+{
+    const uint8_t *p = (const uint8_t *)XBOX_PTR(addr);
+    uint64_t v = 0;
+    int i;
+
+    for (i = 8; i >= 0; --i) {
+        v = v * 10 + (uint64_t)(p[i] >> 4);
+        v = v * 10 + (uint64_t)(p[i] & 0x0f);
+    }
+    return (p[9] & 0x80) ? -(double)v : (double)v;
+}
+
+static inline void recomp_fbstp(uint32_t addr, double v)
+{
+    uint8_t *p = (uint8_t *)XBOX_PTR(addr);
+    int64_t n;
+    uint64_t u;
+    int i;
+    int neg;
+
+    if (v != v) {
+        memset(p, 0, 7);
+        p[7] = 0xC0;
+        p[8] = 0xFF;
+        p[9] = 0xFF;
+        return;
+    }
+    n = recomp_fist(v, g_fp_control_word, 64);
+    if (n > 999999999999999999LL || n < -999999999999999999LL) {
+        memset(p, 0, 7);
+        p[7] = 0xC0;
+        p[8] = 0xFF;
+        p[9] = 0xFF;
+        return;
+    }
+    /* The sign comes from the source, not the rounded integer: -0.0 and a
+     * negative value that rounds to 0 store a negative zero (Intel SDM,
+     * FBSTP results table). QEMU 5 stores +0 there; difftest masks it. */
+    neg = signbit(v) != 0;
+    u = n < 0 ? (uint64_t)(-n) : (uint64_t)n;
+    memset(p, 0, 10);
+    for (i = 0; i < 9; i++) {
+        p[i] = (uint8_t)(u % 10);
+        u /= 10;
+        p[i] |= (uint8_t)((u % 10) << 4);
+        u /= 10;
+    }
+    if (neg)
+        p[9] = 0x80;
+}
+
 /** Device registers at a constant address, by call instead of by fault.
  *
  * The lifter emits these for an 8/16/32-bit load or store whose address is a
@@ -1255,7 +1368,7 @@ static inline void recomp_fxrstor(uint32_t address) {
     unsigned i, k;
     g_fp_control_word = MEM16(address);
     recomp_fp_status_load(MEM16(address + 2));
-    g_mxcsr = MEM32(address + 24);
+    recomp_ldmxcsr(MEM32(address + 24));
     for (i = 0; i < 8; ++i) {
         g_fp_stack[(g_fp_top + i) & 7u] = recomp_f80_load(address + 32u + 16u * i);
         for (k = 0; k < 4; ++k)
@@ -1282,6 +1395,30 @@ static inline RecompXmm XMM_SCALAR_DOUBLE(double v) {
 /** movd: 32 raw bits into lane 0, upper lanes zeroed. */
 static inline RecompXmm XMM_SCALAR_BITS(uint32_t bits) {
     RecompXmm r = XMM_ZERO(); r.u[0] = bits; return r;
+}
+
+/** pinsrw: insert the low word of v at word `imm & 7`. */
+static inline RecompXmm XMM_PINSRW(RecompXmm a, uint32_t v, uint32_t imm) {
+    uint32_t idx = imm & 7u;
+    uint32_t shift = (idx & 1u) * 16u;
+    a.u[idx >> 1] = (a.u[idx >> 1] & ~(0xFFFFu << shift))
+                    | ((v & 0xFFFFu) << shift);
+    return a;
+}
+
+/** pextrw: word `imm & 7`, zero-extended. */
+static inline uint32_t XMM_PEXTRW(RecompXmm a, uint32_t imm) {
+    uint32_t idx = imm & 7u;
+    return (a.u[idx >> 1] >> ((idx & 1u) * 16u)) & 0xFFFFu;
+}
+
+/** pmovmskb: one bit per byte sign bit. */
+static inline uint32_t XMM_PMOVMSKB(RecompXmm a) {
+    uint32_t m = 0;
+    for (int i = 0; i < 16; i++)
+        if ((a.u[i >> 2] >> ((i & 3) * 8)) & 0x80u)
+            m |= 1u << i;
+    return m;
 }
 
 /* -- guest memory --
@@ -1659,6 +1796,24 @@ RECOMP_XMM_LANEWISE(XMM_DIV, a.f[i] / b.f[i])
 RECOMP_XMM_LANEWISE(XMM_MIN, (a.f[i] < b.f[i]) ? a.f[i] : b.f[i])
 RECOMP_XMM_LANEWISE(XMM_MAX, (a.f[i] > b.f[i]) ? a.f[i] : b.f[i])
 
+
+#define RECOMP_XMM_LANEWISE_PD(name, expr)                                \
+    static inline RecompXmm name(RecompXmm a, RecompXmm b) {              \
+        RecompXmm r; int i;                                               \
+        for (i = 0; i < 2; ++i) { (void)a; (void)b; r.d[i] = (expr); }    \
+        return r;                                                         \
+    }
+
+RECOMP_XMM_LANEWISE_PD(XMM_ADD_PD, a.d[i] + b.d[i])
+RECOMP_XMM_LANEWISE_PD(XMM_SUB_PD, a.d[i] - b.d[i])
+RECOMP_XMM_LANEWISE_PD(XMM_MUL_PD, a.d[i] * b.d[i])
+RECOMP_XMM_LANEWISE_PD(XMM_DIV_PD, a.d[i] / b.d[i])
+/* MINPD/MAXPD return the second operand when the lanes are unordered or
+ * equal, exactly like MINPS/MAXPS. */
+RECOMP_XMM_LANEWISE_PD(XMM_MIN_PD, (a.d[i] < b.d[i]) ? a.d[i] : b.d[i])
+RECOMP_XMM_LANEWISE_PD(XMM_MAX_PD, (a.d[i] > b.d[i]) ? a.d[i] : b.d[i])
+RECOMP_XMM_LANEWISE_PD(XMM_SQRT_PD, sqrt(b.d[i]))
+
 #define RECOMP_XMM_BITWISE(name, expr)                                    \
     static inline RecompXmm name(RecompXmm a, RecompXmm b) {              \
         RecompXmm r; int i;                                               \
@@ -1703,6 +1858,27 @@ static inline RecompXmm XMM_CMP_PRED(RecompXmm a, RecompXmm b, int p) {
         r.u[i] = recomp_cmp_pred(a.f[i], b.f[i], p) ? 0xFFFFFFFFu : 0u;
     return r;
 }
+
+static inline int recomp_cmp_pred_double(double a, double b, int p) {
+    switch (p & 7) {
+    case 0:  return a == b;
+    case 1:  return a < b;
+    case 2:  return a <= b;
+    case 3:  return a != a || b != b;
+    case 4:  return !(a == b);
+    case 5:  return !(a < b);
+    case 6:  return !(a <= b);
+    default: return !(a != a || b != b);
+    }
+}
+
+static inline RecompXmm XMM_CMP_PRED_PD(RecompXmm a, RecompXmm b, int p) {
+    RecompXmm r; int i;
+    for (i = 0; i < 2; ++i)
+        r.q[i] = recomp_cmp_pred_double(a.d[i], b.d[i], p) ? -1LL : 0LL;
+    return r;
+}
+
 /* Packed unary ops; the first argument is unused, as for the binary forms. */
 RECOMP_XMM_LANEWISE(XMM_SQRT,  sqrtf(b.f[i]))
 RECOMP_XMM_LANEWISE(XMM_RSQRT, recomp_sse_rsqrt(b.f[i]))
@@ -1714,11 +1890,23 @@ static inline uint32_t XMM_MOVEMASK(RecompXmm a) {
          | (((a.u[2] >> 31) & 1u) << 2) | (((a.u[3] >> 31) & 1u) << 3);
 }
 
+/** movmskpd: the two lane sign bits, packed into the low two bits. */
+static inline uint32_t XMM_MOVEMASK_PD(RecompXmm a) {
+    return ((a.u[1] >> 31) & 1u) | (((a.u[3] >> 31) & 1u) << 1);
+}
+
 /** shufps: lanes 0-1 selected out of `a`, lanes 2-3 out of `b`. */
 static inline RecompXmm XMM_SHUFFLE(RecompXmm a, RecompXmm b, uint32_t imm) {
     RecompXmm r;
     r.u[0] = a.u[(imm >> 0) & 3u]; r.u[1] = a.u[(imm >> 2) & 3u];
     r.u[2] = b.u[(imm >> 4) & 3u]; r.u[3] = b.u[(imm >> 6) & 3u];
+    return r;
+}
+
+/** shufpd: low double selected out of `a`, high out of `b`. */
+static inline RecompXmm XMM_SHUFFLE_PD(RecompXmm a, RecompXmm b, uint32_t imm) {
+    RecompXmm r;
+    r.q[0] = a.q[imm & 1u]; r.q[1] = b.q[(imm >> 1) & 1u];
     return r;
 }
 
@@ -1733,6 +1921,14 @@ static inline RecompXmm XMM_UNPACK_HIGH(RecompXmm a, RecompXmm b) {
     RecompXmm r;
     r.u[0] = a.u[2]; r.u[1] = b.u[2]; r.u[2] = a.u[3]; r.u[3] = b.u[3];
     return r;
+}
+
+static inline RecompXmm XMM_UNPACK_LOW_PD(RecompXmm a, RecompXmm b) {
+    RecompXmm r; r.q[0] = a.q[0]; r.q[1] = b.q[0]; return r;
+}
+
+static inline RecompXmm XMM_UNPACK_HIGH_PD(RecompXmm a, RecompXmm b) {
+    RecompXmm r; r.q[0] = a.q[1]; r.q[1] = b.q[1]; return r;
 }
 
 /* ================================================================
@@ -1957,6 +2153,29 @@ static inline uint16_t BSWAP16(uint16_t v) {
     return (uint16_t)((v >> 8) | (v << 8));
 }
 
+/* bsf/bsr on a NONZERO source: the index of the lowest / highest set bit.
+ * The lifter tests the source for zero first (the destination is then left
+ * alone, ZF set), so the builtins' undefined zero case never arises. A 16-bit
+ * source arrives zero-extended, which leaves both answers as they are. One
+ * instruction where the lift used to loop over 32 bits (sweep 2026-12-13
+ * L249, after MisterAlex95/Xrecomp 0b5e398d, MIT; NOTICE). */
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+static inline uint32_t RECOMP_BSF32(uint32_t v) {
+    unsigned long i; _BitScanForward(&i, v); return (uint32_t)i;
+}
+static inline uint32_t RECOMP_BSR32(uint32_t v) {
+    unsigned long i; _BitScanReverse(&i, v); return (uint32_t)i;
+}
+#else
+static inline uint32_t RECOMP_BSF32(uint32_t v) {
+    return (uint32_t)__builtin_ctz(v);
+}
+static inline uint32_t RECOMP_BSR32(uint32_t v) {
+    return 31u - (uint32_t)__builtin_clz(v);
+}
+#endif
+
 /* ================================================================
  * Indirect call dispatch
  *
@@ -2177,7 +2396,11 @@ extern volatile uint64_t g_icall_guard_misses;
  * Used for tail-call optimization where the original code uses
  * jmp [reg] instead of call [reg].
  */
-#define RECOMP_ITAIL(xbox_va) do { \
+/* RECOMP_ITAIL_RET: the same from a function whose every ret is `ret N`.
+ * A target that cannot run returns in the jumper's place, popping the
+ * return address and the N bytes of arguments its ret would have (sweep
+ * 2026-12-13 L222, after MisterAlex95/Xrecomp 16f5deb2, MIT; NOTICE). */
+#define RECOMP_ITAIL_RET(xbox_va, ret_n) do { \
     uint32_t _va = (uint32_t)(xbox_va); \
     recomp_func_t _fn = recomp_lookup_manual(_va); \
     if (!_fn) _fn = recomp_lookup(_va); \
@@ -2185,8 +2408,10 @@ extern volatile uint64_t g_icall_guard_misses;
     if (_fn) { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_RESOLVED); \
                RECOMP_ABI_CALL(_va, _fn); } \
     else { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \
-           RECOMP_ICALL_TRACE_PUBLISH(); recomp_icall_fail_log(_va); RECOMP_REG_ESP += 4; RECOMP_REG_EAX = 0; } \
+           RECOMP_ICALL_TRACE_PUBLISH(); recomp_icall_fail_log(_va); \
+           RECOMP_REG_ESP += 4u + (uint32_t)(ret_n); RECOMP_REG_EAX = 0; } \
 } while(0)
+#define RECOMP_ITAIL(xbox_va) RECOMP_ITAIL_RET(xbox_va, 0)
 
 /* ================================================================
  * Register name aliases for generated code
@@ -2245,20 +2470,13 @@ extern RECOMP_TLS RecompMmx g_mm4, g_mm5, g_mm6, g_mm7;
 
 static inline RecompMmx MMX_ZERO(void) { RecompMmx r; r.q = 0; return r; }
 
-/* CVTPS2PI follows MXCSR; CVTTPS2PI truncates regardless of its rounding mode.
- * Use SSE scalar conversions to avoid touching the host x87/MMX register file.
- * Non-x86 hosts use their floating-point environment for rounding instead. */
+/* CVTPS2PI rounds by the guest's MXCSR.RC (g_mxcsr), as CVTSS2SI does;
+ * CVTTPS2PI truncates. The host intrinsic used before rounded by the HOST's
+ * MXCSR, which the guest's ldmxcsr never reaches, so under RC=up/down/zero
+ * the result was rounded to nearest (tools/difftest). */
 static inline int32_t MMX_CVT_F2I(float v, int truncate)
 {
-#if defined(_M_IX86) || defined(_M_X64) || defined(__i386__) || defined(__x86_64__)
-    return truncate ? _mm_cvttss_si32(_mm_set_ss(v))
-                    : _mm_cvtss_si32(_mm_set_ss(v));
-#else
-    double rounded = truncate ? trunc((double)v) : nearbyint((double)v);
-    if (!(rounded >= -2147483648.0 && rounded <= 2147483647.0))
-        return (int32_t)0x80000000u;       /* integer indefinite */
-    return (int32_t)rounded;
-#endif
+    return recomp_cvt_si32((double)v, g_mxcsr, truncate);
 }
 
 static inline RecompMmx MMX_FROM_PS(float lo, float hi, int truncate)
@@ -2290,6 +2508,92 @@ static inline void MMX_STORE(uint32_t addr, RecompMmx v) {
     memcpy((void *)XBOX_PTR(addr), &v, 8);
 }
 
+/** cvtps2pd: two packed singles from the low qword to two packed doubles. */
+static inline RecompXmm XMM_CVTPS2PD_LOW(RecompMmx src)
+{
+    RecompXmm r = XMM_ZERO();
+    float lo, hi;
+    memcpy(&lo, &src.ud[0], 4);
+    memcpy(&hi, &src.ud[1], 4);
+    r.d[0] = (double)lo;
+    r.d[1] = (double)hi;
+    return r;
+}
+
+/** cvtdq2pd: two signed dwords from the low qword to two doubles, the
+ * destination's upper 64 bits zeroed (SDM). */
+static inline RecompXmm XMM_CVTDQ2PD_LOW(RecompMmx src)
+{
+    RecompXmm r = XMM_ZERO();
+    r.d[0] = (double)src.d[0];
+    r.d[1] = (double)src.d[1];
+    return r;
+}
+
+/** cvtpi2pd: two signed dwords (mm or m64) to two doubles. Both lanes of
+ * the destination are written (SDM CVTPI2PD); `dst` is only passed
+ * through for the call's shape. */
+static inline RecompXmm XMM_CVT_PI2PD(RecompXmm dst, RecompMmx src)
+{
+    dst.d[0] = (double)src.d[0];
+    dst.d[1] = (double)src.d[1];
+    return dst;
+}
+
+/** The low qword of an xmm as a RecompMmx, for the m64 source forms. */
+static inline RecompMmx MMX_FROM_XMM_LOW(RecompXmm src)
+{
+    RecompMmx r;
+    r.q = src.q[0];
+    return r;
+}
+
+/** cvtpd2ps: two doubles to two singles in the low qword, upper zeroed. */
+static inline RecompXmm XMM_CVTPD2PS(RecompXmm src)
+{
+    RecompXmm r = XMM_ZERO();
+    r.f[0] = (float)src.d[0];
+    r.f[1] = (float)src.d[1];
+    return r;
+}
+
+/** cvtdq2ps: four signed dwords to four singles. */
+static inline RecompXmm XMM_CVTDQ2PS(RecompXmm src)
+{
+    RecompXmm r;
+    for (int k = 0; k < 4; k++)
+        r.f[k] = (float)src.i[k];
+    return r;
+}
+
+/** cvtps2dq/cvttps2dq: four singles to dwords by MXCSR.RC or truncation. */
+static inline RecompXmm XMM_CVTPS2DQ(RecompXmm src, int truncate)
+{
+    RecompXmm r;
+    for (int k = 0; k < 4; k++)
+        r.i[k] = recomp_cvt_si32((double)src.f[k], g_mxcsr, truncate);
+    return r;
+}
+
+/** cvtpd2dq/cvttpd2dq: two doubles to dwords in the low qword, the upper
+ * qword zeroed. */
+static inline RecompXmm XMM_CVTPD2DQ(RecompXmm src, int truncate)
+{
+    RecompXmm r = XMM_ZERO();
+    r.i[0] = recomp_cvt_si32(src.d[0], g_mxcsr, truncate);
+    r.i[1] = recomp_cvt_si32(src.d[1], g_mxcsr, truncate);
+    return r;
+}
+
+/** cvtpd2pi/cvttpd2pi: two doubles to two dwords in an mm register. */
+static inline RecompMmx MMX_CVT_PD2I(RecompXmm src, int truncate)
+{
+    RecompMmx r;
+    r.d[0] = recomp_cvt_si32(src.d[0], g_mxcsr, truncate);
+    r.d[1] = recomp_cvt_si32(src.d[1], g_mxcsr, truncate);
+    return r;
+}
+
 /* maskmovq: the bytes of v whose mask byte has its top bit set, to [edi]
  * (the address is implicit). Wreckless builds its triangle index lists
  * with it, two or three 16-bit indices a store. */
@@ -2297,6 +2601,15 @@ static inline void MMX_MASKMOVQ(uint32_t addr, RecompMmx v, RecompMmx mask) {
     for (int i = 0; i < 8; i++)
         if (mask.ub[i] & 0x80u)
             *(volatile uint8_t *)XBOX_PTR(addr + (uint32_t)i) = v.ub[i];
+}
+
+/* maskmovdqu: the bytes of v whose mask byte has its top bit set, to [edi]. */
+static inline void XMM_MASKMOVDQU(uint32_t addr, RecompXmm v, RecompXmm mask) {
+    for (int i = 0; i < 16; i++) {
+        uint32_t mb = (mask.u[i >> 2] >> ((i & 3) * 8)) & 0xFFu;
+        if (mb & 0x80u)
+            MEM8(addr + (uint32_t)i) = (uint8_t)(v.u[i >> 2] >> ((i & 3) * 8));
+    }
 }
 
 static inline RecompMmx MMX_FROM32(uint32_t v) {
@@ -2329,9 +2642,15 @@ static inline uint16_t recomp_sat_u16(int32_t v) {
 RECOMP_MMX_BINOP(MMX_PADDB, 8, b, (int8_t)((uint8_t)a.b[i] + (uint8_t)b.b[i]))
 RECOMP_MMX_BINOP(MMX_PADDW, 4, w, (int16_t)((uint16_t)a.w[i] + (uint16_t)b.w[i]))
 RECOMP_MMX_BINOP(MMX_PADDD, 2, d, (int32_t)((uint32_t)a.d[i] + (uint32_t)b.d[i]))
+static inline RecompMmx MMX_PADDQ(RecompMmx a, RecompMmx b) {
+    RecompMmx r; r.q = a.q + b.q; return r;
+}
 RECOMP_MMX_BINOP(MMX_PSUBB, 8, b, (int8_t)((uint8_t)a.b[i] - (uint8_t)b.b[i]))
 RECOMP_MMX_BINOP(MMX_PSUBW, 4, w, (int16_t)((uint16_t)a.w[i] - (uint16_t)b.w[i]))
 RECOMP_MMX_BINOP(MMX_PSUBD, 2, d, (int32_t)((uint32_t)a.d[i] - (uint32_t)b.d[i]))
+static inline RecompMmx MMX_PSUBQ(RecompMmx a, RecompMmx b) {
+    RecompMmx r; r.q = a.q - b.q; return r;
+}
 RECOMP_MMX_BINOP(MMX_PADDSB, 8, b, recomp_sat_i8((int32_t)a.b[i] + b.b[i]))
 RECOMP_MMX_BINOP(MMX_PADDSW, 4, w, recomp_sat_i16((int32_t)a.w[i] + b.w[i]))
 RECOMP_MMX_BINOP(MMX_PSUBSB, 8, b, recomp_sat_i8((int32_t)a.b[i] - b.b[i]))
@@ -2356,6 +2675,9 @@ RECOMP_MMX_BINOP(MMX_PMINUB, 8, ub, (a.ub[i] < b.ub[i] ? a.ub[i] : b.ub[i]))
 RECOMP_MMX_BINOP(MMX_PMAXUB, 8, ub, (a.ub[i] > b.ub[i] ? a.ub[i] : b.ub[i]))
 RECOMP_MMX_BINOP(MMX_PMULHUW, 4, uw,
                  (uint16_t)(((uint32_t)a.uw[i] * b.uw[i]) >> 16))
+static inline RecompMmx MMX_PMULUDQ(RecompMmx a, RecompMmx b) {
+    RecompMmx r; r.q = (uint64_t)a.ud[0] * (uint64_t)b.ud[0]; return r;
+}
 RECOMP_MMX_BINOP(MMX_PCMPEQB, 8, b, (int8_t)(a.b[i] == b.b[i] ? -1 : 0))
 RECOMP_MMX_BINOP(MMX_PCMPEQW, 4, w, (int16_t)(a.w[i] == b.w[i] ? -1 : 0))
 RECOMP_MMX_BINOP(MMX_PCMPEQD, 2, d, (int32_t)(a.d[i] == b.d[i] ? -1 : 0))
@@ -2364,12 +2686,63 @@ RECOMP_MMX_BINOP(MMX_PCMPGTW, 4, w, (int16_t)(a.w[i] > b.w[i] ? -1 : 0))
 RECOMP_MMX_BINOP(MMX_PCMPGTD, 2, d, (int32_t)(a.d[i] > b.d[i] ? -1 : 0))
 
 /* pmaddwd: multiply signed words, add adjacent pairs into dwords. */
+/* Each product fits int32_t, but their sum does not always: two
+ * 0x8000 * 0x8000 products add to 2^31, which pmaddwd wraps to 0x80000000.
+ * A signed C sum overflows there (undefined; it only worked under -fwrapv),
+ * so the products are added as uint32_t, which wraps by definition (sweep
+ * 2026-12-13 L147, after MisterAlex95/Xrecomp 54a7a3ae, MIT; NOTICE). */
 static inline RecompMmx MMX_PMADDWD(RecompMmx a, RecompMmx b) {
     RecompMmx r;
-    r.d[0] = (int32_t)a.w[0] * b.w[0] + (int32_t)a.w[1] * b.w[1];
-    r.d[1] = (int32_t)a.w[2] * b.w[2] + (int32_t)a.w[3] * b.w[3];
+    r.ud[0] = (uint32_t)((int32_t)a.w[0] * b.w[0])
+            + (uint32_t)((int32_t)a.w[1] * b.w[1]);
+    r.ud[1] = (uint32_t)((int32_t)a.w[2] * b.w[2])
+            + (uint32_t)((int32_t)a.w[3] * b.w[3]);
     return r;
 }
+
+static inline RecompMmx MMX_PSADBW(RecompMmx a, RecompMmx b);
+
+#define RECOMP_XMM_INT_BINOP(NAME, MMXOP) \
+    static inline RecompXmm NAME(RecompXmm a, RecompXmm b) { \
+        RecompXmm r; RecompMmx al, bl; \
+        al.q = a.q[0]; bl.q = b.q[0]; r.q[0] = MMXOP(al, bl).q; \
+        al.q = a.q[1]; bl.q = b.q[1]; r.q[1] = MMXOP(al, bl).q; \
+        return r; \
+    }
+
+RECOMP_XMM_INT_BINOP(XMM_PADDB, MMX_PADDB)
+RECOMP_XMM_INT_BINOP(XMM_PADDW, MMX_PADDW)
+RECOMP_XMM_INT_BINOP(XMM_PADDD, MMX_PADDD)
+RECOMP_XMM_INT_BINOP(XMM_PADDQ, MMX_PADDQ)
+RECOMP_XMM_INT_BINOP(XMM_PSUBB, MMX_PSUBB)
+RECOMP_XMM_INT_BINOP(XMM_PSUBW, MMX_PSUBW)
+RECOMP_XMM_INT_BINOP(XMM_PSUBD, MMX_PSUBD)
+RECOMP_XMM_INT_BINOP(XMM_PSUBQ, MMX_PSUBQ)
+RECOMP_XMM_INT_BINOP(XMM_PADDSB, MMX_PADDSB)
+RECOMP_XMM_INT_BINOP(XMM_PADDSW, MMX_PADDSW)
+RECOMP_XMM_INT_BINOP(XMM_PSUBSB, MMX_PSUBSB)
+RECOMP_XMM_INT_BINOP(XMM_PSUBSW, MMX_PSUBSW)
+RECOMP_XMM_INT_BINOP(XMM_PADDUSB, MMX_PADDUSB)
+RECOMP_XMM_INT_BINOP(XMM_PSUBUSB, MMX_PSUBUSB)
+RECOMP_XMM_INT_BINOP(XMM_PADDUSW, MMX_PADDUSW)
+RECOMP_XMM_INT_BINOP(XMM_PSUBUSW, MMX_PSUBUSW)
+RECOMP_XMM_INT_BINOP(XMM_PMULLW, MMX_PMULLW)
+RECOMP_XMM_INT_BINOP(XMM_PMULHW, MMX_PMULHW)
+RECOMP_XMM_INT_BINOP(XMM_PMULHUW, MMX_PMULHUW)
+RECOMP_XMM_INT_BINOP(XMM_PMULUDQ, MMX_PMULUDQ)
+RECOMP_XMM_INT_BINOP(XMM_PMADDWD, MMX_PMADDWD)
+RECOMP_XMM_INT_BINOP(XMM_PAVGB, MMX_PAVGB)
+RECOMP_XMM_INT_BINOP(XMM_PAVGW, MMX_PAVGW)
+RECOMP_XMM_INT_BINOP(XMM_PMINSW, MMX_PMINSW)
+RECOMP_XMM_INT_BINOP(XMM_PMAXSW, MMX_PMAXSW)
+RECOMP_XMM_INT_BINOP(XMM_PMINUB, MMX_PMINUB)
+RECOMP_XMM_INT_BINOP(XMM_PMAXUB, MMX_PMAXUB)
+RECOMP_XMM_INT_BINOP(XMM_PSADBW, MMX_PSADBW)
+RECOMP_XMM_INT_BINOP(XMM_PCMPEQB, MMX_PCMPEQB)
+RECOMP_XMM_INT_BINOP(XMM_PCMPEQW, MMX_PCMPEQW)
+RECOMP_XMM_INT_BINOP(XMM_PCMPEQD, MMX_PCMPEQD)
+RECOMP_XMM_INT_BINOP(XMM_PCMPGTB, MMX_PCMPGTB)
+RECOMP_XMM_INT_BINOP(XMM_PCMPGTW, MMX_PCMPGTW)
 
 /* -- bitwise ---------------------------------------------------- */
 static inline RecompMmx MMX_PAND(RecompMmx a, RecompMmx b)  { RecompMmx r; r.q = a.q & b.q; return r; }
@@ -2455,6 +2828,227 @@ static inline RecompMmx MMX_PACKSSDW(RecompMmx a, RecompMmx b) {
     RecompMmx r; int i;
     for (i = 0; i < 2; i++) r.w[i]     = recomp_sat_i16(a.d[i]);
     for (i = 0; i < 2; i++) r.w[i + 2] = recomp_sat_i16(b.d[i]);
+    return r;
+}
+
+/* -- SSE2 128-bit integer pack / unpack / shuffle / shift -------- */
+static inline uint8_t recomp_xmm_get_ub(RecompXmm a, int i)
+{
+    return (uint8_t)(a.u[i >> 2] >> ((i & 3) * 8));
+}
+static inline void recomp_xmm_set_ub(RecompXmm *a, int i, uint8_t v)
+{
+    int sh = (i & 3) * 8;
+    a->u[i >> 2] = (a->u[i >> 2] & ~(0xFFu << sh)) | ((uint32_t)v << sh);
+}
+static inline int16_t recomp_xmm_get_w(RecompXmm a, int i)
+{
+    return (int16_t)((a.u[i >> 1] >> ((i & 1) * 16)) & 0xFFFFu);
+}
+static inline void recomp_xmm_set_w(RecompXmm *a, int i, int16_t v)
+{
+    int sh = (i & 1) * 16;
+    uint32_t uv = (uint16_t)v;
+    a->u[i >> 1] = (a->u[i >> 1] & ~(0xFFFFu << sh)) | (uv << sh);
+}
+
+static inline RecompXmm XMM_PACKSSWB(RecompXmm a, RecompXmm b)
+{
+    RecompXmm r; int i;
+    r.q[0] = r.q[1] = 0;
+    for (i = 0; i < 8; i++)
+        recomp_xmm_set_ub(&r, i, (uint8_t)recomp_sat_i8(recomp_xmm_get_w(a, i)));
+    for (i = 0; i < 8; i++)
+        recomp_xmm_set_ub(&r, i + 8, (uint8_t)recomp_sat_i8(recomp_xmm_get_w(b, i)));
+    return r;
+}
+static inline RecompXmm XMM_PACKUSWB(RecompXmm a, RecompXmm b)
+{
+    RecompXmm r; int i;
+    r.q[0] = r.q[1] = 0;
+    for (i = 0; i < 8; i++)
+        recomp_xmm_set_ub(&r, i, recomp_sat_u8(recomp_xmm_get_w(a, i)));
+    for (i = 0; i < 8; i++)
+        recomp_xmm_set_ub(&r, i + 8, recomp_sat_u8(recomp_xmm_get_w(b, i)));
+    return r;
+}
+static inline RecompXmm XMM_PACKSSDW(RecompXmm a, RecompXmm b)
+{
+    RecompXmm r; int i;
+    r.q[0] = r.q[1] = 0;
+    for (i = 0; i < 4; i++)
+        recomp_xmm_set_w(&r, i, recomp_sat_i16(a.i[i]));
+    for (i = 0; i < 4; i++)
+        recomp_xmm_set_w(&r, i + 4, recomp_sat_i16(b.i[i]));
+    return r;
+}
+
+static inline RecompXmm XMM_PUNPCKLBW(RecompXmm a, RecompXmm b)
+{
+    RecompXmm r; int i;
+    r.q[0] = r.q[1] = 0;
+    for (i = 0; i < 8; i++) {
+        recomp_xmm_set_ub(&r, i * 2, recomp_xmm_get_ub(a, i));
+        recomp_xmm_set_ub(&r, i * 2 + 1, recomp_xmm_get_ub(b, i));
+    }
+    return r;
+}
+static inline RecompXmm XMM_PUNPCKHBW(RecompXmm a, RecompXmm b)
+{
+    RecompXmm r; int i;
+    r.q[0] = r.q[1] = 0;
+    for (i = 0; i < 8; i++) {
+        recomp_xmm_set_ub(&r, i * 2, recomp_xmm_get_ub(a, i + 8));
+        recomp_xmm_set_ub(&r, i * 2 + 1, recomp_xmm_get_ub(b, i + 8));
+    }
+    return r;
+}
+static inline RecompXmm XMM_PUNPCKLWD(RecompXmm a, RecompXmm b)
+{
+    RecompXmm r; int i;
+    r.q[0] = r.q[1] = 0;
+    for (i = 0; i < 4; i++) {
+        recomp_xmm_set_w(&r, i * 2, recomp_xmm_get_w(a, i));
+        recomp_xmm_set_w(&r, i * 2 + 1, recomp_xmm_get_w(b, i));
+    }
+    return r;
+}
+static inline RecompXmm XMM_PUNPCKHWD(RecompXmm a, RecompXmm b)
+{
+    RecompXmm r; int i;
+    r.q[0] = r.q[1] = 0;
+    for (i = 0; i < 4; i++) {
+        recomp_xmm_set_w(&r, i * 2, recomp_xmm_get_w(a, i + 4));
+        recomp_xmm_set_w(&r, i * 2 + 1, recomp_xmm_get_w(b, i + 4));
+    }
+    return r;
+}
+static inline RecompXmm XMM_PUNPCKLDQ(RecompXmm a, RecompXmm b)
+{
+    RecompXmm r;
+    r.i[0] = a.i[0]; r.i[1] = b.i[0];
+    r.i[2] = a.i[1]; r.i[3] = b.i[1];
+    return r;
+}
+static inline RecompXmm XMM_PUNPCKHDQ(RecompXmm a, RecompXmm b)
+{
+    RecompXmm r;
+    r.i[0] = a.i[2]; r.i[1] = b.i[2];
+    r.i[2] = a.i[3]; r.i[3] = b.i[3];
+    return r;
+}
+static inline RecompXmm XMM_PUNPCKLQDQ(RecompXmm a, RecompXmm b)
+{
+    RecompXmm r;
+    r.q[0] = a.q[0]; r.q[1] = b.q[0];
+    return r;
+}
+static inline RecompXmm XMM_PUNPCKHQDQ(RecompXmm a, RecompXmm b)
+{
+    RecompXmm r;
+    r.q[0] = a.q[1]; r.q[1] = b.q[1];
+    return r;
+}
+
+static inline RecompXmm XMM_PSHUFD(RecompXmm a, uint32_t imm)
+{
+    RecompXmm r; int i;
+    for (i = 0; i < 4; i++)
+        r.i[i] = a.i[(imm >> (i * 2)) & 3];
+    return r;
+}
+static inline RecompXmm XMM_PSHUFLW(RecompXmm a, uint32_t imm)
+{
+    RecompXmm r = a; int i;
+    for (i = 0; i < 4; i++)
+        recomp_xmm_set_w(&r, i, recomp_xmm_get_w(a, (imm >> (i * 2)) & 3));
+    return r;
+}
+static inline RecompXmm XMM_PSHUFHW(RecompXmm a, uint32_t imm)
+{
+    RecompXmm r = a; int i;
+    for (i = 0; i < 4; i++)
+        recomp_xmm_set_w(&r, i + 4, recomp_xmm_get_w(a, 4 + ((imm >> (i * 2)) & 3)));
+    return r;
+}
+
+static inline RecompXmm XMM_PSLLW(RecompXmm a, uint64_t cnt)
+{
+    RecompXmm r; int i;
+    r.q[0] = r.q[1] = 0;
+    for (i = 0; i < 8; i++)
+        recomp_xmm_set_w(&r, i, (int16_t)(cnt >= 16 ? 0 : (uint16_t)((uint16_t)recomp_xmm_get_w(a, i) << cnt)));
+    return r;
+}
+static inline RecompXmm XMM_PSRLW(RecompXmm a, uint64_t cnt)
+{
+    RecompXmm r; int i;
+    r.q[0] = r.q[1] = 0;
+    for (i = 0; i < 8; i++)
+        recomp_xmm_set_w(&r, i, (int16_t)(cnt >= 16 ? 0 : ((uint16_t)recomp_xmm_get_w(a, i) >> cnt)));
+    return r;
+}
+static inline RecompXmm XMM_PSLLD(RecompXmm a, uint64_t cnt)
+{
+    RecompXmm r; int i;
+    for (i = 0; i < 4; i++)
+        r.u[i] = (cnt >= 32) ? 0 : (uint32_t)(a.u[i] << cnt);
+    return r;
+}
+static inline RecompXmm XMM_PSRLD(RecompXmm a, uint64_t cnt)
+{
+    RecompXmm r; int i;
+    for (i = 0; i < 4; i++)
+        r.u[i] = (cnt >= 32) ? 0 : (a.u[i] >> cnt);
+    return r;
+}
+static inline RecompXmm XMM_PSLLQ(RecompXmm a, uint64_t cnt)
+{
+    RecompXmm r;
+    if (cnt >= 64) { r.q[0] = r.q[1] = 0; }
+    else { r.q[0] = a.q[0] << cnt; r.q[1] = a.q[1] << cnt; }
+    return r;
+}
+static inline RecompXmm XMM_PSRLQ(RecompXmm a, uint64_t cnt)
+{
+    RecompXmm r;
+    if (cnt >= 64) { r.q[0] = r.q[1] = 0; }
+    else { r.q[0] = a.q[0] >> cnt; r.q[1] = a.q[1] >> cnt; }
+    return r;
+}
+static inline RecompXmm XMM_PSRAW(RecompXmm a, uint64_t cnt)
+{
+    RecompXmm r; int i; uint64_t c = (cnt >= 16) ? 15 : cnt;
+    r.q[0] = r.q[1] = 0;
+    for (i = 0; i < 8; i++)
+        recomp_xmm_set_w(&r, i, (int16_t)(recomp_xmm_get_w(a, i) >> c));
+    return r;
+}
+static inline RecompXmm XMM_PSRAD(RecompXmm a, uint64_t cnt)
+{
+    RecompXmm r; int i; uint64_t c = (cnt >= 32) ? 31 : cnt;
+    for (i = 0; i < 4; i++)
+        r.i[i] = (int32_t)(a.i[i] >> c);
+    return r;
+}
+
+static inline RecompXmm XMM_PSRLDQ(RecompXmm a, uint32_t imm)
+{
+    RecompXmm r; int i, n = (int)imm;
+    r.q[0] = r.q[1] = 0;
+    if (n > 15) return r;
+    for (i = 0; i < 16; i++)
+        if (i + n < 16)
+            recomp_xmm_set_ub(&r, i, recomp_xmm_get_ub(a, i + n));
+    return r;
+}
+static inline RecompXmm XMM_PSLLDQ(RecompXmm a, uint32_t imm)
+{
+    RecompXmm r; int i, n = (int)imm;
+    r.q[0] = r.q[1] = 0;
+    if (n > 15) return r;
+    for (i = n; i < 16; i++)
+        recomp_xmm_set_ub(&r, i, recomp_xmm_get_ub(a, i - n));
     return r;
 }
 

@@ -32,33 +32,18 @@
 #    (rasterfix) the WBuf ZCULL scenes pass too; the ZCLAMP ones keep the last column's colour
 #    3 off (gold 64, ours 67 at x 538): the quads sit on whole pixels, so the snap does not move
 #    them -- an interpolation difference at w 0.01..0.0001, not coverage [verified: coverage].
-#  - vshexc_* ILU EXPP/LOGP/LIT/RSQ and paths *_Fog_Scalars_2 [verified from the cell values]: the
-#    NV2A's ILU uses table approximations (e.g. LOGP(1.5).z = 0x3F15C780); AntBox is exact.
+#  - Fixed on branch ilu (2026-12-13): vshexc_ilu_EXPP_2..8, LOGP_3, LIT_2/12..16/18/19/21 on all
+#    three (51 entries): the ILU's 2^x and log2 tables (abaire/nv2a_vsh_cpu 1ae9f755, Unlicense) and
+#    LIT's product through the MAC's truncating multiplier. Left [verified from the cell values]:
+#    LIT_20 (one record, power -127.9961) and paths *_Fog_Scalars_2 (RSQ, not modelled).
 #  - Fixed on branch vshmath: vshexc_mac_*/paths_*_ADD_AB on vulkan/native (18 entries) -- the
 #    GLSL vertex program gives arithmetic's NaN as 0x7FFFFFFF and saturates overflow to +-FLT_MAX.
 #  - Fixed on branch vshmath: fog_*/fog_vsh_* EXP, EXP2 and the _ABS forms (30 entries) -- the
 #    hardware takes the fog function per pixel of the interpolated distance, not per vertex, and
 #    the _ABS forms the absolute value of the distance.
-cpu     vshexc_ilu_EXPP_2                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-cpu     vshexc_ilu_EXPP_3                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-cpu     vshexc_ilu_EXPP_4                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-cpu     vshexc_ilu_EXPP_5                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-cpu     vshexc_ilu_EXPP_6                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-cpu     vshexc_ilu_EXPP_7                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-cpu     vshexc_ilu_EXPP_8                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-cpu     vshexc_ilu_LOGP_3                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-cpu     vshexc_ilu_LIT_2                         # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-cpu     vshexc_ilu_LIT_12                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-cpu     vshexc_ilu_LIT_13                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-cpu     vshexc_ilu_LIT_14                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-cpu     vshexc_ilu_LIT_15                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-cpu     vshexc_ilu_LIT_16                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-cpu     vshexc_ilu_LIT_18                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-cpu     vshexc_ilu_LIT_19                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-cpu     vshexc_ilu_LIT_20                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-cpu     vshexc_ilu_LIT_21                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-cpu     vshexc_paths_Const_Fog_Scalars_2         # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-cpu     vshexc_paths_Attr_Fog_Scalars_2          # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
+cpu     vshexc_ilu_LIT_20                        # LIT N.H sqrt(2), power -127.9961: z one table step off (0x1F7FBC78, hardware 0x1F7FB702), nv2a_vsh_alu.h
+cpu     vshexc_paths_Const_Fog_Scalars_2         # RSQ(14) is 1/sqrtf, one ulp off the hardware's (RSQ not modelled; nv2a_vsh_alu.h)
+cpu     vshexc_paths_Attr_Fog_Scalars_2          # RSQ(14) is 1/sqrtf, one ulp off the hardware's (RSQ not modelled; nv2a_vsh_alu.h)
 cpu     zminmax_Ctrl_ZCLAMP                      # depth range right; the last pixel of the steep w 8..120 colour ramp 3 off (not the 1/16 snap: the quads sit on whole pixels)
 cpu     zminmax_Ctrl_ZCLAMP_IgnW                 # depth range right; the last pixel of the steep w 8..120 colour ramp 3 off (not the 1/16 snap: the quads sit on whole pixels)
 cpu     zminmax_Ctrl_NEARFAR_ZCLAMP              # depth range right; the last pixel of the steep w 8..120 colour ramp 3 off (not the 1/16 snap: the quads sit on whole pixels)
@@ -67,26 +52,9 @@ cpu     zminmax_Ctrl_WBuf_ZCLAMP                 # depth range right; the last p
 cpu     zminmax_Ctrl_WBuf_ZCLAMP_IgnW            # depth range right; the last pixel of the steep w 8..120 colour ramp 3 off (not the 1/16 snap: the quads sit on whole pixels)
 cpu     zminmax_Ctrl_WBuf_NEARFAR_ZCLAMP         # depth range right; the last pixel of the steep w 8..120 colour ramp 3 off (not the 1/16 snap: the quads sit on whole pixels)
 cpu     zminmax_Ctrl_WBuf_NEARFAR_ZCLAMP_IgnW    # depth range right; the last pixel of the steep w 8..120 colour ramp 3 off (not the 1/16 snap: the quads sit on whole pixels)
-vulkan  vshexc_ilu_EXPP_2                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-vulkan  vshexc_ilu_EXPP_3                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-vulkan  vshexc_ilu_EXPP_4                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-vulkan  vshexc_ilu_EXPP_5                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-vulkan  vshexc_ilu_EXPP_6                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-vulkan  vshexc_ilu_EXPP_7                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-vulkan  vshexc_ilu_EXPP_8                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-vulkan  vshexc_ilu_LOGP_3                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-vulkan  vshexc_ilu_LIT_2                         # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-vulkan  vshexc_ilu_LIT_12                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-vulkan  vshexc_ilu_LIT_13                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-vulkan  vshexc_ilu_LIT_14                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-vulkan  vshexc_ilu_LIT_15                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-vulkan  vshexc_ilu_LIT_16                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-vulkan  vshexc_ilu_LIT_18                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-vulkan  vshexc_ilu_LIT_19                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-vulkan  vshexc_ilu_LIT_20                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-vulkan  vshexc_ilu_LIT_21                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-vulkan  vshexc_paths_Const_Fog_Scalars_2         # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-vulkan  vshexc_paths_Attr_Fog_Scalars_2          # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
+vulkan  vshexc_ilu_LIT_20                        # LIT N.H sqrt(2), power -127.9961: z one table step off (0x1F7FBC78, hardware 0x1F7FB702), nv2a_vsh_alu.h
+vulkan  vshexc_paths_Const_Fog_Scalars_2         # RSQ(14) is 1/sqrtf, one ulp off the hardware's (RSQ not modelled; nv2a_vsh_alu.h)
+vulkan  vshexc_paths_Attr_Fog_Scalars_2          # RSQ(14) is 1/sqrtf, one ulp off the hardware's (RSQ not modelled; nv2a_vsh_alu.h)
 vulkan  zminmax_Ctrl_ZCLAMP                      # depth range right; the last pixel of the steep w 8..120 colour ramp 3 off (not the 1/16 snap: the quads sit on whole pixels)
 vulkan  zminmax_Ctrl_ZCLAMP_IgnW                 # depth range right; the last pixel of the steep w 8..120 colour ramp 3 off (not the 1/16 snap: the quads sit on whole pixels)
 vulkan  zminmax_Ctrl_NEARFAR_ZCLAMP              # depth range right; the last pixel of the steep w 8..120 colour ramp 3 off (not the 1/16 snap: the quads sit on whole pixels)
@@ -95,26 +63,9 @@ vulkan  zminmax_Ctrl_WBuf_ZCLAMP                 # depth range right; the last p
 vulkan  zminmax_Ctrl_WBuf_ZCLAMP_IgnW            # depth range right; the last pixel of the steep w 8..120 colour ramp 3 off (not the 1/16 snap: the quads sit on whole pixels)
 vulkan  zminmax_Ctrl_WBuf_NEARFAR_ZCLAMP         # depth range right; the last pixel of the steep w 8..120 colour ramp 3 off (not the 1/16 snap: the quads sit on whole pixels)
 vulkan  zminmax_Ctrl_WBuf_NEARFAR_ZCLAMP_IgnW    # depth range right; the last pixel of the steep w 8..120 colour ramp 3 off (not the 1/16 snap: the quads sit on whole pixels)
-native  vshexc_ilu_EXPP_2                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-native  vshexc_ilu_EXPP_3                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-native  vshexc_ilu_EXPP_4                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-native  vshexc_ilu_EXPP_5                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-native  vshexc_ilu_EXPP_6                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-native  vshexc_ilu_EXPP_7                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-native  vshexc_ilu_EXPP_8                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-native  vshexc_ilu_LOGP_3                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-native  vshexc_ilu_LIT_2                         # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-native  vshexc_ilu_LIT_12                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-native  vshexc_ilu_LIT_13                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-native  vshexc_ilu_LIT_14                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-native  vshexc_ilu_LIT_15                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-native  vshexc_ilu_LIT_16                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-native  vshexc_ilu_LIT_18                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-native  vshexc_ilu_LIT_19                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-native  vshexc_ilu_LIT_20                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-native  vshexc_ilu_LIT_21                        # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-native  vshexc_paths_Const_Fog_Scalars_2         # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
-native  vshexc_paths_Attr_Fog_Scalars_2          # ILU EXPP/LOGP/LIT/RSQ exact; the NV2A uses table approximations (nv2a_vsh_alu.h and the GLSL)
+native  vshexc_ilu_LIT_20                        # LIT N.H sqrt(2), power -127.9961: z one table step off (0x1F7FBC78, hardware 0x1F7FB702), nv2a_vsh_alu.h
+native  vshexc_paths_Const_Fog_Scalars_2         # RSQ(14) is 1/sqrtf, one ulp off the hardware's (RSQ not modelled; nv2a_vsh_alu.h)
+native  vshexc_paths_Attr_Fog_Scalars_2          # RSQ(14) is 1/sqrtf, one ulp off the hardware's (RSQ not modelled; nv2a_vsh_alu.h)
 native  zminmax_Ctrl_ZCLAMP                      # depth range right; the last pixel of the steep w 8..120 colour ramp 3 off (not the 1/16 snap: the quads sit on whole pixels)
 native  zminmax_Ctrl_ZCLAMP_IgnW                 # depth range right; the last pixel of the steep w 8..120 colour ramp 3 off (not the 1/16 snap: the quads sit on whole pixels)
 native  zminmax_Ctrl_NEARFAR_ZCLAMP              # depth range right; the last pixel of the steep w 8..120 colour ramp 3 off (not the 1/16 snap: the quads sit on whole pixels)
@@ -134,16 +85,8 @@ native  linewidth_Line_0016.0                    # wide lines overlap at corners
 #  - texborder_Cube_BorderTex_SZ_32x32 [verified from the diff]: the 1-texel checkers' texel
 #    boundaries a little off where faces are steep; the smaller sizes pass since rasterfix's 1/16 px
 #    vertex snap. The border handling itself (faces show their centre) matches.
-#  - texborder_3D_* on cpu: the CPU rasteriser has no volume textures (samples 2D at s, t).
-cpu    texborder_3D_BorderTex_SZ_1x1            # no volume textures on the CPU rasteriser
-cpu    texborder_3D_BorderTex_SZ_2x2            # no volume textures on the CPU rasteriser
-cpu    texborder_3D_BorderTex_SZ_4x4            # no volume textures on the CPU rasteriser
-cpu    texborder_3D_BorderTex_SZ_8x8            # no volume textures on the CPU rasteriser
-cpu    texborder_3D_BorderTex_SZ_16x16          # no volume textures on the CPU rasteriser
-cpu    texborder_3D_BorderTex_SZ_32x32          # no volume textures on the CPU rasteriser
-cpu    texborder_3D_BorderTex_SZ_16x1           # no volume textures on the CPU rasteriser
-cpu    texborder_3D_BorderTex_SZ_8x2            # no volume textures on the CPU rasteriser
-cpu    texborder_3D_BorderTex_SZ_4x8            # no volume textures on the CPU rasteriser
+#  - Fixed (2026-12-11): texborder_3D_* on cpu, the CPU
+#    rasteriser samples swizzled volumes now (sample_volume_live; 9 entries went).
 cpu    texborder_Cube_BorderTex_SZ_32x32        # 1-texel checker boundaries off on steep faces
 vulkan texborder_Cube_BorderTex_SZ_32x32        # 1-texel checker boundaries off on steep faces
 native texborder_Cube_BorderTex_SZ_32x32        # 1-texel checker boundaries off on steep faces
@@ -172,13 +115,10 @@ native foggen_vs-exp_abs-radial                 # RADIAL under a vertex program:
 native foggen_vs-exp2_abs-radial                # RADIAL under a vertex program: all fog colour on the hardware, cause unknown
 native foggen_vs-linear_abs-radial              # RADIAL under a vertex program: all fog colour on the hardware, cause unknown
 
-#  - fogeyew_MVZeroW-radial-exp2: RADIAL with the eye w 0 / -0 (the position over w infinite): the
-#    hardware leaves those strips unfogged under EXP2 (factor 1, as for LINEAR and EXP), where the
-#    infinite distance's EXP2 factor here is 0 (Fog_inf_coord and INF-FogExc show 0 for an infinite
-#    oFog). How RADIAL's length comes out finite or NaN there is not known [guess].
-cpu    fogeyew_MVZeroW-radial-exp2              # RADIAL at eye w 0: hardware unfogged under EXP2, here the infinite distance's 0
-vulkan fogeyew_MVZeroW-radial-exp2              # RADIAL at eye w 0: hardware unfogged under EXP2, here the infinite distance's 0
-native fogeyew_MVZeroW-radial-exp2              # RADIAL at eye w 0: hardware unfogged under EXP2, here the infinite distance's 0
+#  - Fixed (2026-12-10): fogeyew_MVZeroW-radial-exp2, RADIAL with the eye
+#    w 0 / -0. The hardware leaves those strips unfogged under LINEAR, EXP and EXP2 alike: distance
+#    0, not infinite. The fixed-function program now takes |p| as p.p * rsq(p.p) (inf * 0 = 0 in
+#    the MAC) instead of 1 / rsq(p.p) [verified from the frame; xemu's length() gives inf there].
 
 # 2026-12-08 (branch fogsuites): Point_size (pgraph_scenes.py point_size_grid, point_size_largest).
 #  - Fixed on branch gpufeat (2026-12-09): the GPU paths draw each point a pixel larger and keep
@@ -193,7 +133,7 @@ native fogeyew_MVZeroW-radial-exp2              # RADIAL at eye w 0: hardware un
 # clear (screen-linear attributes) is done on all three: texpersp_*_Off (the left half) pass. The
 # right half sets it with corners at w inf and 0, which none of the paths draws as the hardware
 # does (a whole-triangle smear of the w 0 corner's colour on the hardware). CYLWRAP: cpu
-# (cylwrap_tri); vulkan and native since branch gpufeat (2026-12-09, cylwrap_gpu_draw: the program
+# (cylwrap_tri); vulkan and native since branch gpufeat (2026-12-09, tri_rewrite_draw: the program
 # run on the CPU, each triangle's coordinates moved, drawn through a pass-through program).
 cpu    texpersp_Untextured                      # right half: corners at w inf / 0 with perspective on
 vulkan texpersp_Untextured                      # right half: corners at w inf / 0 with perspective on
@@ -201,3 +141,37 @@ native texpersp_Untextured                      # right half: corners at w inf /
 cpu    texpersp_Textured                        # right half: corners at w inf / 0 with perspective on
 vulkan texpersp_Textured                        # right half: corners at w inf / 0 with perspective on
 native texpersp_Textured                        # right half: corners at w inf / 0 with perspective on
+# 2026-12-11 (branch run24, DR-156): Fog_carryover/CarryoverVertexSlots. The hardware keeps six
+#  carried oFog values used round robin by vertex, continuing across draws (points 5 and 11 of
+#  each row red); AntBox carries one value per batch (its last vertex), so all 16 are red.
+cpu    fogcarry_CarryoverVertexSlots           # six-slot round-robin oFog carry not modelled (one value per batch)
+vulkan fogcarry_CarryoverVertexSlots           # six-slot round-robin oFog carry not modelled (one value per batch)
+native fogcarry_CarryoverVertexSlots           # six-slot round-robin oFog carry not modelled (one value per batch)
+# 2026-12-14 (branch sw-render, sweep L129): Blend_surface's X1A7R8G8B8 formats on the GPU backends.
+#  The surface stores the written alpha's top 7 bits under a fixed top bit (Z1 0, O1 1); blending
+#  reads them widened back to 8 bits. The GPU image keeps one 8-bit alpha, which cannot be both the
+#  stored byte (what a later texture read of the surface sees) and the widened value (what DST_ALPHA
+#  reads); cpu does both (nv2a_px32_store / nv2a_px32_load).
+vulkan blendsurf_DstAlpha_XA_Z1A7RGB8           # X1A7 stored alpha vs blend alpha: one 8-bit alpha on the GPU
+vulkan blendsurf_1-DstAlpha_XA_Z1A7RGB8         # X1A7 stored alpha vs blend alpha: one 8-bit alpha on the GPU
+vulkan blendsurf_DstAlpha_XA_O1A7RGB8           # X1A7 stored alpha vs blend alpha: one 8-bit alpha on the GPU
+vulkan blendsurf_1-DstAlpha_XA_O1A7RGB8         # X1A7 stored alpha vs blend alpha: one 8-bit alpha on the GPU
+native blendsurf_DstAlpha_XA_Z1A7RGB8           # X1A7 stored alpha vs blend alpha: one 8-bit alpha on the GPU
+native blendsurf_1-DstAlpha_XA_Z1A7RGB8         # X1A7 stored alpha vs blend alpha: one 8-bit alpha on the GPU
+native blendsurf_DstAlpha_XA_O1A7RGB8           # X1A7 stored alpha vs blend alpha: one 8-bit alpha on the GPU
+native blendsurf_1-DstAlpha_XA_O1A7RGB8         # X1A7 stored alpha vs blend alpha: one 8-bit alpha on the GPU
+# Color_space_convert (D8, 2026-12-21; golden results 91ff0b66): OPEN, to fix, not accepted. CONTROL0's
+#  conversion itself is within 2 everywhere (7 of the 10 scenes pass). Left: Breakdown's chain is one
+#  swatch 3 low in green (the combiner chain's precision, before the conversion). Same on all backends.
+#  The two filter scenes' blend: fixed on branch s3-gfx (the tent filter's weights are cut to 1/256ths;
+#  YUY2_FilterPreConvert passes). Left in MacropixelLuma [verified from the pixels]: red and blue right
+#  at every step of the ramp, the conversion's green 3 low in 3 of its 64 columns (nv2a_csc_apply8).
+cpu csc_BreakdownCombiner_YUY2                  # combiner chain precision, one swatch
+cpu csc_BreakdownCombiner_UYVY                  # combiner chain precision, one swatch
+vulkan csc_BreakdownCombiner_YUY2               # combiner chain precision, one swatch
+vulkan csc_BreakdownCombiner_UYVY               # combiner chain precision, one swatch
+native csc_BreakdownCombiner_YUY2               # combiner chain precision, one swatch
+native csc_BreakdownCombiner_UYVY               # combiner chain precision, one swatch
+cpu csc_YUV_MacropixelLuma                   # conversion's green, 3 columns 3 low (not the filter)
+vulkan csc_YUV_MacropixelLuma                   # conversion's green, 3 columns 3 low (not the filter)
+native csc_YUV_MacropixelLuma                   # conversion's green, 3 columns 3 low (not the filter)

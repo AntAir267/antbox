@@ -62,9 +62,12 @@ class EmitTest(unittest.TestCase):
         out = "\n".join(lifter.lift_instruction(_insn(0x1234, 2, "fisttp", "word ptr [eax]",
                                                        [_mem(0, 2)])))
         self.assertIn('RECOMP_UNIMPL("fisttp', out)
-        out = "\n".join(lifter.lift_instruction(_insn(0x1236, 2, "fbstp", "x", [_mem(0, 10)])))
-        self.assertIn('RECOMP_UNIMPL("fbstp', out)
-        self.assertIn(0x1236, lifter.unimplemented["fbstp"])
+        # (fbstp was the example until the coverage job lifted it; FSTP1,
+        # D9 D8+i, is an undocumented alias nothing lifts)
+        out = "\n".join(lifter.lift_instruction(_insn(0x1236, 2, "fstpnce", "st(1), st(0)",
+                                                       [_st(1), _st(0)])))
+        self.assertIn('RECOMP_UNIMPL("fstpnce', out)
+        self.assertIn(0x1236, lifter.unimplemented["fstpnce"])
 
     def test_fcmov_without_a_tracked_setter_is_marked(self):
         out = _block([_insn(0, 2, "fcmovnbe", "st(0), st(1)", [_st(0), _st(1)])])
@@ -106,11 +109,12 @@ static void restore_case(void) { uint32_t eax = 0, ebp = 0; (void)eax; (void)ebp
 }
 int main(void) {
     g_xbox_mem_offset = (ptrdiff_t)(uintptr_t)s_mem;
-    /* ficomp [0x100] (word 7): 5.0 < 7, the compare recorded, one pop. */
+    /* ficomp [0x100] (word 7): 5.0 < 7, C0 set (C3, C2 clear), one pop; the
+       fcomi family's g_fp_cmp untouched (FICOM leaves EFLAGS alone). */
     *(int16_t *)(s_mem + 0x100) = 7;
-    g_fp_top = 0; fp_push(9.0); fp_push(5.0); g_fp_cmp = 99;
+    g_fp_top = 0; fp_push(9.0); fp_push(5.0); g_fp_cmp = 99; g_fp_cc = 0;
     ficomp_case();
-    if (g_fp_cmp != -1) return 10;
+    if (g_fp_cc != 0x0100u || g_fp_cmp != 99) return 10;
     if (fp_top() != 9.0) return 11;                 /* popped back to 9 */
     /* fucomip st(1) then fcmovnbe: the move happens when st0 was above st1. */
     g_fp_top = 0; fp_push(2.0); fp_push(1.0); fp_push(3.0);   /* st0 3, st1 1, st2 2 */

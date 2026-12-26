@@ -7,9 +7,9 @@
  * GPU's run in tests/nv2a_backend_smoke/vsh_hw_gpu.c), and compared bit for
  * bit with what the hardware wrote.
  *
- * The ILU's transcendental outputs are checked within a tolerance, and two
- * overflow-edge LIT records are listed as unmatched: see k_approx, k_known in
- * hw/hw_programs.h.
+ * LIT's and RSQ's outputs are checked within a tolerance: see k_approx in
+ * hw/hw_programs.h. Then abaire's rounding probes (hw/rounding.h) and the
+ * Rugby 2005 projection chain, bit for bit.
  *
  *   nv2a-vsh-hw [-v]     -v lists every unexpected mismatch
  */
@@ -39,12 +39,10 @@ static int run_record(const HwRecord *e, uint32_t *got)
     return 1;
 }
 
-/* ---- the fast paths against the exact scalar rules -------------------
- * nv2a_vsh_alu_mac runs a branch-free (SSE2, or scalar integer) form that
- * redoes an op exactly only when it sees an inf or NaN; the hardware records
- * above reach few of its branches. Over random vec4s of edge values, every
- * MAC op and the scalar fast forms must agree with the exact rules bit for
- * bit. */
+/* ---- the compares' vector form against the scalar rule ----------------
+ * MIN, MAX, SLT and SGE run four lanes at once (SSE2 or vector extensions);
+ * over random vec4s of edge values they must agree with the sign-magnitude
+ * rule bit for bit. The arithmetic ops have one form only. */
 
 static const uint32_t k_pool[] = {
     0x00000000, 0x80000000, 0x00000001, 0x80000001, 0x00400000, 0x80400000,
@@ -71,46 +69,139 @@ static float rnd_val(void)
     return nv2a_vsh_float(u);
 }
 
-static int check_fast_paths(long iters)
+static int check_compares(long iters)
 {
     long it, bad = 0;
     for (it = 0; it < iters; it++) {
-        float a[4], b[4], c[4], got[4], want[4];
-        uint32_t op = NV2A_MAC_MUL + rnd() % (NV2A_MAC_SGE - NV2A_MAC_MUL + 1);
-        uint32_t e1 = 0, e2 = 0;
+        float a[4], b[4], c[4] = { 0, 0, 0, 0 }, got[4], want[4];
+        uint32_t op = NV2A_MAC_MIN + rnd() % (NV2A_MAC_SGE - NV2A_MAC_MIN + 1);
         int k;
         for (k = 0; k < 4; k++) {
-            a[k] = rnd_val(); b[k] = rnd_val(); c[k] = rnd_val();
+            a[k] = rnd_val(); b[k] = rnd_val();
         }
         nv2a_vsh_alu_mac(op, a, b, c, got);
-        memcpy(want, got, sizeof want);
-        if (op <= NV2A_MAC_DST) {
-            nv2a_vsh_mac_exact(op, a, b, c, want);
-        } else {
-            for (k = 0; k < 4; k++) {
-                int lt = nv2a_vsh_key(a[k]) < nv2a_vsh_key(b[k]);
-                int gt = nv2a_vsh_key(a[k]) > nv2a_vsh_key(b[k]);
-                want[k] = op == NV2A_MAC_MIN ? (lt ? a[k] : b[k])
-                        : op == NV2A_MAC_MAX ? (gt ? a[k] : b[k])
-                        : op == NV2A_MAC_SLT ? (lt ? 1.0f : 0.0f) : (lt ? 0.0f : 1.0f);
-            }
+        for (k = 0; k < 4; k++) {
+            int lt = nv2a_vsh_key(a[k]) < nv2a_vsh_key(b[k]);
+            int gt = nv2a_vsh_key(a[k]) > nv2a_vsh_key(b[k]);
+            want[k] = op == NV2A_MAC_MIN ? (lt ? a[k] : b[k])
+                    : op == NV2A_MAC_MAX ? (gt ? a[k] : b[k])
+                    : op == NV2A_MAC_SLT ? (lt ? 1.0f : 0.0f) : (lt ? 0.0f : 1.0f);
         }
         if (memcmp(got, want, sizeof got) && bad++ < 5)
-            printf("FAIL: fast MAC op %u differs from exact (a.x 0x%08X b.x 0x%08X)\n",
+            printf("FAIL: compare op %u differs from the rule (a.x 0x%08X b.x 0x%08X)\n",
                    op, nv2a_vsh_bits(a[0]), nv2a_vsh_bits(b[0]));
-        /* the scalar fast forms (the build's path without SSE2) */
-        {
-            float m = nv2a_vsh_mul_fast(a[0], b[0], &e1);
-            float s = nv2a_vsh_add_fast(a[0], b[0], &e2);
-            if ((!e1 && nv2a_vsh_bits(m) != nv2a_vsh_bits(nv2a_vsh_mul(a[0], b[0])))
-                    || (!e2 && nv2a_vsh_bits(s) != nv2a_vsh_bits(nv2a_vsh_add(a[0], b[0])))) {
-                if (bad++ < 5)
-                    printf("FAIL: scalar fast mul/add of 0x%08X, 0x%08X\n",
-                           nv2a_vsh_bits(a[0]), nv2a_vsh_bits(b[0]));
-            }
-        }
     }
-    printf("fast paths: %ld random ops, %ld mismatches\n", iters, bad);
+    printf("compares: %ld random ops, %ld mismatches\n", iters, bad);
+    return bad != 0;
+}
+
+/* ---- the rounding probes (hw/rounding.h) ---------------------------------
+ * Measured MAC and ILU results a few ulps from their neighbours: the MAC's
+ * truncation and window, RCP's truncation, the ILU tables. RCP and RCC of
+ * the probes in k_rcp_short come out one ulp under the truncated quotient
+ * on hardware; the interpreter truncates (nv2a_vsh_rcp). */
+#include "hw/rounding.h"
+
+static const char *const k_rcp_short[] = {
+    "1.0_p1ulp", "1.0_p2ulp", "1.0_p3ulp", "1.0_p4ulp", "1.0_p16ulp",
+    "frac_0.001_a", "frac_0.001_b", "frac_0.001_c", "frac_0.25_b", NULL
+};
+
+static int check_rounding(int verbose)
+{
+    static const struct { const char *name; uint32_t op; int mac; } k_ops[] = {
+        { "MUL", NV2A_MAC_MUL, 1 }, { "DST", NV2A_MAC_DST, 1 }, { "ADD", NV2A_MAC_ADD, 1 },
+        { "MAD", NV2A_MAC_MAD, 1 }, { "DP3", NV2A_MAC_DP3, 1 }, { "DPH", NV2A_MAC_DPH, 1 },
+        { "DP4", NV2A_MAC_DP4, 1 }, { "RCP", NV2A_ILU_RCP, 0 }, { "RCC", NV2A_ILU_RCC, 0 },
+        { "EXP", NV2A_ILU_EXP, 0 }, { "LOG", NV2A_ILU_LOG, 0 }, { "LIT", NV2A_ILU_LIT, 0 },
+    };
+    size_t i, k, n = sizeof k_round_probes / sizeof k_round_probes[0];
+    int bad = 0, known = 0, stale = 0;
+    for (i = 0; i < n; i++) {
+        const RoundProbe *p = &k_round_probes[i];
+        float a[4], b[4], c[4], r[4] = { 0, 0, 0, 0 };
+        int comp = 0, is_known = 0;
+        uint32_t got;
+        memcpy(a, p->a, sizeof a);
+        memcpy(b, p->b, sizeof b);
+        memcpy(c, p->c, sizeof c);
+        for (k = 0; k < sizeof k_ops / sizeof k_ops[0]; k++)
+            if (!strncmp(p->op, k_ops[k].name, 3))
+                break;
+        if (k_ops[k].mac)
+            nv2a_vsh_alu_mac(k_ops[k].op, a, b, c, r);
+        else
+            nv2a_vsh_alu_ilu(k_ops[k].op, a, r);
+        if (k_ops[k].op == NV2A_MAC_DST && k_ops[k].mac)
+            comp = 1;
+        else if (p->op[3])
+            comp = p->op[3] - 'x';
+        got = nv2a_vsh_bits(r[comp]);
+        if (!k_ops[k].mac && (k_ops[k].op == NV2A_ILU_RCP || k_ops[k].op == NV2A_ILU_RCC)) {
+            const char *const *s;
+            for (s = k_rcp_short; *s; s++)
+                if (!strcmp(*s, p->label))
+                    is_known = 1;
+        }
+        if (got == p->hw) {
+            if (is_known) {
+                printf("FAIL: %s [%s] now matches; drop it from k_rcp_short\n", p->op, p->label);
+                stale++;
+            }
+            continue;
+        }
+        if (is_known && got - 1 == p->hw) {
+            known++;
+            continue;
+        }
+        bad++;
+        if (verbose || bad <= 10)
+            printf("FAIL: %s [%s]: got 0x%08X, hw 0x%08X\n", p->op, p->label, got, p->hw);
+    }
+    printf("rounding  %4zu probes: %4zu exact, %d known (RCP/RCC one ulp under), %d unexpected\n",
+           n, n - bad - known, known, bad);
+    return bad + stale;
+}
+
+/* Rugby 2005's projection epilogue (xemu #2388; nxdk_low_level_nv2a_tests
+ * test_vsh_rugby_projection.cpp): DP4 z, MUL by the viewport scale, RCC of w
+ * and the final MAD, every step as measured. Rounded arithmetic gives z
+ * 0xB6000000 for 0xB6800000. */
+static int check_rugby(void)
+{
+    static const uint32_t row2[4] = { 0, 0, 0xBF80309E, 0xC2203CC6 };
+    float v[4] = { 100.0f, 50.0f, -40.0f, 1.0f }, m[4][4] = {
+        { 1, 0, 0, 0 }, { 0, 1, 0, 0 }, { 0 }, { 0, 0, -1, 0 } };
+    float c58[4] = { 320.0f, -240.0f, 16777215.0f, 0.0f };
+    float c59[4] = { 319.53125f, 239.53125f, 0.0f, 0.0f };
+    float r12[4], t[4], r1[4], fin[4], zero[4] = { 0, 0, 0, 0 };
+    static const uint32_t want_r12[4] = { 0x42C80000, 0x42480000, 0xB6800000, 0x42200000 };
+    static const uint32_t want_mul[3] = { 0x46FA0000, 0xC63B8000, 0xC27FFFFF };
+    static const uint32_t want_fin[3] = { 0x448BF0FF, 0xC271DFF8, 0xBFCCCCCB };
+    int i, bad = 0;
+    memcpy(m[2], row2, sizeof row2);
+    for (i = 0; i < 4; i++) {
+        nv2a_vsh_alu_mac(NV2A_MAC_DP4, v, m[i], zero, t);
+        r12[i] = t[0];
+    }
+    for (i = 0; i < 4; i++)
+        bad += nv2a_vsh_bits(r12[i]) != want_r12[i];
+    nv2a_vsh_alu_mac(NV2A_MAC_MUL, r12, c58, zero, t);      /* oPos.xyz */
+    t[3] = r12[3];
+    for (i = 0; i < 3; i++)
+        bad += nv2a_vsh_bits(t[i]) != want_mul[i];
+    {
+        float w[4] = { t[3], t[3], t[3], t[3] }, s[4];
+        nv2a_vsh_alu_ilu(NV2A_ILU_RCC, w, r1);                  /* r1.x */
+        bad += nv2a_vsh_bits(r1[0]) != 0x3CCCCCCCu;
+        s[0] = s[1] = s[2] = s[3] = r1[0];
+        nv2a_vsh_alu_mac(NV2A_MAC_MAD, t, s, c59, fin);
+    }
+    for (i = 0; i < 3; i++)
+        bad += nv2a_vsh_bits(fin[i]) != want_fin[i];
+    printf("rugby      DP4 z 0x%08X, RCC 0x%08X, final 0x%08X 0x%08X 0x%08X: %s\n",
+           nv2a_vsh_bits(r12[2]), nv2a_vsh_bits(r1[0]), nv2a_vsh_bits(fin[0]),
+           nv2a_vsh_bits(fin[1]), nv2a_vsh_bits(fin[2]), bad ? "FAIL" : "ok");
     return bad != 0;
 }
 
@@ -174,6 +265,8 @@ int main(int argc, char **argv)
         }
     }
     printf("arl_rule   %4zu records\n", sizeof k_arl_rule / sizeof k_arl_rule[0]);
-    bad += check_fast_paths(2000000);
+    bad += check_compares(2000000);
+    bad += check_rounding(verbose);
+    bad += check_rugby();
     return bad || total_fail;
 }

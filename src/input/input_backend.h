@@ -74,6 +74,13 @@ void xbox_InputSetRumbleGate(unsigned off, unsigned on);
  * title's speeds are kept and play again then. Any thread. */
 void xbox_InputSetBackground(int on);
 
+/* input.background (RECOMP_INPUT_BACKGROUND): 1 = the title reads neutral
+ * pads while the window is not in front, as it already reads no keys, and a
+ * port stays neutral after the window comes back until its buttons have been
+ * let go once; 0 (default) = the pads play on in the background, as before.
+ * xbased ae8bc55f (GPL, idea only). Any thread. */
+void xbox_InputSetBackgroundNeutral(int on);
+
 /* The in-game overlay is open (input_core.c): the title reads neutral pads
  * and keys, and its rumble is silenced, until it closes. After it closes a
  * port stays neutral until its buttons have been let go once, so the press

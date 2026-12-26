@@ -35,6 +35,13 @@ def test_plan_refuses_weak_ambiguous_or_missing_data():
     assert hooks == {} and "data not found: D3D_pDevice" in notes[0]
 
 
+def test_plan_passes_self():
+    t = [{"name": "D3DDevice_SetTexture", "builds": [4361], "handler": "xbox_api_t", "data": ["self"]}]
+    hooks, notes = A.plan(4361, {0x000EADC0: ("D3DDevice_SetTexture", 0.85)}, {}, t)
+    assert hooks[0x000EADC0].args == [0x000EADC0] and notes == []
+    assert "xbox_api_t(0x000EADC0u)" in hooks[0x000EADC0].c_line()
+
+
 def test_plan_refuses_a_moved_convention():
     one = {0x1000: ("D3DDevice_SetVertexShaderConstant", 0.9)}
     cv = {0x1000: {"name": "D3DDevice_SetVertexShaderConstant",

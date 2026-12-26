@@ -104,6 +104,7 @@ int main(void)
         return 2;
     }
     recomp_env_set(RENV_PB_EXEC, "1");
+    recomp_env_set(RENV_DRAW_MERGE, "0");   /* each batch reaches the backend at its END, not at the next one */
     nv2a_pb_set_backend(&s_tb);
     m(0x0100, 0);                       /* the executor's first-call setup */
 

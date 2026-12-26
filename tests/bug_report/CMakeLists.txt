@@ -11,7 +11,7 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
 set(XR_SRC ${CMAKE_CURRENT_LIST_DIR}/../../src)
-add_executable(bug_report_test EXCLUDE_FROM_ALL
+add_executable(bug_report_test
     test_main.c
     ${XR_SRC}/kernel/xbox_report.c
     ${XR_SRC}/platform/recomp_env.c

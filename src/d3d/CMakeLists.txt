@@ -160,6 +160,11 @@ else()
         add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/nv2a_backend_smoke
                          ${CMAKE_CURRENT_BINARY_DIR}/nv2a_backend_smoke)
     endif()
+    # The Vulkan renderers' pipeline pre-warm and the caches it saves.
+    if(XBOXRECOMP_HAVE_VULKAN AND UNIX AND NOT APPLE AND NOT ANDROID)
+        add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/vk_prewarm
+                         ${CMAKE_CURRENT_BINARY_DIR}/vk_prewarm)
+    endif()
 endif()
 
 target_include_directories(xbox_d3d8 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

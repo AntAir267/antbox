@@ -1109,30 +1109,80 @@ static int event_wakes_all(HANDLE h) { (void)h; return 0; }
  * for as many as the signal can wake. Each that came back gets the wake's
  * `increment` as a boost (one that comes back after the wait gives up gets
  * none). A higher one then takes the CPU at the call's return. */
-void xbox_CpuSignalled(HANDLE h, int count, int increment)
-{
-    int me = t_idp1 - 1, ids[XSCHED_MAX_THREADS], n = 0, i, k, want, got;
-    long marks[XSCHED_MAX_THREADS];
-    uint64_t until;
+/* The waiters on h, and how often each had come back, before the signal.
+ * Taken after the host signal, a waiter that woke in between was no longer
+ * waiting: not counted, so not waited for and not boosted, and the set
+ * returned with it still on its way back (rtaranu 47ff7176, MIT: 17 of 400
+ * stress runs lost the order). Each signalling site takes it first
+ * (xbox_CpuSignalBegin); a site that does not gets the old reading. */
+typedef struct {
+    HANDLE h;
+    int    n;
+    int    ids[XSCHED_MAX_THREADS];
+    long   marks[XSCHED_MAX_THREADS];
+} cpu_signal_snap;
 
+static XBOX_THREAD_LOCAL cpu_signal_snap t_snap;
+
+/* Caller holds s_lock. */
+static void snap_waiters(cpu_signal_snap *sn, HANDLE h, int me)
+{
+    int i, k;
+
+    sn->h = h;
+    sn->n = 0;
+    for (i = 0; i < XSCHED_MAX_THREADS; i++) {
+        if (i == me || s_s.th[i].state != XSCHED_WAITING)
+            continue;
+        for (k = 0; k < s_t[i].wait_n; k++)
+            if (s_t[i].wait[k] == h) {
+                sn->marks[sn->n] = s_t[i].wakes;
+                sn->ids[sn->n++] = i;
+                break;
+            }
+    }
+}
+
+void xbox_CpuSignalBegin(HANDLE h)
+{
+    int me = t_idp1 - 1;
+
+    t_snap.h = NULL;
     if (me < 0 || !h || (t_st != ST_CALL && t_st != ST_RUN)
             || !((s_wait_mask >> wait_bit(h)) & 1))
+        return;
+    EnterCriticalSection(&s_lock);
+    if (s_s.owner == me)
+        snap_waiters(&t_snap, h, me);
+    LeaveCriticalSection(&s_lock);
+}
+
+void xbox_CpuSignalled(HANDLE h, int count, int increment)
+{
+    int me = t_idp1 - 1, *ids, n, i, want, got;
+    long *marks;
+    uint64_t until;
+    cpu_signal_snap now, *sn;
+    int had = t_snap.h == h && h;
+
+    t_snap.h = NULL;
+    if (me < 0 || !h || (t_st != ST_CALL && t_st != ST_RUN)
+            || (!had && !((s_wait_mask >> wait_bit(h)) & 1)))
         return;
     EnterCriticalSection(&s_lock);
     if (s_s.owner != me) {              /* the clock took the CPU: no order to keep */
         LeaveCriticalSection(&s_lock);
         return;
     }
-    for (i = 0; i < XSCHED_MAX_THREADS; i++) {
-        if (i == me || s_s.th[i].state != XSCHED_WAITING)
-            continue;
-        for (k = 0; k < s_t[i].wait_n; k++)
-            if (s_t[i].wait[k] == h) {
-                marks[n] = s_t[i].wakes;
-                ids[n++] = i;
-                break;
-            }
+    if (had) {
+        sn = &t_snap;
+    } else {
+        snap_waiters(&now, h, me);
+        sn = &now;
     }
+    n = sn->n;
+    ids = sn->ids;
+    marks = sn->marks;
     if (n) {
         want = count > 0 ? count : event_wakes_all(h) ? n : 1;
         if (want > n)

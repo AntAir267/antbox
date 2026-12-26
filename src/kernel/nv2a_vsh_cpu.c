@@ -9,7 +9,10 @@
  *  - MAC and ILU issue together and read the registers as they were before
  *    the instruction; both results are computed before either is written.
  *  - When both units are active, the ILU's temp write goes to R1, not to the
- *    instruction's R field (the XDK epilogue's `+rcc R1.x, R12.w` is that).
+ *    instruction's R field (the XDK epilogue's `+rcc R1.x, R12.w` is that),
+ *    and a MAC temp write to R1 is dropped (abaire/nv2a_vsh_cpu #16, from
+ *    nxdk_vsh_tests paired_ilu_non_r1_temp_out [verified: their hardware
+ *    test]; d3d8_vsh_parse.c the same).
  *  - R12 *is* oPos. The XDK epilogue only produces screen coordinates if a
  *    write to oPos is visible to the next instruction's read of R12.
  *  - Masks are xyzw = bits 3..0.
@@ -121,6 +124,45 @@ static inline void write_out(float (*o)[4], float c[NV2A_VSH_CONSTANTS][4],
     }
 }
 
+/* One instruction: both units read, then both write. regs: R0..R11, then the
+ * outputs (R12 is o[0], oPos). */
+static inline void run_slot(const uint32_t *w, float (*regs)[4],
+                            float c[NV2A_VSH_CONSTANTS][4], int const_write,
+                            const float v[NV2A_VSH_INPUTS][4], int *a0)
+{
+    float (*o)[4] = &regs[12];
+    uint32_t mac = NV2A_VSH_MAC(w), ilu = NV2A_VSH_ILU(w);
+    const float (*rr)[4] = (const float (*)[4])regs;
+    const float (*cr)[4] = (const float (*)[4])c;
+    vec4 a = read_src(w, 0, rr, cr, v, *a0);
+    vec4 b = read_src(w, 1, rr, cr, v, *a0);
+    vec4 cc = read_src(w, 2, rr, cr, v, *a0);
+    vec4 mr, ir;
+    int mac_wr = 0, ilu_wr = 0;
+
+    mr = run_mac(mac, &a, &b, &cc, &mac_wr);
+    ir = run_ilu(ilu, &cc, &ilu_wr);
+
+    /* Writes, after every read. */
+    if (mac == MAC_ARL)
+        *a0 = nv2a_vsh_arl(a.v[0]);
+    if (mac_wr) {
+        uint32_t r = NV2A_VSH_OUT_R(w), mask = NV2A_VSH_MAC_MASK(w);
+        if (mask && r <= 12 && !(r == 1 && ilu != NV2A_ILU_NOP))
+            write_masked(regs[r], &mr, mask);
+        if (NV2A_VSH_O_MUX(w) == 0 && NV2A_VSH_O_MASK(w))
+            write_out(o, c, const_write, w, &mr);
+    }
+    if (ilu_wr) {
+        uint32_t r = mac != MAC_NOP ? 1 : NV2A_VSH_OUT_R(w);
+        uint32_t mask = NV2A_VSH_ILU_MASK(w);
+        if (mask && r <= 12)
+            write_masked(regs[r], &ir, mask);
+        if (NV2A_VSH_O_MUX(w) == 1 && NV2A_VSH_O_MASK(w))
+            write_out(o, c, const_write, w, &ir);
+    }
+}
+
 void nv2a_vsh_run(const uint32_t prog[NV2A_VSH_SLOTS][4], uint32_t start,
                   float c[NV2A_VSH_CONSTANTS][4], int const_write,
                   const float v[NV2A_VSH_INPUTS][4], Nv2aVshOut *out)
@@ -152,38 +194,9 @@ void nv2a_vsh_run_fog(const uint32_t prog[NV2A_VSH_SLOTS][4], uint32_t start,
 
     for (pc = start; pc < NV2A_VSH_SLOTS; pc++) {
         const uint32_t *w = prog[pc];
-        uint32_t mac = NV2A_VSH_MAC(w), ilu = NV2A_VSH_ILU(w);
-        const float (*rr)[4] = (const float (*)[4])regs;
-        const float (*cr)[4] = (const float (*)[4])c;
-        vec4 a = read_src(w, 0, rr, cr, v, a0);
-        vec4 b = read_src(w, 1, rr, cr, v, a0);
-        vec4 cc = read_src(w, 2, rr, cr, v, a0);
-        vec4 mr, ir;
-        int mac_wr = 0, ilu_wr = 0;
 
         steps++;
-        mr = run_mac(mac, &a, &b, &cc, &mac_wr);
-        ir = run_ilu(ilu, &cc, &ilu_wr);
-
-        /* Writes, after every read. */
-        if (mac == MAC_ARL)
-            a0 = nv2a_vsh_arl(a.v[0]);
-        if (mac_wr) {
-            uint32_t r = NV2A_VSH_OUT_R(w), mask = NV2A_VSH_MAC_MASK(w);
-            if (mask && r <= 12)
-                write_masked(regs[r], &mr, mask);
-            if (NV2A_VSH_O_MUX(w) == 0 && NV2A_VSH_O_MASK(w))
-                write_out(o, c, const_write, w, &mr);
-        }
-        if (ilu_wr) {
-            uint32_t r = mac != MAC_NOP ? 1 : NV2A_VSH_OUT_R(w);
-            uint32_t mask = NV2A_VSH_ILU_MASK(w);
-            if (mask && r <= 12)
-                write_masked(regs[r], &ir, mask);
-            if (NV2A_VSH_O_MUX(w) == 1 && NV2A_VSH_O_MASK(w))
-                write_out(o, c, const_write, w, &ir);
-        }
-
+        run_slot(w, regs, c, const_write, v, &a0);
         if (NV2A_VSH_FINAL(w)) {
             out->ok = 1;
             break;
@@ -191,6 +204,105 @@ void nv2a_vsh_run_fog(const uint32_t prog[NV2A_VSH_SLOTS][4], uint32_t start,
     }
     memcpy(out->o, o, sizeof out->o);
     out->steps = steps;
+}
+
+int nv2a_vsh_fog_slice(const uint32_t prog[NV2A_VSH_SLOTS][4], uint32_t start,
+                       uint8_t slot[NV2A_VSH_SLOTS])
+{
+    /* The sources each MAC op computes with: bit 0 A, 1 B, 2 C. */
+    static const uint8_t mac_src[16] = {
+        0, 1, 3, 5, 7, 3, 3, 3, 3, 3, 3, 3, 3, 1, 7, 7
+    };
+    uint32_t end, pc, live = 0;         /* live: R0..R12 whole, bit 13 a0 */
+    int n = 0, k;
+
+    for (end = start; end < NV2A_VSH_SLOTS && !NV2A_VSH_FINAL(prog[end]); end++)
+        ;
+    if (end >= NV2A_VSH_SLOTS)
+        return -1;
+    for (pc = end + 1; pc-- > start; ) {
+        const uint32_t *w = prog[pc];
+        uint32_t mac = NV2A_VSH_MAC(w), ilu = NV2A_VSH_ILU(w), r, mask, src = 0, kill = 0;
+        int out = NV2A_VSH_ORB(w) && NV2A_VSH_O_MASK(w), need_m = 0, need_i = 0;
+        uint32_t oa = NV2A_VSH_O_ADDR(w);
+
+        if (mac == MAC_ARL) {
+            need_m = (live >> 13) & 1u;
+            kill |= 1u << 13;
+        } else if (mac != MAC_NOP) {
+            r = NV2A_VSH_OUT_R(w);
+            mask = NV2A_VSH_MAC_MASK(w);
+            if (mask && r <= 12 && !(r == 1 && ilu != NV2A_ILU_NOP)) {
+                need_m |= (live >> r) & 1u;
+                kill |= mask == 0xFu ? 1u << r : 0u;
+            }
+            if (out && NV2A_VSH_O_MUX(w) == 0)
+                need_m |= oa == NV2A_VSH_O_FOG || (oa == 0 && (live >> 12 & 1u));
+        }
+        if (ilu != NV2A_ILU_NOP) {
+            r = mac != MAC_NOP ? 1 : NV2A_VSH_OUT_R(w);
+            mask = NV2A_VSH_ILU_MASK(w);
+            if (mask && r <= 12) {
+                need_i |= (live >> r) & 1u;
+                kill |= mask == 0xFu ? 1u << r : 0u;
+            }
+            if (out && NV2A_VSH_O_MUX(w) == 1)
+                need_i |= oa == NV2A_VSH_O_FOG || (oa == 0 && (live >> 12 & 1u));
+        }
+        if (!need_m && !need_i)
+            continue;
+        /* mac 14 and 15 write nothing (nv2a_vsh_alu_mac): nothing killed. */
+        if (mac <= MAC_ARL)
+            live &= ~kill;
+        if (need_m)
+            src |= mac_src[mac];
+        if (need_i)
+            src |= 4u;
+        for (k = 0; k < 3; k++) {
+            struct nv2a_vsh_src s;
+            if (!(src >> k & 1u))
+                continue;
+            nv2a_vsh_src_decode(w, k, &s);
+            if (s.mux == NV2A_VSH_MUX_R && s.reg <= 12)
+                live |= 1u << s.reg;
+            else if (s.mux == NV2A_VSH_MUX_C && NV2A_VSH_A0X(w))
+                live |= 1u << 13;
+        }
+        slot[n++] = (uint8_t)pc;
+    }
+    for (k = 0; k < n / 2; k++) {       /* found last first; run first first */
+        uint8_t t = slot[k];
+        slot[k] = slot[n - 1 - k];
+        slot[n - 1 - k] = t;
+    }
+    return n;
+}
+
+int nv2a_vsh_fog_slice_at(struct nv2a_vsh_fog_slices *s, const uint32_t prog[NV2A_VSH_SLOTS][4],
+                          uint32_t start, const uint8_t **slot)
+{
+    if (s->at[start].gen != s->gen) {
+        s->at[start].n = nv2a_vsh_fog_slice(prog, start, s->at[start].slot);
+        s->at[start].gen = s->gen;
+    }
+    *slot = s->at[start].slot;
+    return s->at[start].n;
+}
+
+void nv2a_vsh_run_fog_slice(const uint32_t prog[NV2A_VSH_SLOTS][4], const uint8_t *slot, int n,
+                            float c[NV2A_VSH_CONSTANTS][4],
+                            const float v[NV2A_VSH_INPUTS][4], float fog[4])
+{
+    float regs[12 + NV2A_VSH_O_COUNT][4];
+    int a0 = 0, i;
+
+    memset(regs, 0, sizeof regs);
+    for (i = 12; i < 12 + NV2A_VSH_O_COUNT; i++)
+        regs[i][3] = 1.0f;
+    memcpy(regs[12 + NV2A_VSH_O_FOG], fog, 4 * sizeof(float));
+    for (i = 0; i < n; i++)
+        run_slot(prog[slot[i]], regs, c, 0, v, &a0);
+    memcpy(fog, regs[12 + NV2A_VSH_O_FOG], 4 * sizeof(float));
 }
 
 /* ---- disassembly ------------------------------------------------------ */
@@ -825,8 +937,10 @@ uint32_t nv2a_vsh_ff_program_cfg(uint32_t prog[][4], uint32_t max_slots,
      * coordinate (FOG_X, v5.x). The eye-space position is divided by its w
      * first, unlike
      * xemu's [verified: hw_goldens Fog_eye_space_W: a model-view scaled by
-     * k, or a vertex w, changes nothing; w 1e-6 fogs fully, w 0 gives the
-     * infinite distance's factor, a projective w column bends the ramp]. With
+     * k, or a vertex w, changes nothing; w 1e-6 fogs fully, w 0 gives
+     * PLANAR the infinite distance's factor and RADIAL distance 0 (its w 0
+     * strips unfogged under LINEAR, EXP and EXP2 alike), a projective w
+     * column bends the ramp]. With
      * fog off, or a mode that names none of these, the clip w as before (no
      * factor is taken of it then). */
     if (cfg->fog_enable && cfg->fog_gen == 0) {
@@ -840,11 +954,14 @@ uint32_t nv2a_vsh_ff_program_cfg(uint32_t prog[][4], uint32_t max_slots,
         e_ilu(&f, ILU_RCP, 1, 8, fR(6, S1(3)));
         e_mac(&f, MAC_MUL, 8, 0xE, fR(6, XYZW), fR(1, SWZ_X), f0);
         if (cfg->fog_gen == 1) {
-            /* |p| as 1 / rsq(p.p): 0 at the eye, as length() */
+            /* |p| as (p.p) * rsq(p.p), not 1 / rsq(p.p): a finite p.p
+             * gives sqrt(p.p), the eye's 0 times rsq's inf gives 0, and a
+             * w 0 position's inf times rsq's 0 gives the 0 distance the
+             * hardware draws [verified: hw_goldens Fog_eye_space_W
+             * MVZeroW-radial-exp2: w 0 strips unfogged]. */
             e_mac(&f, MAC_DP3, 8, 1, fR(8, XYZW), fR(8, XYZW), f0);
             e_ilu(&f, ILU_RSQ, 1, 8, fR(8, SWZ_W));
-            e_ilu(&f, ILU_RCP, 1, 4, fR(1, SWZ_X));
-            e_out(&f, MAC_MOV, NV2A_VSH_O_FOG, 8, fR(1, S1(1)), f0, f0);
+            e_out(&f, MAC_MUL, NV2A_VSH_O_FOG, 8, fR(8, SWZ_W), fR(1, SWZ_X), f0);
         } else {
             e_out(&f, MAC_DPH, NV2A_VSH_O_FOG, 8, fR(8, XYZW), fC(0x39, XYZW), f0);
         }
@@ -892,10 +1009,23 @@ uint32_t nv2a_vsh_ff_program_cfg(uint32_t prog[][4], uint32_t max_slots,
     }
     if (refl) {
         /* R11: the reflection vector, u - 2 (n.u) n, u the eye-space
-         * position normalised (R9), n the normal (R7). */
-        e_mac(&f, MAC_DP3, 8, 8, fR(6, XYZW), fR(6, XYZW), f0);
-        e_ilu(&f, ILU_RSQ, 1, 8, fR(8, SWZ_X));
-        e_mac(&f, MAC_MUL, 9, 0xE, fR(6, XYZW), fR(1, SWZ_X), f0);
+         * position normalised (R9), n the normal (R7). An infinite viewer
+         * (SET_TEXGEN_VIEW_MODEL 1) takes u as the view axis, (0, 0, 1),
+         * for every vertex (nxdk_pgraph_tests Texgen SphereMap_InfiniteViewer
+         * / ReflectionMap_InfiniteViewer [verified: the goldens: one flat
+         * colour over the quad, where the local viewer is a gradient];
+         * xemu #3087 [idea]; the axis's sign [guess: D3D's +z forward eye
+         * space, as the local u of a vertex straight ahead]). The 1 is
+         * EXP's w, the 0 it minus itself. */
+        if (cfg->infinite_viewer) {
+            e_ilu(&f, ILU_EXP, 1, 1, fR(6, SWZ_X));                    /* expp R1.w: 1 */
+            e_mac(&f, MAC_ADD, 9, 0xC, fR(1, S1(3)), f0, fneg(fR(1, S1(3))));
+            e_mac(&f, MAC_MOV, 9, 0x2, fR(1, S1(3)), f0, f0);
+        } else {
+            e_mac(&f, MAC_DP3, 8, 8, fR(6, XYZW), fR(6, XYZW), f0);
+            e_ilu(&f, ILU_RSQ, 1, 8, fR(8, SWZ_X));
+            e_mac(&f, MAC_MUL, 9, 0xE, fR(6, XYZW), fR(1, SWZ_X), f0);
+        }
         e_mac(&f, MAC_DP3, 8, 8, fR(7, XYZW), fR(9, XYZW), f0);
         e_mac(&f, MAC_MUL, 10, 0xE, fR(7, XYZW), fR(8, SWZ_X), f0);
         e_mac(&f, MAC_ADD, 10, 0xE, fR(10, XYZW), f0, fR(10, XYZW));

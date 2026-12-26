@@ -227,6 +227,16 @@ def cases():
     for op in ("movlhps", "movhlps"):
         add(op, sse + [f"{op} xmm0, xmm1"], "sse")
     add("xorps_self", sse + ["xorps xmm0, xmm0"], "sse")
+    # Flush-to-zero (MXCSR bit 15) set by LDMXCSR: a product below the normal
+    # range (1e-20 squared) is 0, not a denormal (sweep 2026-12-13 L387, after
+    # rtaranu/xboxrecomp 13ab687e, MIT).
+    tiny = ["mov dword ptr [eax], 0x1e3ce508", "mov dword ptr [eax+4], 0x1e3ce508",
+            "mov dword ptr [eax+8], 0x3f800000", "mov dword ptr [eax+12], 0x1e3ce508",
+            "movups xmm0, xmmword ptr [eax]", "movaps xmm1, xmm0"]
+    ftz_on = ["mov dword ptr [eax+32], 0x9f80", "ldmxcsr dword ptr [eax+32]"]
+    ftz_off = ["mov dword ptr [eax+32], 0x1f80", "ldmxcsr dword ptr [eax+32]"]
+    add("sse_ldmxcsr_ftz_mulss", tiny + ftz_on + ["mulss xmm0, xmm1"] + ftz_off, "sse")
+    add("sse_ldmxcsr_ftz_mulps", tiny + ftz_on + ["mulps xmm0, xmm1"] + ftz_off, "sse")
     for imm in range(256):
         add(f"shufps_{imm}", sse + [f"shufps xmm0, xmm1, {imm}"], "sse")
     add("shufps_mem", sse + ["shufps xmm0, xmmword ptr [eax+16], 0x1b"], "sse")

@@ -14,7 +14,7 @@ frames, with the NV2A semantics they rely on checked in xemu (cited in scenes.py
 
 ## The other 192 (2026-12-08): pgraph_scenes.py
 
-Ant decided on 2026-12-08 that code or data whose licence is missing or unclear may be used with
+The maintainer decided on 2026-12-08 that code or data whose licence is missing or unclear may be used with
 credit, and removed on request. The program also carries an MIT licence now
 (nxdk_pgraph_tests commit 889419b043ed3eeee47f9fa31fc9f52433e4ec28, LICENSE copied to
 tools/hw_goldens/pgraph_tests/LICENSE; its libraries pbkitplusplus and xbox_math3d are MIT too).
@@ -107,3 +107,46 @@ cylinder_wrapping, ported from texture_perspective_enable_tests.cpp and texture_
 (nxdk_pgraph_tests 889419b0, MIT) and pbkitplusplus e24f3335's texture_generator.cpp
 (GenerateRGBRadialGradient, MIT), read with gh. The texpersp_*_Off scenes compare the left half
 only (compare.py region): bit 20 clear. Same credit as above.
+
+## Logic_op (18), 2026-12-10, branch run23-checks
+
+Logic_op/Op_<op> (the 16 ops), BlendPrecedence and NoopDepthStencil from
+abaire/nxdk_pgraph_tests_golden_results commit b7fae951c7cca317e286ee7f1d4c7e083bab2fde (the suite
+came after the commit above; CC0, XBOX 1.0 hardware), copied unchanged. pgraph_scenes.py logic_op,
+logic_blend_precedence, logic_noop_depth_stencil, ported from logic_op_tests.cpp (nxdk_pgraph_tests
+master, MIT) and pbkitplusplus's nv2astate.h/.cpp (DrawScreenQuad, SetScreenVertex, SetDiffuse,
+SetColorMask, SetBlend; MIT), read with gh. NoopDepthStencil's PGRAPH 0x880 write (colour/zeta limit
+errors off) is a register poke, not a method, and is left out. Same credit as above.
+
+## Surface_as_vertex_array (7), Degenerate_begin_end (1), Depth_function (1), Blend_surface (16), Texgen (4), 2026-12-14, branch sw-render
+
+Surface_as_vertex_array/{LinearDiffuseArray, SwizzledDiffuseArray, MultiStream, DynamicUpdateLoop,
+RenderOverConsumedVertexArrayDirect, SameSurfaceTwoStreams, ImageBlitOverVertexArray},
+Degenerate_begin_end/BeginWithoutEnd, Depth_function/DepthFunc and Blend_surface/DstAlpha_<fmt> and
+1-DstAlpha_<fmt> (the eight colour formats) and Texgen/{SphereMap, ReflectionMap}{,_InfiniteViewer}
+from the golden commit at the top (5325854), copied unchanged. tools/hw_goldens/render_scenes.py ports
+them from nxdk_pgraph_tests 400ac7a0 (MIT): surface_as_vertex_array_tests.cpp,
+degenerate_begin_end_tests.cpp, depth_function_tests.cpp, blend_surface_tests.cpp and
+texgen_tests.cpp, with pbkitplusplus cdbd10de's nv2astate.cpp (render-to-surface set-up) and
+texture_generator.cpp (GenerateSurface; MIT), read with gh. Same credit as above.
+
+## Color_space_convert (10), 2026-12-21, branch dec-yuv
+
+Color_space_convert/{Diffuse_OffVsOn, YUY2_OffVsOn, UYVY_OffVsOn, BreakdownCombiner_YUY2,
+BreakdownCombiner_UYVY, Stage1_YUV_WithStage0_RGB, YUY2_FilterPreConvert, YUV_MacropixelLuma,
+PipelineOrder_FogBlendAlpha, FullRangeCrYCb} from abaire/nxdk_pgraph_tests_golden_results at
+commit 91ff0b66d25e571989e6ef43ada23cb128653aec (CC0-1.0; downloaded
+2026-12-21, each file's git blob hash checked), copied unchanged: newer than the commit at the top,
+which predates the test. tools/hw_goldens/pgraph_scenes.py (csc_*) ports them from nxdk_pgraph_tests
+d1206d2 (MIT) color_space_convert_tests.cpp, from the local mirror. Same credit as above.
+
+## Texture_anisotropy (4) and W_buffering (16), 2026-12-21, branch s3-gfx
+
+Texture_anisotropy/Anisotropy-{1,2,4,8} and W_buffering/WBuf24D_{FloorQuad,RoofQuad,WallQuad,TriH}_
+V1_ZB{0,1}_ZS{0,1}_ZB.png from the golden commit at the top (5325854), copied unchanged from the
+local copy. The _ZB images are the zeta surface's dwords as RGBA (compare.py compare_zeta).
+tools/hw_goldens/filter_scenes.py ports them from nxdk_pgraph_tests 4996137 (MIT):
+texture_anisotropy_tests.cpp (Test) and wbuf_tests.cpp (Test, CreateGeometryTests), from the local
+mirror; SET_CLIP_MAX is 16777215 there, not 16 times it. The tests' newer frames (AnisoTaps-*,
+OffsetRef_*, OffsetSetup_*) are not on disk; what their descriptions say of the console is cited
+where it is used. Same credit as above.

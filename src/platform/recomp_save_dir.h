@@ -136,6 +136,12 @@ void recomp_save_import_cancel(const char *dir);
  * imported (the save in use is as it was). `report` gets a sentence for the
  * log; the same is kept for recomp_save_import_result until the next start. */
 int recomp_save_import_apply(const char *dir, const char *title_id, char *report, unsigned size);
+/* A start that ended in the middle of an import is finished by this call at
+ * the next one (every copy was made), or undone: the save in use is always
+ * the old one or the imported one, whole. For the tests: end the process at
+ * a step (1 the old save copied aside, 2 the import copied, 3 and 4 UDATA
+ * moved aside and replaced, 5 and 6 TDATA, 7 done but for the clean-up). */
+void recomp_save_import_fault_at(int step);
 int recomp_save_import_result(const char *dir, char *text, unsigned size);
 
 /* ── the save history ──────────────────────────────────────────────── */
